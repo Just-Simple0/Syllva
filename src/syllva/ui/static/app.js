@@ -149,18 +149,18 @@ async function verify(material) {
 
 async function showArchivedPdf(material, sequence, actions) {
   const path = "/api/library/" + encodeURIComponent(material.material_id) + "/archived-pdf";
-  const result = await api("GET", path);
-  if (sequence !== evidenceReadSequence || !result.ok) return;
+  const result = await api("GET", path).catch(() => null);
+  if (sequence !== evidenceReadSequence || !result?.ok) return;
   const archive = result.data.archive;
   if (!archive) return;
   const button = el("button", "보관된 PDF 저장 준비", { type: "button" });
   const status = el("p", "", { role: "status" });
   button.addEventListener("click", async () => {
     button.disabled = true;
-    const selected = await api("POST", path, { version: archive.version });
+    const selected = await api("POST", path, { version: archive.version }).catch(() => null);
     if (sequence !== evidenceReadSequence) return;
     button.disabled = false;
-    status.textContent = selected.ok
+    status.textContent = selected?.ok
       ? "5분 안에 앱 메뉴에서 ‘보관 PDF 저장’을 선택하세요. (버전 " + archive.version + ")"
       : "현재 원본을 선택할 수 없습니다. 자료를 다시 열어 주세요.";
   });
