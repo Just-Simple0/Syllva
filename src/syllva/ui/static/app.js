@@ -257,8 +257,17 @@ function renderActivities(activities) {
   for (const a of activities) {
     const entry = el("li");
     entry.appendChild(el("span", a.course_name + " · " + a.title));
+    let canvas = "";
+    if (a.origin === "CANVAS") {
+      canvas = " · Canvas";
+      if (!a.canvas_linked) {
+        canvas += " (현재 연결에서 확인되지 않은 기록)";
+      } else if (!a.canvas_active) {
+        canvas += "에서 사라짐";
+      }
+    }
     entry.appendChild(el("small", " " + dueLabel(a.due_at) + " · " + (SUBMISSION_LABELS[a.submission_status] || a.submission_status)
-      + (a.origin === "CANVAS" ? " · Canvas" : "") + (a.canvas_active ? "" : " · Canvas에서 사라짐")));
+      + canvas));
     list.appendChild(entry);
   }
 }

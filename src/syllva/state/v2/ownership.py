@@ -68,16 +68,17 @@ IMMUTABLE_COLUMNS: dict[str, frozenset[str]] = {
     "materials": frozenset({"material_id", "source_file_id"}),
     "material_usage": frozenset({"material_id"}),
     "exams": frozenset({"exam_id"}),
-    "activities": frozenset({"activity_id", "course_id", "origin", "canvas_assignment_id"}),
+    "activities": frozenset({"activity_id", "course_id", "origin", "canvas_assignment_id",
+                              "canvas_profile_id", "canvas_course_id"}),
     "user_notes": frozenset({"note_id"}),
     "courses": frozenset({"course_key"}),
     "sessions": frozenset({"session_id"}),
     "source_files": frozenset({"source_id"}),
     "intake_candidates": frozenset({"candidate_id", "channel", "source_version_id", "size_bytes", "replaces_material"}),
-    "canvas_profile": frozenset({"profile_id", "origin", "user_id"}),
-    "canvas_courses": frozenset({"canvas_course_id"}),
-    "canvas_items": frozenset({"canvas_course_id", "kind", "resource_id", "first_seen_at"}),
-    "canvas_collections": frozenset({"canvas_course_id", "started_at"}),
+    "canvas_profile": frozenset({"profile_id", "origin", "user_id", "generation"}),
+    "canvas_courses": frozenset({"canvas_course_id", "course_id", "generation"}),
+    "canvas_items": frozenset({"canvas_profile_id", "canvas_course_id", "kind", "resource_id", "first_seen_at"}),
+    "canvas_collections": frozenset({"canvas_course_id", "started_at", "profile_generation", "link_generation"}),
 }
 
 # Human-only columns (design §5.5). Only the gate commit path may set them.
@@ -122,7 +123,7 @@ TABLE_WRITERS: dict[str, frozenset[Actor]] = {
 ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = {
     (Actor.CANVAS_COLLECTOR, "activities"): (
         frozenset({"activity_id", "course_id", "title", "due_at", "created_at", "origin", "canvas_assignment_id",
-                   "canvas_updated_at", "updated_at"}),
+                   "canvas_updated_at", "updated_at", "canvas_profile_id", "canvas_course_id"}),
         frozenset({"title", "due_at", "canvas_updated_at", "updated_at"}),
     ),
     (Actor.CANVAS_COLLECTOR, "canvas_profile"): (frozenset(), frozenset({"token_state", "token_set_at"})),
