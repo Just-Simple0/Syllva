@@ -148,3 +148,29 @@ def test_locked_attachment_without_a_receipt_is_not_exportable(linked):  # noqa:
     client = login(linked, intake)
     assert client.get("/api/library/NET-M01/archived-pdf").json() == {"archive": None}
     assert client.post("/api/library/NET-M01/archived-pdf", json={"version": 1}).status_code == 409
+
+
+def test_failed_descriptor_wrapping_releases_open_file(linked, monkeypatch):  # noqa: F811
+    import errno
+    import os
+
+    from syllva.ui.archive_export import ArchiveExport
+
+    intake, _, material = archived(linked)
+    export = ArchiveExport(linked.reader(), intake.blobs)
+    original = export.lookup(material)
+    assert original is not None
+    seen = []
+
+    def fail(fd, mode):
+        assert mode == "rb"
+        seen.append(fd)
+        raise OSError(errno.EIO, "synthetic wrapping failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", fail)
+        assert export.open(original) is None
+    assert len(seen) == 1
+    with pytest.raises(OSError) as closed:
+        os.fstat(seen[0])
+    assert closed.value.errno == errno.EBADF

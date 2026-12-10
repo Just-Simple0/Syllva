@@ -64,6 +64,10 @@ const reconnectScenario = process.argv[4];
 if (process.argv[5]) {
   routes["GET /api/canvas/status"].inbox = JSON.parse(process.argv[5]);
 }
+const archiveRequests = [];
+if (reconnectScenario === "archived-pdf") {
+  routes["GET /api/library/NET-M01/archived-pdf"] = { archive: { title: p(0), version: 2 } };
+}
 const nativeExam = [];
 const examBegins = [];
 if (reconnectScenario === "exam-native") {
@@ -75,6 +79,11 @@ if (reconnectScenario === "exam-native") {
 }
 window.fetch = async (url, init) => {
   const key = ((init && init.method) || "GET") + " " + String(url).split("?")[0];
+  if (key === "POST /api/library/NET-M01/archived-pdf") {
+    archiveRequests.push({ data: JSON.parse(init.body), csrf: init.headers["X-Syllva-CSRF"] });
+    if (archiveRequests.length === 1) throw new Error("synthetic transport error");
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
   if (key === "POST /api/canvas/sync") {
     syncRequests.push(init.headers["X-Syllva-CSRF"]);
     if (reconnectScenario && reconnectScenario !== "success-empty" && syncRequests.length === 1) {
@@ -129,6 +138,19 @@ setTimeout(async () => {
   if (reconnectScenario === "success-empty") {
     window.dispatchEvent(new window.Event("online"));
     await new Promise((r) => setTimeout(r, 50));
+  }
+  let archive = null;
+  if (reconnectScenario === "archived-pdf") {
+    const actions = doc.getElementById("material-actions");
+    const button = [...actions.querySelectorAll("button")].find((b) => b.textContent === "보관된 PDF 저장 준비");
+    const status = actions.querySelector('p[role="status"]');
+    if (!button || !status) throw new Error("archived PDF controls are missing");
+    button.click();
+    await new Promise((r) => setTimeout(r, 5));
+    const afterError = { enabled: !button.disabled, text: status.textContent };
+    button.click();
+    await new Promise((r) => setTimeout(r, 5));
+    archive = { afterError, text: status.textContent, archiveRequests };
   }
   let study = null;
   if (reconnectScenario === "study-refresh") {
@@ -207,7 +229,7 @@ setTimeout(async () => {
   }
   process.stdout.write(JSON.stringify({
     tags: [...tags].sort(), attrs, text: doc.body.textContent, xss: window.__xss, hash: window.location.hash,
-    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study, preview, exam,
+    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study, preview, exam, archive,
     inbox: doc.querySelector('[aria-label="Canvas 받은편지함"]')?.textContent || null,
   }));
 }, 100);

@@ -108,21 +108,29 @@ class ArchiveExport:
             return selected if self.lookup(selected.original.material) == selected.original else None
 
     def open(self, original: Original) -> BinaryIO | None:
+        fd: int | None = None
+        handle: BinaryIO | None = None
         try:
             path = self.blobs.path_for(original.sha256)
             flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-            handle = os.fdopen(os.open(path, flags), "rb")
+            fd = os.open(path, flags)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size != original.size:
+                return None
+            handle = os.fdopen(fd, "rb")
+            fd = None  # ownership was transferred only after fdopen succeeded
+            if handle.read(5) != b"%PDF-":
+                return None
+            handle.seek(0)
+            original_handle, handle = handle, None
+            return original_handle
         except (OSError, BlobError):
             return None
-        try:
-            info = os.fstat(handle.fileno())
-            if stat.S_ISREG(info.st_mode) and info.st_size == original.size and handle.read(5) == b"%PDF-":
-                handle.seek(0)
-                return handle
-        except OSError:
-            pass
-        handle.close()
-        return None
+        finally:
+            if handle is not None:
+                handle.close()
+            elif fd is not None:
+                os.close(fd)
 
 
 def chunks(handle: BinaryIO, size: int) -> Iterator[bytes]:

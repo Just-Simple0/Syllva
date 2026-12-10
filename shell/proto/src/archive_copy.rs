@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_EXPORT: u64 = 200 * 1024 * 1024;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    DirectorySyncUnconfirmed,
+}
+
 struct Pending(PathBuf);
 
 impl Drop for Pending {
@@ -30,7 +36,7 @@ pub fn verify_and_save(
     size: u64,
     sha256: &str,
     still_selected: impl FnOnce() -> bool,
-) -> io::Result<()> {
+) -> io::Result<SaveOutcome> {
     if !destination.is_absolute()
         || destination.file_name().is_none()
         || size == 0
@@ -48,6 +54,8 @@ pub fn verify_and_save(
     let parent = destination
         .parent()
         .ok_or_else(|| invalid("no destination directory"))?;
+    #[cfg(unix)]
+    let directory = fs::File::open(parent);
     let mut random = [0u8; 16];
     getrandom::getrandom(&mut random)
         .map_err(|_| io::Error::other("cannot generate staging name"))?;
@@ -89,7 +97,17 @@ pub fn verify_and_save(
     // Same-directory hard link is an atomic no-clobber publish on filesystems
     // that support it. Do not fall back to a non-atomic copy/overwrite.
     fs::hard_link(&pending.0, destination)?;
-    Ok(())
+    drop(pending);
+    // Sync the published name (and staging-name removal), not just the bytes.
+    // If sync fails, the verified file already exists; never delete or retry it.
+    #[cfg(unix)]
+    if directory
+        .and_then(|directory| directory.sync_all())
+        .is_err()
+    {
+        return Ok(SaveOutcome::DirectorySyncUnconfirmed);
+    }
+    Ok(SaveOutcome::Saved)
 }
 
 #[cfg(test)]

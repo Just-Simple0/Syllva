@@ -154,7 +154,8 @@ async function showArchivedPdf(material, sequence, actions) {
   const archive = result.data.archive;
   if (!archive) return;
   const button = el("button", "보관된 PDF 저장 준비", { type: "button" });
-  const status = el("p", "", { role: "status" });
+  const status = el("p");
+  status.setAttribute("role", "status");
   button.addEventListener("click", async () => {
     button.disabled = true;
     const selected = await api("POST", path, { version: archive.version }).catch(() => null);

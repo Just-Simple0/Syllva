@@ -4,7 +4,7 @@ use serde::Deserialize;
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
-use syllva_shell_proto::archive_copy::{verify_and_save, MAX_EXPORT};
+use syllva_shell_proto::archive_copy::{verify_and_save, SaveOutcome, MAX_EXPORT};
 use syllva_shell_proto::relay::{shape_request, Jar};
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -79,7 +79,11 @@ impl Exchange {
         .then_some(sel)
     }
 
-    pub fn save(&self, selection: &Selection, destination: &Path) -> Result<(), &'static str> {
+    pub fn save(
+        &self,
+        selection: &Selection,
+        destination: &Path,
+    ) -> Result<SaveOutcome, &'static str> {
         if self.selection().as_ref() != Some(selection) {
             return Err("자료가 바뀌었거나 선택 시간이 지났습니다. 다시 선택해 주세요.");
         }

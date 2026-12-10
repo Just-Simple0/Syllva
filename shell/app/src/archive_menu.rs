@@ -8,7 +8,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use syllva_shell_proto::{relay::Jar, secret::ShellSecret};
+use syllva_shell_proto::{archive_copy::SaveOutcome, relay::Jar, secret::ShellSecret};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
 use crate::archive_http::Exchange;
@@ -120,7 +120,11 @@ pub fn start(app: &AppHandle, port: u16, key: &Arc<ShellSecret>, jar: &Arc<Mutex
         let result =
             tauri::async_runtime::spawn_blocking(move || exchange.save(&selection, &path)).await;
         let (text, level) = match result {
-            Ok(Ok(())) => ("보관 PDF를 저장했습니다.", MessageLevel::Info),
+            Ok(Ok(SaveOutcome::Saved)) => ("보관 PDF를 저장했습니다.", MessageLevel::Info),
+            Ok(Ok(SaveOutcome::DirectorySyncUnconfirmed)) => (
+                "PDF는 저장했지만 저장 위치의 디스크 동기화를 확인하지 못했습니다.",
+                MessageLevel::Warning,
+            ),
             Ok(Err(error)) => (error, MessageLevel::Warning),
             Err(_) => ("PDF를 저장하지 못했습니다.", MessageLevel::Warning),
         };
