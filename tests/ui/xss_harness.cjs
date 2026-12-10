@@ -49,7 +49,12 @@ routes["GET /api/study/sessions"] = { sessions: [
 ] };
 routes["GET /api/study/sessions/NET-S02/coverage"] = { materials: [], ranges: [] };
 routes["GET /api/study/sessions/NET-S01/coverage"] = { materials: [], ranges: [] };
-routes["GET /api/study/sessions/NET-S01/context"] = { evidence: [{ locator: "NET-M01:p1", text: p(0) }] };
+routes["GET /api/study/sessions/NET-S01/context"] = { context_id: "synthetic-study", warnings: [],
+  evidence: [{ locator: "NET-M01:p1", part: 1, parts: 1, text: p(0) },
+    { locator: "NET-M01:p2", part: 1, parts: 1, text: "not selected" }] };
+const previewRequests = [];
+let resolveLate;
+
 const syncRequests = [];
 const reconnectScenario = process.argv[4];
 window.fetch = async (url, init) => {
@@ -59,6 +64,13 @@ window.fetch = async (url, init) => {
     if (reconnectScenario && reconnectScenario !== "success-empty" && syncRequests.length === 1) {
       return { ok: false, status: 409, json: async () => ({ error: "SYNC_RUNNING" }) };
     }
+  }
+  if (key === "POST /api/study/sessions/NET-S01/evidence-preview") {
+    previewRequests.push(JSON.parse(init.body));
+    if (previewRequests.length > 1) await new Promise((resolve) => { resolveLate = resolve; });
+    return { ok: true, status: 200, json: async () => ({ evidence: [
+      { locator: "NET-M01:p1", part: 1, parts: 1, source_version: 1, text: p(0) }
+    ] }) };
   }
   let body = routes[key];
   if (key === "GET /api/canvas/status" && reconnectScenario === "success-empty") {
@@ -110,6 +122,31 @@ setTimeout(async () => {
     study = { opened, afterId: select.value, hidden: materialSection.hidden,
       evidence: doc.getElementById("evidence-list").textContent };
   }
+  let preview = null;
+  if (reconnectScenario === "study-preview") {
+    doc.getElementById("study-load").click();
+    await new Promise((r) => setTimeout(r, 30));
+    const select = doc.getElementById("study-session");
+    select.value = "NET-S01";
+    select.dispatchEvent(new window.Event("change"));
+    doc.getElementById("study-evidence-open").click();
+    await new Promise((r) => setTimeout(r, 30));
+    const [first] = doc.querySelectorAll("#study-pick-list input");
+    first.click();
+    const button = doc.getElementById("study-preview");
+    const list = doc.getElementById("study-preview-list");
+    button.click();
+    await new Promise((r) => setTimeout(r, 20));
+    const text = list.querySelector("pre").textContent;
+    const noHtml = list.querySelector("img, script") === null;
+    button.click();
+    select.value = "NET-S02";
+    select.dispatchEvent(new window.Event("change"));
+    resolveLate();
+    await new Promise((r) => setTimeout(r, 20));
+    preview = { text, noHtml, requests: previewRequests,
+      cleared: doc.getElementById("study-pick").hidden && list.textContent === "" };
+  }
   const tags = new Set([...doc.querySelectorAll("*")].map((e) => e.tagName.toLowerCase()));
   const attrs = [];
   for (const el of doc.querySelectorAll("*")) {
@@ -117,6 +154,6 @@ setTimeout(async () => {
   }
   process.stdout.write(JSON.stringify({
     tags: [...tags].sort(), attrs, text: doc.body.textContent, xss: window.__xss, hash: window.location.hash,
-    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study,
+    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study, preview,
   }));
 }, 100);

@@ -193,8 +193,83 @@ function bindStudy() {
   let options = [];
   let scope = 0;
   let shownEvidence = -1;
+  const pick = document.getElementById("study-pick"), picks = document.getElementById("study-pick-list");
+  const preview = document.getElementById("study-preview"), previews = document.getElementById("study-preview-list");
+  const previewStatus = document.getElementById("study-preview-status");
+  const previewWarning = document.getElementById("study-preview-warning");
+  let contextId = null, previewTurn = 0, choices = [];
+
+  function clearStudyPreview() {
+    previewTurn++;
+    contextId = null;
+    choices = [];
+    pick.hidden = true;
+    preview.disabled = true;
+    clear(picks);
+    clear(previews);
+    previewStatus.textContent = "";
+    previewWarning.textContent = "";
+  }
+
+  function installChoices(data) {
+    if (!data.context_id || !data.evidence.length) return;
+    contextId = data.context_id;
+    pick.hidden = false;
+    if ((data.warnings || []).some((warning) => warning.code === "PARTIAL_CONTEXT")) {
+      previewWarning.textContent = "이 차시의 원문 중 표시 한도에 든 일부만 선택할 수 있습니다.";
+    }
+    for (const source of data.evidence) {
+      const li = el("li");
+      const label = el("label");
+      const box = el("input", null, { type: "checkbox" });
+      label.appendChild(box);
+      const part = source.parts > 1 ? " · 조각 " + source.part + "/" + source.parts : "";
+      label.appendChild(el("span", source.locator + part));
+      li.appendChild(label);
+      picks.appendChild(li);
+      choices.push({ box, locator: source.locator, part: source.part });
+      box.addEventListener("change", () => {
+        previewTurn++;
+        clear(previews);
+        const n = choices.filter((c) => c.box.checked).length;
+        preview.disabled = !n;
+        previewStatus.textContent = n + "개를 선택했습니다.";
+      });
+    }
+  }
+
+  preview.addEventListener("click", async () => {
+    const selected = sessions.value, ctx = contextId, turn = ++previewTurn;
+    const selections = choices.filter((c) => c.box.checked).map(({ locator, part }) => ({ locator, part }));
+    if (!selected || !ctx || !selections.length) return;
+    clear(previews);
+    preview.disabled = true;
+    try {
+      const result = await api("POST", path(selected) + "/evidence-preview", { context_id: ctx, selections });
+      if (turn !== previewTurn || selected !== sessions.value || ctx !== contextId) return;
+      if (!result.ok) {
+        clearStudyPreview();
+        pick.hidden = false;
+        previewStatus.textContent = "원문 선택이 만료되었거나 바뀌었습니다. 확정 범위 원문을 다시 열어 주세요.";
+        return;
+      }
+      previewStatus.textContent = result.data.evidence.length + "개 원문 · 로컬 미리보기";
+      for (const source of result.data.evidence) {
+        const li = el("li");
+        li.appendChild(el("small", source.locator + " · v" + source.source_version + " · 조각 " + source.part));
+        li.appendChild(el("pre", source.text));
+        previews.appendChild(li);
+      }
+    } catch {
+      if (turn === previewTurn) previewStatus.textContent = "원문을 미리 볼 수 없습니다. 다시 시도하세요.";
+    } finally {
+      if (turn === previewTurn) preview.disabled = false;
+    }
+  });
+
 
   function clearStudyEvidence() {
+    clearStudyPreview();
     if (shownEvidence !== evidenceReadSequence) return;
     evidenceReadSequence++;
     document.getElementById("material-section").hidden = true;
@@ -285,6 +360,7 @@ function bindStudy() {
   document.getElementById("study-evidence-open").addEventListener("click", async () => {
     const selected = sessions.value;
     if (!selected) return;
+    clearStudyPreview();
     const turn = ++evidenceReadSequence;
     shownEvidence = turn;
     document.getElementById("material-section").hidden = false;
@@ -305,6 +381,7 @@ function bindStudy() {
       item.appendChild(el("pre", source.text));
       evidence.appendChild(item);
     }
+    installChoices(result.data);
   });
 }
 

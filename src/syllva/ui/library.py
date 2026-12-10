@@ -113,6 +113,7 @@ class LibraryApi:
             Route("/api/study/sessions/{key}/coverage", guarded(self.study_coverage, mutate=False), methods=["GET"]),
             Route("/api/study/sessions/{key}/coverage", guarded(self.add_coverage, mutate=True), methods=["POST"]),
             Route("/api/study/sessions/{key}/coverage/{link_id:int}", guarded(self.revoke_coverage, mutate=True), methods=["DELETE"]),
+            Route("/api/study/sessions/{key}/evidence-preview", guarded(self.study_preview, mutate=True), methods=["POST"]),
             Route("/api/study/sessions/{key}/context", guarded(self.study_context, mutate=False), methods=["GET"]),
             Route("/api/intake/candidates", guarded(self.candidates, mutate=False), methods=["GET"]),
             Route("/api/library/upload", guarded(self.upload, mutate=True), methods=["POST"]),
@@ -211,6 +212,39 @@ class LibraryApi:
         return JSONResponse({
             "session": dict(package.entity), "context_id": package.context_id, "warnings": list(package.warnings),
             "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts, "text": i.content} for i in package.sources],
+        })
+
+    async def study_preview(self, request: Request, session: Any) -> Response:
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return _error(400, "BAD_REQUEST")
+        if not isinstance(body, dict) or set(body) != {"context_id", "selections"}:
+            return _error(400, "BAD_REQUEST")
+        context_id, selections = body["context_id"], body["selections"]
+        if (not isinstance(context_id, str) or not 1 <= len(context_id) <= 96
+                or not isinstance(selections, list) or not 1 <= len(selections) <= 12):
+            return _error(400, "BAD_REQUEST")
+        pairs: list[tuple[str, int]] = []
+        for item in selections:
+            if (not isinstance(item, dict) or set(item) != {"locator", "part"}
+                    or not isinstance(item["locator"], str) or not 1 <= len(item["locator"]) <= 180
+                    or type(item["part"]) is not int or item["part"] < 1):
+                return _error(400, "BAD_REQUEST")
+            pairs.append((item["locator"], item["part"]))
+        if len(set(pairs)) != len(pairs):
+            return _error(400, "BAD_REQUEST")
+
+        def build() -> Any:
+            with self._service_lock:
+                return self._service.selected_study_evidence(
+                    request.path_params["key"], context_id, tuple(pairs), caller_scope=session.session_id,
+                )
+
+        items = await run_in_threadpool(build)
+        return JSONResponse({
+            "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts,
+                          "source_version": i.fingerprint.source_version, "text": i.content} for i in items],
         })
 
     async def activity_context(self, request: Request, session: Any) -> Response:
