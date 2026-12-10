@@ -215,6 +215,7 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
         log_event("CORE_MIGRATION_FAILED", error=type(exc).__name__)
         return EXIT_MIGRATION
 
+    from syllva.canvas.archive import CanvasArchive
     from syllva.canvas.client import LiveCanvasClient
     from syllva.canvas.credential import CanvasCredentials
     from syllva.canvas.sync import CanvasSync
@@ -237,7 +238,8 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     canvas_client = LiveCanvasClient()
     credentials = CanvasCredentials(db.writer(), verify=canvas_client.verify)
     credentials.recover()  # an interrupted token write/forget (R3 plan §6.1); keychain errors only defer it
-    canvas_sync = CanvasSync(db.writer(), credentials, verify=canvas_client.verify)
+    archive = CanvasArchive(db.writer(), intake, kick=worker.kick)
+    canvas_sync = CanvasSync(db.writer(), credentials, verify=canvas_client.verify, archive=archive)
     canvas_sync.recover()  # runs interrupted by the last Core stop (R3 plan §6.3)
     sock = bind_loopback()
     port = int(sock.getsockname()[1])

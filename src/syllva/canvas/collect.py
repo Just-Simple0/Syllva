@@ -265,6 +265,8 @@ def _attachments(raw: Any) -> list[dict[str, Any]]:
         out.append({"id": file_id, "display_name": _text(entry.get("display_name") or entry.get("filename")),
                     "size": _size(entry.get("size")), "content_type": _text(entry.get("content-type")),
                     "updated_at": _stamp(entry.get("updated_at") or entry.get("modified_at"))})
+        if any(entry.get(key, False) is not False for key in ("locked", "locked_for_user", "hidden", "hidden_for_user")):
+            out[-1]["locked"] = True
     return out
 
 
@@ -324,7 +326,10 @@ def collect_course(fetch: Fetch, canvas_course_id: str, *, origin: str = "https:
                        canvas_updated_at=_stamp(raw.get("updated_at")))
             if row["item_type"] == "File":
                 try:
-                    row["attachments"] = [{"id": _id(raw.get("content_id"))}]
+                    declared = {"id": _id(raw.get("content_id"))}
+                    if any(raw.get(key, False) is not False for key in ("locked", "locked_for_user", "hidden", "hidden_for_user")):
+                        declared["locked"] = True
+                    row["attachments"] = [declared]
                 except Incomplete:
                     row["attachments"] = []
             out["MODULE_ITEM"].append(row)

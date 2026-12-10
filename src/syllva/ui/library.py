@@ -64,6 +64,8 @@ def _candidate(c: Candidate) -> dict[str, Any]:
         "material_id": c.material_id, "duplicate_of": c.duplicate_of,
         "blockers": suggestion.get("blockers"), "suggested_kind": suggestion.get("suggested_kind"),
         "suggested_course_key": suggestion.get("suggested_course_key"),
+        "replaces_material_id": ((suggestion.get("canvas_replacement") or {}).get("material_id")
+                                 if c.state == "NEEDS_REVIEW" else None),
     }
 
 
@@ -110,6 +112,7 @@ class LibraryApi:
             Route("/api/library/{key}/classify", guarded(self.classify, mutate=True), methods=["POST"]),
             Route("/api/library/{key}/dismiss", guarded(self.dismiss, mutate=True), methods=["POST"]),
             Route("/api/library/{key}/replace", guarded(self.replace, mutate=True), methods=["POST"]),
+            Route("/api/library/{key}/canvas-replacement", guarded(self.canvas_replacement, mutate=True), methods=["POST"]),
             Route("/api/library/{key}", guarded(self.delete, mutate=True), methods=["DELETE"]),
             Route("/api/library/{key}/context", guarded(self.context, mutate=False), methods=["GET"]),
             Route("/api/library/{key}/chunk", guarded(self.chunk, mutate=False), methods=["GET"]),
@@ -235,6 +238,21 @@ class LibraryApi:
     async def dismiss(self, request: Request, session: Any) -> Response:
         key = request.path_params["key"]
         return JSONResponse(_candidate(await run_in_threadpool(lambda: self.intake.dismiss(key))))
+
+    async def canvas_replacement(self, request: Request, session: Any) -> Response:
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            return _error(400, "BAD_REQUEST")
+        if not isinstance(body, dict) or set(body) != {"material_id"} or not isinstance(body["material_id"], str):
+            return _error(400, "BAD_REQUEST")
+
+        def work() -> Candidate:
+            updated = self.intake.confirm_canvas_replacement(request.path_params["key"], body["material_id"])
+            self.kick()
+            return updated
+
+        return JSONResponse(_candidate(await run_in_threadpool(work)))
 
     async def replace(self, request: Request, session: Any) -> Response:
         spooled = await self._spool(request)

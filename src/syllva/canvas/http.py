@@ -18,6 +18,8 @@ from itertools import islice
 from typing import Any, Protocol, Self, cast
 from urllib.parse import parse_qsl, urljoin, urlsplit, urlunsplit
 
+from syllva.canvas.calendar import term_range
+
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_REQUESTS = 25
 OBSERVATION_MAX_REQUESTS = 60
@@ -684,10 +686,12 @@ def _course(payload: Any, token: str) -> dict[str, str]:
     if not isinstance(payload, dict) or not isinstance(payload.get("term"), dict):
         raise CanvasCheckError("PROVIDER_UNAVAILABLE")
     term = payload["term"]
+    dates = term_range(term.get("start_at"), term.get("end_at"))
     return cast(dict[str, str], _secret_free({
         "course_id": _id(payload.get("id")), "term_id": _id(term.get("id")),
         "term_name": _text(term.get("name"), token), "name": _text(payload.get("name"), token),
         "code": _text(payload.get("course_code"), token),
+        **({"term_starts_on": dates[0], "term_ends_on": dates[1]} if dates else {}),
     }, token))
 
 

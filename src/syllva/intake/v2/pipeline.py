@@ -31,6 +31,7 @@ exclusive OS lock), so no two workers run these steps concurrently.
 from __future__ import annotations
 
 import functools
+import io
 import json
 import re
 import secrets
@@ -42,9 +43,10 @@ from datetime import UTC, date, datetime
 from pathlib import PurePath
 from typing import Any, BinaryIO, TypeVar, cast
 
+from syllva.canvas.calendar import load as load_recording_calendar
 from syllva.domain.errors import PolicyViolation, SyllvaError
 from syllva.ingestion.local import IngestError, add_version, ingest_new, nfc
-from syllva.intake.classification.calendar import MatchStatus
+from syllva.intake.classification.calendar import CourseCalendar, MatchStatus
 from syllva.intake.classification.pipeline import (
     NOTE_CANVAS_WEEK_CONFLICT,
     ClassificationOutcome,
@@ -52,7 +54,7 @@ from syllva.intake.classification.pipeline import (
     classify_upload_item,
 )
 from syllva.intake.classification.rules import TRANSCRIPT_RULE_MIME, CourseAliasIndex
-from syllva.intake.classification.taxonomy import HandlingMode, Kind, handling_mode
+from syllva.intake.classification.taxonomy import HandlingMode, Kind, Origin, handling_mode
 from syllva.library.blobs import BlobStore, BlobTooLarge
 from syllva.normalization.local import normalize_source_version
 from syllva.state.v2.ownership import Actor, Owner
@@ -68,6 +70,18 @@ _MAX_SEQUENCE = 99  # entity ids are <CODE>-<T><NN> (domain/ids.py)
 
 class IntakeError(SyllvaError):
     code = "INTAKE_INVALID"
+
+
+class CanvasBindingChanged(IntakeError):
+    code = "CONNECTION_CHANGED"
+
+
+class CalendarChanged(IntakeError):
+    code = "CALENDAR_CHANGED"
+
+
+class SessionAmbiguous(IntakeError):
+    code = "SESSION_AMBIGUOUS"
 
 
 class IdSpaceExhausted(IntakeError):
@@ -166,6 +180,10 @@ class LocalIntake:
         mime_type: str | None = None,
         channel: str = "USER_DROP",
         course_hint: str | None = None,
+        provider: str = "local",
+        canvas_basis: dict[str, str] | None = None,
+        review_reason: str | None = None,
+        replacement: dict[str, Any] | None = None,
         now: str | None = None,
     ) -> Candidate:
         """Store the bytes and open a candidate (or record why they were not stored)."""
@@ -177,8 +195,17 @@ class LocalIntake:
             "candidate_id": candidate_id, "channel": channel, "display_name": name, "mime_type": mime_type,
             "created_at": stamp, "updated_at": stamp,
         }
+        hints: dict[str, Any] = {}
         if course_hint is not None:
-            base["suggestion_json"] = json.dumps({"course_hint": course_hint}, ensure_ascii=False, sort_keys=True)
+            hints["course_hint"] = course_hint
+        if canvas_basis is not None:
+            hints["canvas_basis"] = canvas_basis
+        if review_reason is not None:
+            hints["archive_review_reason"] = review_reason
+        if replacement is not None:
+            hints["canvas_replacement"] = replacement
+        if hints:
+            base["suggestion_json"] = json.dumps(hints, ensure_ascii=False, sort_keys=True)
         if PurePath(name).suffix.lower() not in NORMALIZER_BY_EXTENSION:
             return self._unsupported(base, "UNSUPPORTED_TYPE", f"{PurePath(name).suffix or '(none)'} is not supported yet")
         try:
@@ -186,7 +213,7 @@ class LocalIntake:
             with self.writer.transaction():
                 ingested = ingest_new(
                     self.writer, self.blobs, cast(BinaryIO, _ChunkReader(_bounded(stream, self.config.max_bytes))),
-                    display_name=name, mime_type=mime_type, now=stamp,
+                    display_name=name, mime_type=mime_type, provider=provider, now=stamp,
                 )
                 values = {**base, "source_version_id": ingested.source_version_id, "size_bytes": ingested.size_bytes}
                 live = None if ingested.created else self.writer.query_one(
@@ -206,6 +233,112 @@ class LocalIntake:
             return self._unsupported(base, "UNSUPPORTED_SIZE", f"larger than {self.config.max_bytes} bytes")
         return self.get(candidate_id)
 
+    @_serialized
+    def store_canvas_receipt(
+        self, *, scope: dict[str, str], course_hint: str, current: Callable[[], bool],
+        write_receipt: Callable[[str, int | None], None], stream: BinaryIO,
+        display_name: str, mime_type: str, review_reason: str | None, now: str,
+        previous_candidate: str | None = None, previous_version: int | None = None,
+        revision_proven: bool = False,
+    ) -> bool:
+        """Stable lock order: the intake lock precedes the writer; scope, intake and receipt commit together."""
+        with self.writer.transaction():
+            if not current():
+                return False
+            replacement = None
+            if previous_candidate is not None and previous_version is not None:
+                changed, review_reason, replacement = self.replace_from_source(
+                    previous_candidate, previous_version, stream, display_name=display_name, mime_type=mime_type,
+                    course_key=course_hint, revision_proven=revision_proven, now=now,
+                )
+                if changed is not None:
+                    write_receipt(*changed)
+                    return True
+                if replacement is None:
+                    prior_hints = self.get(previous_candidate).suggestion or {}
+                    prior = prior_hints.get("canvas_replacement")
+                    if isinstance(prior, dict) and prior_hints.get("course_hint") == course_hint:
+                        latest = self.writer.query_one(
+                            "SELECT v.id, f.display_name FROM materials m JOIN source_files f ON f.id = m.source_file_id "
+                            "JOIN source_versions v ON v.source_file_id = f.id WHERE m.material_id = ? "
+                            "AND f.deleted_at IS NULL ORDER BY v.source_version DESC LIMIT 1", (prior.get("material_id"),),
+                        )
+                        if (latest is not None and latest["id"] == prior.get("version_id")
+                                and PurePath(str(latest["display_name"])).suffix.lower() == PurePath(display_name).suffix.lower()):
+                            replacement, review_reason = prior, "REPLACES_VERIFIED"
+                stream.seek(0)
+            candidate = self.receive(stream, display_name=display_name, mime_type=mime_type,
+                                     channel="CANVAS", provider="canvas", course_hint=course_hint,
+                                     canvas_basis=scope, review_reason=review_reason, replacement=replacement, now=now)
+            row = self.writer.query_one("SELECT source_version_id FROM intake_candidates WHERE candidate_id = ?",
+                                        (candidate.candidate_id,))
+            assert row is not None
+            write_receipt(candidate.candidate_id, row["source_version_id"])
+        return True
+
+    def replace_from_source(
+        self, previous_candidate: str, previous_version: int, stream: BinaryIO, *, display_name: str,
+        mime_type: str, course_key: str, revision_proven: bool, now: str,
+    ) -> tuple[tuple[str, int] | None, str, dict[str, Any] | None]:
+        """Replace only a safe, unverified predecessor inside the scoped receipt transaction."""
+        if not self.writer.in_transaction:
+            raise RuntimeError("Canvas replacement requires the scoped receipt transaction")
+        target = self.writer.query_one(
+            "SELECT m.id, m.material_id, m.processing_status, f.display_name, f.source_id, f.id AS file_id, "
+            "COALESCE(u.verified, 0) AS verified FROM intake_candidates t "
+            "JOIN materials m ON m.id = t.material_id JOIN courses c ON c.id = m.course_id "
+            "JOIN source_files f ON f.id = m.source_file_id JOIN source_versions v ON v.source_file_id = f.id "
+            "AND v.id = t.source_version_id LEFT JOIN material_usage u ON u.material_id = m.id "
+            "WHERE t.candidate_id = ? AND t.source_version_id = ? AND t.channel = 'CANVAS' "
+            "AND c.course_key = ? AND f.provider = 'canvas' AND f.deleted_at IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM source_versions n WHERE n.source_file_id = f.id AND n.source_version > v.source_version) "
+            "AND NOT EXISTS (SELECT 1 FROM materials other WHERE other.source_file_id = f.id AND other.id <> m.id)",
+            (previous_candidate, previous_version, course_key),
+        )
+        if target is None:
+            return None, "CANVAS_REVISION_REVIEW", None
+        if target["verified"]:
+            same_type = PurePath(str(target["display_name"])).suffix.lower() == PurePath(display_name).suffix.lower()
+            expected = {"material_id": str(target["material_id"]), "version_id": previous_version} if same_type else None
+            return None, "REPLACES_VERIFIED", expected
+        if (not revision_proven or target["processing_status"] in ("PENDING", "PROCESSING")
+                or PurePath(str(target["display_name"])).suffix.lower() != PurePath(display_name).suffix.lower()
+                or self.writer.query_one(
+                    "SELECT 1 FROM intake_candidates WHERE material_id = ? AND state IN "
+                    "('AUTO_CONFIRMED','CONFIRMED','QUEUED','PROCESSING')", (target["id"],)) is not None):
+            return None, "CANVAS_REVISION_REVIEW", None
+        try:
+            version = add_version(
+                self.writer, self.blobs, str(target["source_id"]),
+                cast(BinaryIO, _ChunkReader(_bounded(stream, self.config.max_bytes))), now=now,
+            )
+        except IngestError:  # A historical byte-for-byte rollback is review-only.
+            return None, "CANVAS_REVISION_REVIEW", None
+        if not version.created:
+            return None, "CANVAS_REVISION_REVIEW", None
+        candidate = "INT-" + secrets.token_hex(6)
+        actor = Actor.CANVAS_COLLECTOR
+        self.writer.insert(Owner.CATALOG, actor, "intake_candidates", {
+            "candidate_id": candidate, "channel": "CANVAS", "display_name": display_name, "mime_type": mime_type,
+            "size_bytes": version.size_bytes, "source_version_id": version.source_version_id, "state": "RECEIVED",
+            "replaces_material": int(target["id"]), "created_at": now, "updated_at": now,
+        })
+        self.writer.transition_intake_state(actor, candidate, "AUTO_CONFIRMED",
+                                            values={"material_id": int(target["id"])}, now=now)
+        self.writer.transition_material_status(Actor.INGESTER, str(target["material_id"]), "PENDING")
+        return (candidate, version.source_version_id), "", None
+
+    def _canvas_basis_current(self, basis: object, course_key: object) -> bool:
+        if not isinstance(basis, dict) or not isinstance(course_key, str):
+            return False
+        return self.writer.query_one(
+            "SELECT 1 FROM canvas_courses k JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' "
+            "JOIN courses c ON c.id = k.course_id WHERE c.course_key = ? AND k.canvas_course_id = ? "
+            "AND k.generation = ? AND p.profile_id = ? AND p.generation = ?",
+            (course_key, basis.get("canvas_course_id"), basis.get("link_generation"),
+             basis.get("profile_id"), basis.get("profile_generation")),
+        ) is not None
+
     def _unsupported(self, base: dict[str, Any], code: str, message: str) -> Candidate:
         self.writer.insert(
             Owner.CATALOG, Actor.INGESTER, "intake_candidates",
@@ -224,34 +357,48 @@ class LocalIntake:
             return current  # already classified (re-run safe)
         self.writer.transition_intake_state(Actor.INGESTER, candidate_id, "CLASSIFYING", now=stamp)
         row = self.writer.query_one(
-            "SELECT c.display_name, c.mime_type, c.size_bytes, v.blob_sha256 FROM intake_candidates c "
+            "SELECT c.display_name, c.mime_type, c.size_bytes, c.channel, v.blob_sha256 FROM intake_candidates c "
             "JOIN source_versions v ON v.id = c.source_version_id WHERE c.candidate_id = ?",
             (candidate_id,),
         )
         assert row is not None
-        hint = (current.suggestion or {}).get("course_hint")
+        hints = {k: v for k, v in (current.suggestion or {}).items()
+                 if k in {"course_hint", "canvas_basis", "archive_review_reason", "canvas_replacement"}}
+        hint = hints.get("course_hint")
+        canvas_basis = hints.get("canvas_basis")
+        from_canvas = row["channel"] == "CANVAS"
+        observed_calendar: tuple[int, CourseCalendar] | None = None
         try:
             with self.blobs.open(str(row["blob_sha256"])) as handle:
                 head = handle.read(_PROBE_HEAD)
-            outcome = classify_upload_item(
-                name=str(row["display_name"]),
-                mime_type=row["mime_type"],
-                from_upload_folder=True,
-                explicit_course_key=hint if isinstance(hint, str) and self._course(hint) is not None else None,
-                origin=None,
-                alias_index=self._alias_index(),
-                semester=None,
-                calendar=None,  # recording calendar import is a later R1c slice; transcripts wait for the user
-                probe=SourceProbe(head, complete=int(row["size_bytes"] or 0) <= _PROBE_HEAD),
-            )
-            suggestion: dict[str, Any] = {**outcome.suggestion_fields(), **({"course_hint": hint} if hint else {})}
+            aliases = self._alias_index()
+            probe = SourceProbe(head, complete=int(row["size_bytes"] or 0) <= _PROBE_HEAD)
+            origin = Origin.PROFESSOR_SOURCE if from_canvas and self._canvas_basis_current(canvas_basis, hint) else None
+
+            def decide(calendar: CourseCalendar | None = None) -> ClassificationOutcome:
+                return classify_upload_item(
+                    name=str(row["display_name"]), mime_type=row["mime_type"], from_upload_folder=True,
+                    explicit_course_key=hint if isinstance(hint, str) and self._course(hint) is not None else None,
+                    origin=origin, alias_index=aliases, semester=None, calendar=calendar, probe=probe,
+                )
+
+            outcome = decide()
+            if outcome.kind is Kind.TRANSCRIPT and outcome.course_key is not None:
+                observed_calendar = load_recording_calendar(self.writer, outcome.course_key)
+                if observed_calendar is not None:
+                    outcome = decide(observed_calendar[1])
+            suggestion: dict[str, Any] = {**outcome.suggestion_fields(), **hints}
             suggestion["blockers"] = list(self._auto_blockers(outcome, hint))
+            if hints.get("archive_review_reason"):
+                suggestion["blockers"].append(hints["archive_review_reason"])
+            if from_canvas and not self._canvas_basis_current(canvas_basis, hint):
+                suggestion["blockers"].append("CONNECTION_CHANGED")
         except (PolicyViolation, sqlite3.Error):
             raise  # an invariant breach or a broken database is not a property of the file
         except Exception as exc:  # noqa: BLE001 - one unreadable file must not stall the worker (review of PR #46)
             outcome = None
             suggestion = {"blockers": ["CLASSIFY_ERROR"], "error": f"{type(exc).__name__}: {exc}"[:500],
-                          **({"course_hint": hint} if hint else {})}
+                          **hints}
         # Structure (review of PR #46, third finding of one class): once CLASSIFYING is committed the
         # candidate ALWAYS ends in AUTO_CONFIRMED or NEEDS_REVIEW. The automatic confirmation is its
         # own transaction; if anything in it refuses (id space, course, a future allocation rule) it
@@ -262,7 +409,20 @@ class LocalIntake:
             payload = json.dumps(suggestion, ensure_ascii=False, sort_keys=True, default=str)
             try:
                 with self.writer.transaction():
-                    material = self._create_material(Actor.INGESTER, candidate_id, outcome.course_key, outcome.kind.value, None, stamp)
+                    if from_canvas and not self._canvas_basis_current(canvas_basis, outcome.course_key):
+                        raise CanvasBindingChanged("the Canvas course link changed during classification")
+                    session_row = None
+                    if outcome.kind is Kind.TRANSCRIPT:
+                        refreshed = load_recording_calendar(self.writer, outcome.course_key)
+                        if (observed_calendar is None or refreshed is None or
+                                refreshed[0] != observed_calendar[0] or
+                                refreshed[1].revision_hash() != observed_calendar[1].revision_hash()):
+                            raise CalendarChanged("the recording calendar changed during classification")
+                        assert outcome.calendar is not None and outcome.calendar.entry is not None
+                        session_row = self._session_for_recording(
+                            outcome.course_key, outcome.calendar.entry.recorded_on.isoformat(), stamp)
+                    material = self._create_material(
+                        Actor.INGESTER, candidate_id, outcome.course_key, outcome.kind.value, session_row, stamp)
                     self.writer.transition_intake_state(
                         Actor.INGESTER, candidate_id, "AUTO_CONFIRMED",
                         values={"suggestion_json": payload, "material_id": material}, now=stamp,
@@ -370,6 +530,10 @@ class LocalIntake:
         """
 
         self._own_transactions()
+        return self._replace_file(material_id, stream, display_name=display_name, mime_type=mime_type, now=now)
+
+    def _replace_file(self, material_id: str, stream: BinaryIO, *, display_name: str,
+                      mime_type: str | None = None, now: str | None = None, channel: str = "USER_DROP") -> Candidate:
         stamp = now or _now()
         name = nfc(display_name)
         if PurePath(name).suffix.lower() not in NORMALIZER_BY_EXTENSION:
@@ -401,7 +565,7 @@ class LocalIntake:
                 self.writer.insert(
                     Owner.CATALOG, Actor.INGESTER, "intake_candidates",
                     {
-                        "candidate_id": candidate_id, "channel": "USER_DROP", "display_name": name, "mime_type": mime_type,
+                        "candidate_id": candidate_id, "channel": channel, "display_name": name, "mime_type": mime_type,
                         "size_bytes": version.size_bytes, "source_version_id": version.source_version_id, "state": "RECEIVED",
                         "replaces_material": int(target["id"]), "created_at": stamp, "updated_at": stamp,
                     },
@@ -418,6 +582,51 @@ class LocalIntake:
         except IngestError as exc:
             raise IntakeError(str(exc)) from exc
         return self.get(candidate_id)
+
+    @_serialized
+    def confirm_canvas_replacement(self, candidate_id: str, material_id: str, *, now: str | None = None) -> Candidate:
+        """An explicit user action. Apply the already archived bytes only to the presented target/version."""
+        self._own_transactions()
+        stamp = now or _now()
+        with self.writer.transaction():
+            candidate = self.get(candidate_id)
+            hints = candidate.suggestion or {}
+            expected = hints.get("canvas_replacement")
+            if (candidate.state != "NEEDS_REVIEW" or hints.get("archive_review_reason") != "REPLACES_VERIFIED"
+                    or not isinstance(expected, dict) or expected.get("material_id") != material_id):
+                raise IntakeError("this candidate is not a replacement for that material")
+            if not self._canvas_basis_current(hints.get("canvas_basis"), hints.get("course_hint")):
+                raise CanvasBindingChanged("the Canvas course link changed before the replacement")
+            latest = self.writer.query_one(
+                "SELECT v.id FROM materials m JOIN source_versions v ON v.source_file_id = m.source_file_id "
+                "WHERE m.material_id = ? ORDER BY v.source_version DESC LIMIT 1", (material_id,),
+            )
+            if latest is None or latest["id"] != expected.get("version_id"):
+                raise IntakeError("the target material has changed since the revision was saved")
+            saved = self.writer.query_one(
+                "SELECT v.blob_sha256, c.mime_type FROM intake_candidates c "
+                "JOIN source_versions v ON v.id = c.source_version_id JOIN canvas_files cf ON cf.candidate_id = c.candidate_id "
+                "WHERE c.candidate_id = ? AND c.channel = 'CANVAS' AND cf.status IN ('STORED', 'UNCHANGED') "
+                "AND NOT EXISTS (SELECT 1 FROM canvas_files n WHERE n.id > cf.id "
+                "AND n.canvas_profile_id = cf.canvas_profile_id AND n.canvas_course_id = cf.canvas_course_id "
+                "AND n.course_id = cf.course_id AND n.canvas_file_id = cf.canvas_file_id "
+                "AND n.status IN ('STORED','UNCHANGED') AND n.candidate_id IS NOT cf.candidate_id) "
+                "ORDER BY cf.id DESC LIMIT 1", (candidate_id,),
+            )
+            if saved is None:
+                raise IntakeError("a newer archived revision replaced this review item")
+            data = self.blobs.read_bytes(str(saved["blob_sha256"]), verify=True)
+            updated = self._replace_file(material_id, io.BytesIO(data), display_name=candidate.display_name,
+                                         mime_type=saved["mime_type"], now=stamp, channel="CANVAS")
+            applied = self.writer.query_one("SELECT source_version_id FROM intake_candidates WHERE candidate_id = ?",
+                                            (updated.candidate_id,))
+            assert applied is not None
+            self.writer.insert(Owner.CATALOG, Actor.UI_USER, "canvas_revision_acceptances", {
+                "archived_candidate_id": candidate_id, "applied_candidate_id": updated.candidate_id,
+                "applied_version_id": applied["source_version_id"], "confirmed_at": stamp,
+            })
+            self.writer.transition_intake_state(Actor.UI_USER, candidate_id, "DISMISSED", now=stamp)
+            return updated
 
     @_serialized
     def retry(self, candidate_id: str, *, now: str | None = None) -> Candidate:
@@ -589,11 +798,21 @@ class LocalIntake:
             raise IdSpaceExhausted("entity id space for this course is exhausted", details={"prefix": prefix})
         return f"{prefix}{number:02d}", number
 
-    def _create_session(self, course_key: str, held_on: str, stamp: str) -> int:
+    def _session_for_recording(self, course_key: str, held_on: str, stamp: str) -> int:
+        course_row, _ = self._code(course_key)
+        sessions = self.writer.query("SELECT id FROM sessions WHERE course_id = ? AND held_on = ? ORDER BY id LIMIT 2",
+                                     (course_row, held_on))
+        if len(sessions) > 1:
+            raise SessionAmbiguous("more than one session matches the recording date")
+        if sessions:
+            return int(sessions[0]["id"])
+        return self._create_session(course_key, held_on, stamp, actor=Actor.INGESTER)
+
+    def _create_session(self, course_key: str, held_on: str, stamp: str, *, actor: Actor = Actor.UI_USER) -> int:
         course_row, code = self._code(course_key)
         session_id, number = self._next_id("sessions", "session_id", course_row, f"{code}-S")  # §11.5: new sessions get max+1
         return self.writer.insert(
-            Owner.CATALOG, Actor.UI_USER, "sessions",
+            Owner.CATALOG, actor, "sessions",
             {"session_id": session_id, "course_id": course_row, "number": number, "held_on": held_on, "created_at": stamp},
         )
 
