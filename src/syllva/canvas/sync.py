@@ -34,7 +34,7 @@ from syllva.state.v2.ownership import Actor, Owner
 from syllva.state.v2.writer import StateWriter
 
 MAX_BRIEFING_ITEMS = 30
-_BRIEFING_FIELDS = ("title", "module_name", "week", "item_type", "canvas_updated_at", "attachment_json")
+_BRIEFING_FIELDS = ("title", "module_name", "week", "item_type", "canvas_updated_at", "attachment_json", "linked_assignment_id")
 MAX_ACTIVITY_SEQUENCE = 99
 _CODE = re.compile(r"[A-Z][A-Z0-9]*")
 COLLECTOR = Actor.CANVAS_COLLECTOR
@@ -326,6 +326,7 @@ class CanvasSync:
                 seen.add(row["resource_id"])
                 values = {"title": row["title"], "module_name": row["module_name"], "week": row["week"],
                           "item_type": row["item_type"], "due_at": self._local(row["due_at"]),
+                          "linked_assignment_id": row.get("linked_assignment_id"),
                           "canvas_updated_at": row["canvas_updated_at"],
                           "attachment_json": json.dumps(row["attachments"], ensure_ascii=False, separators=(",", ":")),
                           "active": 1, "last_seen_at": now}

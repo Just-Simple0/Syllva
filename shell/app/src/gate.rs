@@ -43,6 +43,26 @@ pub fn dialog_text(view: &Map<String, Value>) -> String {
     let (ids, prefixes) = (clean(view.get("source_ids")), clean(view.get("source_hash_prefixes")));
     let sources: Vec<String> = ids.iter().zip(prefixes.iter()).take(10).map(|(id, p)| format!("{id} (sha256 {p})")).collect();
     let seconds = view.get("expires_in_ms").and_then(Value::as_u64).unwrap_or(0) / 1000;
+    fn submission_label(status: &str) -> Option<&'static str> {
+        match status {
+            "NOT_SUBMITTED" => Some("제출 안 함"),
+            "SUBMITTED" => Some("제출함"),
+            "LATE_SUBMITTED" => Some("늦게 제출함"),
+            "EXCUSED" => Some("제출 면제"),
+            _ => None,
+        }
+    }
+    if let (Some(before), Some(after)) = (
+        submission_label(&text(view, "current_status")),
+        submission_label(&text(view, "new_status")),
+    ) {
+        return format!(
+            "{}\n\n대상: {}\nSyllva 상태: {before} → {after}\nCanvas에는 제출하거나 상태를 바꾸지 않습니다.\n남은 시간: 약 {}초",
+            text(view, "summary"),
+            text(view, "target_id"),
+            seconds
+        );
+    }
     format!(
         "{}\n\n대상: {}\n원본: {}\n남은 시간: 약 {}초",
         text(view, "summary"),

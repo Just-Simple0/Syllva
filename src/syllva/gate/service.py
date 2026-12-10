@@ -36,7 +36,8 @@ COOLDOWN_S = 2.0
 KEEP_TERMINAL_S = 300.0
 ENTITY_ID = re.compile(r"[A-Z][A-Z0-9]*-[A-Z][0-9]{2}")
 ACTIONS = ("VERIFY_MATERIAL", "CONFIRM_EXAM_SCOPE", "SET_SUBMISSION_STATUS", "ADOPT_AI_ARTIFACT")
-WIRED = {"VERIFY_MATERIAL"}  # errata E24: the other three are wired in R3/R5
+ACTIVITY_ID = re.compile(r"[A-Z][A-Z0-9]*-A[0-9]{2}")
+WIRED = {"VERIFY_MATERIAL", "SET_SUBMISSION_STATUS"}
 TERMINAL = {"COMMITTED", "REJECTED", "DENIED", "EXPIRED"}
 
 
@@ -102,18 +103,41 @@ class GateService:
             raise GateError("BAD_REQUEST", 400)
         if action not in WIRED:
             raise GateError("ACTION_NOT_AVAILABLE", 400)
-        if (not isinstance(params, Mapping) or set(params) != {"material_id"}
-                or not isinstance(params["material_id"], str) or not ENTITY_ID.fullmatch(params["material_id"])
-                or target_id != params["material_id"]):
+        if not isinstance(params, Mapping):
             raise GateError("BAD_REQUEST", 400)
-        target = fingerprints.material_target(self._writer.query_one, target_id)
-        if target is None:
-            raise GateError("TARGET_UNKNOWN", 404)
-        if target.verified:
-            raise GateError("ALREADY_DONE", 409)
-        clean = {"material_id": target_id}
-        summary = summaries.summarize(action, clean, {"title": target.title, "course": target.course})
-        digest = request_hash(action, target_id, clean, summary, target.fingerprint)
+        extra: dict[str, Any] = {}
+        if action == "SET_SUBMISSION_STATUS":
+            status = params.get("status")
+            if (set(params) != {"activity_id", "status"} or params["activity_id"] != target_id
+                    or not ACTIVITY_ID.fullmatch(target_id) or not isinstance(status, str)
+                    or status not in summaries.SUBMISSION_LABELS):
+                raise GateError("BAD_REQUEST", 400)
+            activity = fingerprints.activity_target(self._writer.query_one, target_id)
+            if activity is None:
+                raise GateError("TARGET_UNKNOWN", 404)
+            if activity.status == status:
+                raise GateError("ALREADY_DONE", 409)
+            clean = {"activity_id": target_id, "status": status}
+            summary = self._activity_summary(activity, clean)
+            fingerprint, title = activity.fingerprint, activity.title
+            source_ids: list[str] = []
+            source_prefixes: list[str] = []
+            extra = {"due_at": activity.due_at, "current_status": activity.status, "new_status": status}
+        else:
+            if (set(params) != {"material_id"} or not isinstance(params["material_id"], str)
+                    or not ENTITY_ID.fullmatch(params["material_id"]) or target_id != params["material_id"]):
+                raise GateError("BAD_REQUEST", 400)
+            target = fingerprints.material_target(self._writer.query_one, target_id)
+            if target is None:
+                raise GateError("TARGET_UNKNOWN", 404)
+            if target.verified:
+                raise GateError("ALREADY_DONE", 409)
+            clean = {"material_id": target_id}
+            summary = summaries.summarize(action, clean, {"title": target.title, "course": target.course})
+            fingerprint, title = target.fingerprint, target.title
+            source_ids = [target.source_id]
+            source_prefixes = [target.source_hash.removeprefix("sha256:")[:12]]
+        digest = request_hash(action, target_id, clean, summary, fingerprint)
         with self._lock:
             now = self._clock()
             self._expire(now)
@@ -124,8 +148,7 @@ class GateService:
             nonce_id = secrets.token_hex(16)
             self._records[nonce_id] = _Record(
                 nonce_id, session_id, window_label, action, target_id, clean, digest, summary,
-                summaries.label(target.title), [target.source_id], [target.source_hash.removeprefix("sha256:")[:12]],
-                now + TTL_S,
+                summaries.label(title), source_ids, source_prefixes, now + TTL_S, extra=extra,
             )
         log_event("GATE_BEGIN", action=action, target=target_id)
         return nonce_id
@@ -145,7 +168,7 @@ class GateService:
                 "t": "gate.view", "nonce_id": nonce_id, "summary": record.summary, "target_id": record.target_id,
                 "target_label": record.target_label, "source_ids": list(record.source_ids),
                 "source_hash_prefixes": list(record.source_prefixes), "request_hash": record.request_hash,
-                "expires_in_ms": max(0, int((record.deadline - now) * 1000)),
+                "expires_in_ms": max(0, int((record.deadline - now) * 1000)), **record.extra,
             }
 
     def deny(self, nonce_id: str) -> dict[str, Any]:
@@ -183,7 +206,8 @@ class GateService:
             refusal: str | None = "COMMIT_FAILED"
             try:
                 refusal = self._writer.commit_gate(
-                    action=record.action, target_kind="material", target_id=record.target_id,
+                    action=record.action, target_kind="activity" if record.action == "SET_SUBMISSION_STATUS" else "material",
+                    target_id=record.target_id, submission_status=record.params.get("status"),
                     request_hash=record.request_hash, nonce_id=nonce_id,
                     confirmed_at=datetime.now(UTC).isoformat(timespec="seconds"), shell_version=self._shell_version,
                     verify=lambda w: self._recheck(w, record),
@@ -207,6 +231,13 @@ class GateService:
     def _recheck(self, writer: StateWriter, record: _Record) -> str | None:
         """Runs inside commit_gate's BEGIN IMMEDIATE: the target as it is now, recomputed."""
 
+        if record.action == "SET_SUBMISSION_STATUS":
+            activity = fingerprints.activity_target(writer.query_one, record.target_id)
+            if activity is None or activity.status == record.params["status"]:
+                return "TARGET_CHANGED"
+            summary = self._activity_summary(activity, record.params)
+            digest = request_hash(record.action, record.target_id, record.params, summary, activity.fingerprint)
+            return None if digest == record.request_hash else "TARGET_CHANGED"
         target = fingerprints.material_target(writer.query_one, record.target_id)
         if target is None or target.verified:
             return "TARGET_CHANGED"
@@ -214,6 +245,11 @@ class GateService:
         if request_hash(record.action, record.target_id, record.params, summary, target.fingerprint) != record.request_hash:
             return "TARGET_CHANGED"
         return None
+
+    @staticmethod
+    def _activity_summary(activity: fingerprints.ActivityTarget, params: Mapping[str, Any]) -> str:
+        return summaries.summarize("SET_SUBMISSION_STATUS", params,
+                                   {"activity_title": activity.title, "due_at": activity.due_at})
 
     def _unusable(self, record: _Record | None, window_label: str) -> str | None:
         if record is None:

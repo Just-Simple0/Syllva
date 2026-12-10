@@ -68,6 +68,8 @@ from syllva.ephemeral.base import EphemeralStore
 from syllva.ephemeral.models import AllowedLocator, ResolvedEntity
 from syllva.library.blobs import BlobError, BlobStore
 from syllva.normalization.chunks import CHUNKS_SCHEMA, CHUNKS_SCHEMA_VERSION
+from syllva.retrieval.activity_scope import activity_basis
+from syllva.retrieval.assignment_signals import has_strong_assignment_signal
 from syllva.retrieval.natural import NaturalResolution, NaturalResolver
 from syllva.retrieval.ranking import score_texts
 from syllva.retrieval.schemas import RetrievalBudget
@@ -152,6 +154,7 @@ class RetrievalService:
         self.resolver = NaturalResolver(reader, ephemeral, today=today, semester_starts=semester_starts)
         # context_id -> {material_id: derivative + (locator, part) pieces used in that package}
         self._context_derivatives: dict[str, dict[str, _Packaged]] = {}
+        self._activity_contexts: dict[str, tuple[str, int]] = {}
         self._lock = threading.Lock()
 
     # -- resolution -------------------------------------------------------------
@@ -172,6 +175,39 @@ class RetrievalService:
     def get_session_context(self, session_id: str, *, caller_scope: str, query: str | None = None) -> ContextPackage:
         entity, sources = self._session(session_id)
         return self._package(entity, sources, caller_scope, query)
+
+    def get_activity_context(self, activity_id: str, *, caller_scope: str,
+                             query: str | None = None) -> ContextPackage:
+        """Expose official metadata separately from supporting evidence. Never fail open."""
+        self._require_scope(caller_scope)
+        basis = activity_basis(self.reader, activity_id)
+        if basis is None:
+            raise EntityUnknown("unknown activity", details={"activity_id": activity_id})
+        entity, revision, ids = basis
+        source_rows = [s for s in (self._current_source(key) for key in ids) if s is not None]
+        candidates, warnings, derivatives = self._collect(source_rows)
+        refused = {w["material_id"] for w in warnings if w.get("material_id")}
+        refused |= {e.entity_id for e in candidates if not e.content.strip() or has_strong_assignment_signal(e.content)}
+        allowed = [e for e in candidates if e.entity_id not in refused]
+        if refused:
+            warnings.append({"code": "ACTIVITY_SOURCE_WITHHELD", "count": len(refused)})
+        if activity_basis(self.reader, activity_id) != basis or revision is None or not allowed:
+            return ContextPackage(entity=entity, warnings=({"code": "ACTIVITY_CONTEXT_UNAVAILABLE"},),
+                                  protocol_version=PROTOCOL_VERSION)
+        fitting = self._fitting(allowed, warnings)
+        selected = (self._by_score(query, fitting, warnings) if query and query.strip()
+                    else self._in_order(fitting, limit=self.budget.max_evidence_items, chars=self.budget.max_total_chars))
+        if not selected:
+            return ContextPackage(entity=entity, warnings=tuple(warnings), protocol_version=PROTOCOL_VERSION)
+        if len(selected) < len(allowed):
+            warnings.append({"code": "PARTIAL_CONTEXT", "used": len(selected), "total": len(allowed)})
+        chosen = {e.entity_id for e in selected}
+        package = self._issue(entity, [s for s in source_rows if s.material_id in chosen], selected, warnings,
+                              derivatives, caller_scope)
+        assert package.context_id is not None
+        with self._lock:
+            self._activity_contexts[package.context_id] = (activity_id, revision)
+        return package
 
     def get_material_windows(
         self, material_id: str, *, caller_scope: str, window_chars: int | None = None, max_windows: int = DEFAULT_MAX_WINDOWS
@@ -216,6 +252,12 @@ class RetrievalService:
             raise LocatorNotAuthorized("invalid locator") from exc
         if not isinstance(parsed, (PageLocator, TimeLocator)):
             raise LocatorNotAuthorized("invalid locator")
+        with self._lock:
+            activity = self._activity_contexts.get(context_id)
+        if activity is not None:
+            basis = activity_basis(self.reader, activity[0])
+            if basis is None or basis[1] != activity[1] or parsed.entity_id not in basis[2]:
+                raise LocatorNotAuthorized("the activity context is no longer current")
         source = self._current_source(parsed.entity_id)
         if source is None:
             raise LocatorNotAuthorized("locator is not in a current context capability")
@@ -468,6 +510,7 @@ class RetrievalService:
         with self._lock:
             for stale_id in [c for c in self._context_derivatives if self.ephemeral.get_context_capability(c) is None]:
                 del self._context_derivatives[stale_id]
+                self._activity_contexts.pop(stale_id, None)
             self._context_derivatives[capability.context_id] = {
                 m: _Packaged(used_derivatives[m], frozenset(p)) for m, p in pieces.items()
             }

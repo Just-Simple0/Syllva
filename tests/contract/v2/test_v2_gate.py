@@ -450,3 +450,54 @@ def test_submission_labels_cover_exactly_the_schema_values(v2_db) -> None:  # ty
         text = summaries.summarize("SET_SUBMISSION_STATUS", {"activity_id": "NET-A01", "status": status},
                                    {"activity_title": "HW", "due_at": None})
         assert "마감 없음" in text and summaries.SUBMISSION_LABELS[status] in text
+
+
+@pytest.fixture
+def activity(v2_db: Database) -> str:
+    v2_db.connection.execute("INSERT INTO courses(id,course_key,name,code,semester,created_at) "
+                             "VALUES (1,'NET','Network','NET','2026-2',?)", (NOW,))
+    v2_db.connection.execute(
+        "INSERT INTO activities(course_id,activity_id,title,due_at,created_at) "
+        "VALUES (1,'NET-A01','Assignment 1','2026-11-10T23:59:00+09:00',?)", (NOW,))
+    return "NET-A01"
+
+
+def _begin_activity(gate: GateService, activity: str, status: str = "SUBMITTED") -> str:
+    return gate.begin(SESSION, WINDOW, "SET_SUBMISSION_STATUS", activity, {"activity_id": activity, "status": status})
+
+
+def test_activity_confirm_is_nonce_bound_atomic_and_replay_safe(gate, activity, v2_db):
+    service, _ = gate
+    nonce = _begin_activity(service, activity, "LATE_SUBMITTED")
+    view = service.view(nonce, WINDOW)
+    assert view["target_label"] == "Assignment 1" and view["current_status"] == "NOT_SUBMITTED"
+    assert view["new_status"] == "LATE_SUBMITTED" and "2026-11-10 23:59" in view["summary"]
+    assert view["source_ids"] == [] and view["source_hash_prefixes"] == []
+    tag = _mac(nonce, str(view["request_hash"]))
+    assert service.confirm(nonce, "notes", tag)["reason"] == "WRONG_WINDOW"
+    assert service.confirm(nonce, WINDOW, tag)["status"] == "COMMITTED"
+    assert service.confirm(nonce, WINDOW, tag)["status"] == "COMMITTED"
+    row = v2_db.connection.execute("SELECT submission_status, submission_gate_id FROM activities").fetchone()
+    assert row[0] == "LATE_SUBMITTED" and row[1] is not None
+    assert tuple(v2_db.connection.execute("SELECT target_kind,target_id FROM human_gate_log").fetchone()) == ("activity", activity)
+    assert tuple(v2_db.connection.execute("SELECT gate_id,used_by FROM human_gate_uses").fetchone()) == (row[1], "activities:" + activity)
+    with pytest.raises(GateError, match="ALREADY_DONE"):
+        _begin_activity(service, activity, "LATE_SUBMITTED")
+
+
+@pytest.mark.parametrize(("column", "new"), [("title", "Changed assignment"), ("due_at", None)])
+def test_activity_changes_refuse_and_leave_no_gate_writes(gate, activity, v2_db, column, new):
+    service, _ = gate
+    nonce = _begin_activity(service, activity)
+    v2_db.connection.execute(f"UPDATE activities SET {column}=? WHERE activity_id=?", (new, activity))
+    result = _confirm(service, nonce)
+    assert result["status"] == "REJECTED" and result["reason"] == "TARGET_CHANGED"
+    assert result["superseded"] is True
+    assert not v2_db.connection.execute("SELECT id FROM human_gate_log").fetchall()
+
+
+@pytest.mark.parametrize("status", ["LATE", "APPROVED", ["SUBMITTED"], None])
+def test_activity_bad_status_fails_before_nonce(gate, activity, status):
+    service, _ = gate
+    with pytest.raises(GateError, match="BAD_REQUEST"):
+        _begin_activity(service, activity, status)
