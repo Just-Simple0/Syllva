@@ -107,3 +107,9 @@ def test_ui_sources_use_no_html_sinks() -> None:
         source = path.read_text(encoding="utf-8")
         for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "DOMParser", "eval(", "new Function"):
             assert sink not in source, (path.name, sink)
+
+
+def test_refreshing_study_sessions_keeps_selection_and_hides_old_evidence() -> None:
+    result = _run("study-refresh")
+    assert result["study"] == {"opened": True, "afterId": "NET-S01", "hidden": True, "evidence": ""}
+    assert result["xss"] == []

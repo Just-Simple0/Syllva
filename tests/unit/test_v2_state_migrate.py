@@ -141,7 +141,7 @@ def test_canvas_scope_migration_preserves_but_does_not_attribute_005_history(
         )
     monkeypatch.setattr(migrate, "bundled_migrations", bundled)
     with open_database(data) as db:
-        assert db.applied_migrations == [6, 7, 8, 9, 10, 11] and db.backup_path is not None
+        assert db.applied_migrations == [6, 7, 8, 9, 10, 11, 12] and db.backup_path is not None
         conn = db.connection
         assert tuple(conn.execute("SELECT id,canvas_profile_id,title FROM canvas_items").fetchone()) == (
             7, "", "Legacy item",

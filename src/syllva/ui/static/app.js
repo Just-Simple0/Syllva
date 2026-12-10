@@ -182,6 +182,132 @@ async function openMaterial(material) {
   }
 }
 
+function bindStudy() {
+  const sessions = document.getElementById("study-session");
+  const materials = document.getElementById("study-material");
+  const form = document.getElementById("study-range-form");
+  const ranges = document.getElementById("study-ranges");
+  const units = document.getElementById("study-units");
+  const first = document.getElementById("study-first");
+  const last = document.getElementById("study-last");
+  let options = [];
+  let scope = 0;
+  let shownEvidence = -1;
+
+  function clearStudyEvidence() {
+    if (shownEvidence !== evidenceReadSequence) return;
+    evidenceReadSequence++;
+    document.getElementById("material-section").hidden = true;
+    clear(document.getElementById("evidence-list"));
+  }
+
+  function unit() {
+    return options[materials.selectedIndex]?.kind === "TRANSCRIPT" ? "SECOND" : "PAGE";
+  }
+
+  function labelUnits() {
+    const time = unit() === "SECOND";
+    first.min = last.min = time ? "0" : "1";
+    units.textContent = time ? "초 단위 (예: 1분 30초 → 90)" : "페이지 번호 (양끝 포함)";
+  }
+
+  function path(key) {
+    return "/api/study/sessions/" + encodeURIComponent(key);
+  }
+
+  async function loadCoverage() {
+    const selected = sessions.value;
+    const turn = ++scope;
+    clear(ranges);
+    clear(materials);
+    options = [];
+    form.hidden = true;
+    if (!selected) return;
+    const result = await api("GET", path(selected) + "/coverage");
+    if (turn !== scope || selected !== sessions.value) return;
+    if (!result.ok) {
+      ranges.appendChild(el("li", "진도 정보를 불러올 수 없습니다."));
+      return;
+    }
+    options = result.data.materials;
+    for (const material of options) {
+      materials.appendChild(el("option", material.title + " · " + material.material_id + " v" + material.source_version));
+    }
+    form.hidden = !options.length;
+    labelUnits();
+    if (result.data.truncated) ranges.appendChild(el("li", "항목이 많아 첫 250건만 표시합니다."));
+    for (const range of result.data.ranges) {
+      const item = el("li", range.title + " v" + range.source_version + " · " + range.first_at + "–" + range.last_at
+        + (range.unit === "SECOND" ? "초" : "쪽") + (range.current ? "" : " · 이전 버전"));
+      const revoke = el("button", "연결 해제", { type: "button" });
+      revoke.addEventListener("click", async () => {
+        const result = await api("DELETE", path(selected) + "/coverage/" + encodeURIComponent(range.id));
+        show(result.ok ? "진도 연결을 해제했습니다." : "진도 연결을 해제하지 못했습니다.");
+        if (result.ok) clearStudyEvidence();
+        if (selected === sessions.value) await loadCoverage();
+      });
+      item.appendChild(revoke);
+      ranges.appendChild(item);
+    }
+  }
+
+  document.getElementById("study-load").addEventListener("click", async () => {
+    const result = await api("GET", "/api/study/sessions");
+    if (!result.ok) {
+      show("차시를 불러오지 못했습니다.");
+      return;
+    }
+    const earlier = sessions.value;
+    clearStudyEvidence();
+    clear(sessions);
+    for (const session of result.data.sessions) {
+      const option = el("option", session.course_name + " · " + session.held_on + " · " + session.session_id);
+      option.value = session.session_id;
+      sessions.appendChild(option);
+    }
+    if (result.data.sessions.some((session) => session.session_id === earlier)) sessions.value = earlier;
+    show(!result.data.sessions.length ? "아직 등록된 차시가 없습니다."
+      : result.data.truncated ? "최근 차시 250건만 표시합니다." : "차시를 불러왔습니다.");
+    await loadCoverage();
+  });
+  sessions.addEventListener("change", () => { clearStudyEvidence(); return loadCoverage(); });
+  materials.addEventListener("change", labelUnits);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const selected = sessions.value, material = options[materials.selectedIndex];
+    if (!selected || !material) return;
+    const result = await api("POST", path(selected) + "/coverage", { material_id: material.material_id,
+      source_version: material.source_version, unit: unit(), start: first.valueAsNumber, end: last.valueAsNumber });
+    show(result.ok ? "차시에 진도 범위를 확정했습니다." : "진도를 확정하지 못했습니다: " + result.data.error);
+    if (result.ok) clearStudyEvidence();
+    if (selected === sessions.value) await loadCoverage();
+  });
+  document.getElementById("study-evidence-open").addEventListener("click", async () => {
+    const selected = sessions.value;
+    if (!selected) return;
+    const turn = ++evidenceReadSequence;
+    shownEvidence = turn;
+    document.getElementById("material-section").hidden = false;
+    document.getElementById("material-title").textContent = selected + " · 확정한 진도 근거";
+    document.getElementById("material-meta").textContent = "선택한 범위 안에서 완전히 확인된 원문만 표시합니다.";
+    clear(document.getElementById("material-actions"));
+    const evidence = document.getElementById("evidence-list");
+    clear(evidence);
+    const result = await api("GET", path(selected) + "/context");
+    if (turn !== evidenceReadSequence || sessions.value !== selected) return;
+    if (!result.ok || !result.data.evidence.length) {
+      evidence.appendChild(el("li", "확정 범위에 표시할 수 있는 원문이 없습니다."));
+      return;
+    }
+    for (const source of result.data.evidence) {
+      const item = el("li");
+      item.appendChild(el("small", source.locator));
+      item.appendChild(el("pre", source.text));
+      evidence.appendChild(item);
+    }
+  });
+}
+
 async function refresh() {
   const [library, review] = await Promise.all([api("GET", "/api/library/items"), api("GET", "/api/intake/candidates")]);
   if (library.ok) {
@@ -566,6 +692,7 @@ async function start() {
   show("준비됨");
   bindUpload();
   bindCanvas();
+  bindStudy();
   await Promise.all([refresh(), loadCanvas(), pollCanvas()]);
 }
 

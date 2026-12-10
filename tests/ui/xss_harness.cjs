@@ -43,6 +43,13 @@ const routes = {
   "GET /api/canvas/courses": { courses: PAYLOADS.map((_, i) => ({ canvas_course_id: String(100 + i), name: p(i),
     code: p(i + 1), term_name: p(i + 2), linked_course_key: p(i + 3) })) },
 };
+routes["GET /api/study/sessions"] = { sessions: [
+  { course_name: "Networks", held_on: "2026-09-08", session_id: "NET-S02" },
+  { course_name: "Networks", held_on: "2026-09-01", session_id: "NET-S01" }
+] };
+routes["GET /api/study/sessions/NET-S02/coverage"] = { materials: [], ranges: [] };
+routes["GET /api/study/sessions/NET-S01/coverage"] = { materials: [], ranges: [] };
+routes["GET /api/study/sessions/NET-S01/context"] = { evidence: [{ locator: "NET-M01:p1", text: p(0) }] };
 const syncRequests = [];
 const reconnectScenario = process.argv[4];
 window.fetch = async (url, init) => {
@@ -85,6 +92,24 @@ setTimeout(async () => {
     window.dispatchEvent(new window.Event("online"));
     await new Promise((r) => setTimeout(r, 50));
   }
+  let study = null;
+  if (reconnectScenario === "study-refresh") {
+    const loadStudy = doc.getElementById("study-load");
+    const select = doc.getElementById("study-session");
+    const materialSection = doc.getElementById("material-section");
+    loadStudy.click();
+    await new Promise((r) => setTimeout(r, 20));
+    select.value = "NET-S01";
+    select.dispatchEvent(new window.Event("change"));
+    await new Promise((r) => setTimeout(r, 20));
+    doc.getElementById("study-evidence-open").click();
+    await new Promise((r) => setTimeout(r, 20));
+    const opened = !materialSection.hidden && doc.getElementById("evidence-list").textContent.includes(p(0));
+    loadStudy.click();
+    await new Promise((r) => setTimeout(r, 20));
+    study = { opened, afterId: select.value, hidden: materialSection.hidden,
+      evidence: doc.getElementById("evidence-list").textContent };
+  }
   const tags = new Set([...doc.querySelectorAll("*")].map((e) => e.tagName.toLowerCase()));
   const attrs = [];
   for (const el of doc.querySelectorAll("*")) {
@@ -92,6 +117,6 @@ setTimeout(async () => {
   }
   process.stdout.write(JSON.stringify({
     tags: [...tags].sort(), attrs, text: doc.body.textContent, xss: window.__xss, hash: window.location.hash,
-    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests,
+    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study,
   }));
 }, 100);

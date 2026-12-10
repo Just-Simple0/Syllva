@@ -38,6 +38,7 @@ TABLE_OWNERS: dict[str, Owner] = {
     "courses": Owner.CATALOG,
     "course_aliases": Owner.CATALOG,
     "sessions": Owner.CATALOG,
+    "session_coverage": Owner.CATALOG,
     "materials": Owner.CATALOG,
     "material_usage": Owner.CATALOG,
     "activities": Owner.CATALOG,
@@ -76,6 +77,8 @@ IMMUTABLE_COLUMNS: dict[str, frozenset[str]] = {
     "user_notes": frozenset({"note_id"}),
     "courses": frozenset({"course_key"}),
     "sessions": frozenset({"session_id"}),
+    "session_coverage": frozenset({"id", "session_id", "material_id", "source_version_id", "unit",
+                                   "first_at", "last_at", "created_at"}),
     "source_files": frozenset({"source_id"}),
     "intake_candidates": frozenset({"candidate_id", "channel", "source_version_id", "size_bytes", "replaces_material"}),
     "canvas_profile": frozenset({"profile_id", "origin", "user_id", "generation"}),
@@ -118,6 +121,7 @@ ACTOR_TABLES: dict[Actor, frozenset[str]] = {
 }
 # A table only some actors may write (whatever the owner matrix allows).
 TABLE_WRITERS: dict[str, frozenset[Actor]] = {
+    "session_coverage": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
     "canvas_items": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_collections": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_files": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
@@ -127,6 +131,10 @@ TABLE_WRITERS: dict[str, frozenset[Actor]] = {
 # Columns an actor may set on a table: (insert, update). The collector's activity updates
 # are further limited to origin='CANVAS' rows by StateWriter (R3 plan §6.2).
 ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = {
+    (Actor.UI_USER, "session_coverage"): (
+        frozenset({"session_id", "material_id", "source_version_id", "unit", "first_at", "last_at", "created_at"}),
+        frozenset({"revoked_at"}),
+    ),
     (Actor.CANVAS_COLLECTOR, "activities"): (
         frozenset({"activity_id", "course_id", "title", "due_at", "created_at", "origin", "canvas_assignment_id",
                    "canvas_updated_at", "updated_at", "canvas_profile_id", "canvas_course_id"}),

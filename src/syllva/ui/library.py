@@ -29,6 +29,7 @@ from syllva.domain.errors import SyllvaError
 from syllva.ephemeral.memory import MemoryEphemeralStore
 from syllva.ingestion.local import IngestError
 from syllva.intake.v2 import Candidate, IntakeError, LocalIntake
+from syllva.study.coverage import SessionCoverage
 from syllva.library.blobs import BlobError, BlobStore
 from syllva.retrieval.service import EntityUnknown, LocatorNotAuthorized, RetrievalService
 from syllva.state.v2.database import Database
@@ -76,6 +77,7 @@ class LibraryApi:
         self.intake = intake
         self.kick = kick
         self.upload_limit = upload_limit
+        self.coverage = SessionCoverage(db.writer())
         self._service = RetrievalService(db.reader(), blobs, MemoryEphemeralStore())
         self._service_lock = threading.Lock()
 
@@ -107,6 +109,11 @@ class LibraryApi:
 
         return [
             Route("/api/library/items", guarded(self.items, mutate=False), methods=["GET"]),
+            Route("/api/study/sessions", guarded(self.study_sessions, mutate=False), methods=["GET"]),
+            Route("/api/study/sessions/{key}/coverage", guarded(self.study_coverage, mutate=False), methods=["GET"]),
+            Route("/api/study/sessions/{key}/coverage", guarded(self.add_coverage, mutate=True), methods=["POST"]),
+            Route("/api/study/sessions/{key}/coverage/{link_id:int}", guarded(self.revoke_coverage, mutate=True), methods=["DELETE"]),
+            Route("/api/study/sessions/{key}/context", guarded(self.study_context, mutate=False), methods=["GET"]),
             Route("/api/intake/candidates", guarded(self.candidates, mutate=False), methods=["GET"]),
             Route("/api/library/upload", guarded(self.upload, mutate=True), methods=["POST"]),
             Route("/api/library/{key}/classify", guarded(self.classify, mutate=True), methods=["POST"]),
@@ -160,6 +167,49 @@ class LibraryApi:
         package = await run_in_threadpool(build)
         return JSONResponse({
             "material_id": request.path_params["key"], "context_id": package.context_id, "warnings": list(package.warnings),
+            "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts, "text": i.content} for i in package.sources],
+        })
+
+    async def study_sessions(self, request: Request, session: Any) -> Response:
+        sessions = await run_in_threadpool(self.coverage.sessions)
+        return JSONResponse({"sessions": sessions[:250], "truncated": len(sessions) > 250})
+
+    async def study_coverage(self, request: Request, session: Any) -> Response:
+        key = request.path_params["key"]
+
+        def read() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            return self.coverage.materials(key), self.coverage.ranges(key)
+
+        materials, ranges = await run_in_threadpool(read)
+        return JSONResponse({"materials": materials[:250], "ranges": ranges[:250],
+                             "truncated": max(len(materials), len(ranges)) > 250})
+
+    async def add_coverage(self, request: Request, session: Any) -> Response:
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            return _error(400, "BAD_REQUEST")
+        keys = {"material_id", "source_version", "unit", "start", "end"}
+        if not isinstance(body, dict) or set(body) != keys or not isinstance(body["material_id"], str):
+            return _error(400, "BAD_REQUEST")
+        link_id = await run_in_threadpool(
+            self.coverage.record, request.path_params["key"], body["material_id"], body["source_version"],
+            body["unit"], body["start"], body["end"],
+        )
+        return JSONResponse({"id": link_id}, status_code=201)
+
+    async def revoke_coverage(self, request: Request, session: Any) -> Response:
+        revoked = await run_in_threadpool(self.coverage.revoke, request.path_params["key"], request.path_params["link_id"])
+        return JSONResponse({"ok": True}) if revoked else _error(404, "NOT_FOUND")
+
+    async def study_context(self, request: Request, session: Any) -> Response:
+        def build() -> Any:
+            with self._service_lock:
+                return self._service.get_study_context(request.path_params["key"], caller_scope=session.session_id)
+
+        package = await run_in_threadpool(build)
+        return JSONResponse({
+            "session": dict(package.entity), "context_id": package.context_id, "warnings": list(package.warnings),
             "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts, "text": i.content} for i in package.sources],
         })
 
