@@ -30,6 +30,7 @@ from syllva.ephemeral.memory import MemoryEphemeralStore
 from syllva.ingestion.local import IngestError
 from syllva.intake.v2 import Candidate, IntakeError, LocalIntake
 from syllva.study.coverage import SessionCoverage
+from syllva.study.exam_drafts import ExamDrafts
 from syllva.library.blobs import BlobError, BlobStore
 from syllva.retrieval.service import EntityUnknown, LocatorNotAuthorized, RetrievalService
 from syllva.state.v2.database import Database
@@ -78,6 +79,7 @@ class LibraryApi:
         self.kick = kick
         self.upload_limit = upload_limit
         self.coverage = SessionCoverage(db.writer())
+        self.exam_drafts = ExamDrafts(db.writer())
         self._service = RetrievalService(db.reader(), blobs, MemoryEphemeralStore())
         self._service_lock = threading.Lock()
 
@@ -109,6 +111,9 @@ class LibraryApi:
 
         return [
             Route("/api/library/items", guarded(self.items, mutate=False), methods=["GET"]),
+            Route("/api/study/exams", guarded(self.exams, mutate=False), methods=["GET"]),
+            Route("/api/study/exams", guarded(self.propose_exam, mutate=True), methods=["POST"]),
+            Route("/api/study/exams/materials", guarded(self.exam_materials, mutate=False), methods=["GET"]),
             Route("/api/study/sessions", guarded(self.study_sessions, mutate=False), methods=["GET"]),
             Route("/api/study/sessions/{key}/coverage", guarded(self.study_coverage, mutate=False), methods=["GET"]),
             Route("/api/study/sessions/{key}/coverage", guarded(self.add_coverage, mutate=True), methods=["POST"]),
@@ -170,6 +175,22 @@ class LibraryApi:
             "material_id": request.path_params["key"], "context_id": package.context_id, "warnings": list(package.warnings),
             "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts, "text": i.content} for i in package.sources],
         })
+
+    async def exams(self, request: Request, session: Any) -> Response:
+        rows, courses = await run_in_threadpool(lambda: (self.exam_drafts.list(), self.exam_drafts.courses()))
+        return JSONResponse({"exams": rows[:50], "courses": courses[:250], "truncated": len(rows) > 50 or len(courses) > 250})
+
+    async def exam_materials(self, request: Request, session: Any) -> Response:
+        rows = await run_in_threadpool(self.exam_drafts.materials, request.query_params.get("course", ""))
+        return JSONResponse({"materials": rows[:250], "truncated": len(rows) > 250})
+
+    async def propose_exam(self, request: Request, session: Any) -> Response:
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            return _error(400, "BAD_REQUEST")
+        exam, revision = await run_in_threadpool(self.exam_drafts.save, body)
+        return JSONResponse({"exam_id": exam, "revision": revision, "state": "PROVISIONAL"}, status_code=201)
 
     async def study_sessions(self, request: Request, session: Any) -> Response:
         sessions = await run_in_threadpool(self.coverage.sessions)

@@ -196,3 +196,65 @@ def test_preview_rechecks_coverage_after_its_last_read(study, monkeypatch):
     monkeypatch.setattr(retrieval, "get_source_chunk", invalidate_after_read)
     with pytest.raises(LocatorNotAuthorized, match="no longer current"):
         retrieval.selected_study_evidence("NET-S01", original.context_id, pick, caller_scope="ui")
+
+
+def test_exam_draft_revision_is_explicit_and_never_confirms_scope(study, v2_db):
+    from starlette.testclient import TestClient
+
+    from syllva.ui.http import create_app
+    from syllva.ui.library import LibraryApi
+    from syllva.ui.sessions import SessionStore
+
+    intake, coverage, _, chapter, chapter3 = study
+    coverage.record("NET-S01", chapter, 1, "PAGE", 1, 2)
+    coverage.record("NET-S02", chapter, 1, "PAGE", 3, 3)
+    coverage.record("NET-S02", chapter3, 1, "PAGE", 1, 1)
+
+    port, origin = 49154, "syllva://localhost"
+    sessions = SessionStore()
+    library = LibraryApi(v2_db, intake.blobs, intake, kick=lambda: None, upload_limit=intake.config.max_bytes)
+    app = create_app(sessions, port=port, allowed_origins=(origin,), library=library)
+    base = "/api/study/exams"
+    client = TestClient(app, base_url=f"http://127.0.0.1:{port}", headers={"Origin": origin})
+    pick = {"material_id": chapter, "source_version": 1, "unit": "PAGE", "start": 2, "end": 3}
+    proposal = {"exam_id": None, "expected_revision": 0, "course_key": "NET", "title": "중간고사",
+                "notice_revision": "공지 1차", "ranges": [pick]}
+    assert client.get(base).status_code == 401
+    assert client.post(base, json=proposal).status_code == 401
+    csrf = client.post("/api/session", json={"bootstrap": sessions.issue_bootstrap("main")}).json()["csrf"]
+    assert client.post(base, json=proposal).status_code == 403
+    client.headers["X-Syllva-CSRF"] = csrf
+    assert client.get(base).json()["exams"] == []  # confirmed lectures are not exams
+    assert [x["material_id"] for x in client.get(base + "/materials", params={"course": "NET"}).json()["materials"]] == [chapter, chapter3]
+    assert client.post(base, json={**proposal, "scope_confirmed": True}).status_code == 409
+    assert client.post(base, json={**proposal, "course_key": "ALG"}).status_code == 409
+    assert client.post(base, json={**proposal, "ranges": [{**pick, "source_version": 2}]}).status_code == 409
+    assert client.post(base, json={**proposal, "ranges": [pick, pick]}).status_code == 409
+    saved = client.post(base, json=proposal)
+    assert saved.status_code == 201
+    exam = saved.json()["exam_id"]
+    assert exam == "NET-E01"
+    [first] = client.get(base).json()["exams"]
+    assert first["state"] == "PROVISIONAL" and first["ranges"] == [pick]
+    assert "source_hash" not in saved.text and "source_row_id" not in client.get(base).text
+
+    change = {**proposal, "exam_id": exam, "expected_revision": 1, "notice_revision": "공지 2차"}
+    assert client.post(base, json=change).json()["revision"] == 2  # same material, changed notice
+    assert client.post(base, json=change).status_code == 409  # stale edit
+    [second] = client.get(base).json()["exams"]
+    assert second["notice_revision"] == "공지 2차" and second["revision"] == 2 and second["ranges"] == [pick]
+    revised_range = {**pick, "start": 3}
+    assert client.post(base, json={**change, "expected_revision": 2, "ranges": [revised_range]}).json()["revision"] == 3
+    [third] = client.get(base).json()["exams"]
+    assert third["ranges"] == [revised_range]  # only the explicit exam range
+    snapshots = list(v2_db.connection.execute("SELECT basis_hash, ranges_json FROM exam_scope_drafts ORDER BY revision"))
+    assert len({s["basis_hash"] for s in snapshots}) == 3
+    assert snapshots[0]["ranges_json"] == snapshots[1]["ranges_json"] != snapshots[2]["ranges_json"]
+    assert v2_db.connection.execute("SELECT scope_confirmed, scope_gate_id FROM exams").fetchone()[:] == (0, None)
+    assert v2_db.connection.execute("SELECT count(*) FROM human_gate_log").fetchone()[0] == 0
+
+    newer = intake.replace(chapter, io.BytesIO(make_pdf_bytes(["Replacement chapter"])), display_name="Lec.1 fixture.pdf",
+                           mime_type="application/pdf")
+    assert intake.process(newer.candidate_id).state == "READY"
+    [old] = client.get(base).json()["exams"]
+    assert old["state"] == "STALE" and old["ranges"] == [revised_range]

@@ -43,6 +43,7 @@ TABLE_OWNERS: dict[str, Owner] = {
     "material_usage": Owner.CATALOG,
     "activities": Owner.CATALOG,
     "exams": Owner.CATALOG,
+    "exam_scope_drafts": Owner.CATALOG,
     "intake_candidates": Owner.CATALOG,  # intake review queue (spec §11): ingester + the user's confirmation
     "blob_refs": Owner.SYSTEM,
     "jobs": Owner.SYSTEM,
@@ -122,6 +123,7 @@ ACTOR_TABLES: dict[Actor, frozenset[str]] = {
 # A table only some actors may write (whatever the owner matrix allows).
 TABLE_WRITERS: dict[str, frozenset[Actor]] = {
     "session_coverage": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
+    "exam_scope_drafts": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
     "canvas_items": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_collections": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_files": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
@@ -131,6 +133,10 @@ TABLE_WRITERS: dict[str, frozenset[Actor]] = {
 # Columns an actor may set on a table: (insert, update). The collector's activity updates
 # are further limited to origin='CANVAS' rows by StateWriter (R3 plan §6.2).
 ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = {
+    (Actor.UI_USER, "exam_scope_drafts"): (
+        frozenset({"exam_row_id", "revision", "title", "notice_revision", "ranges_json", "basis_hash", "created_at"}),
+        frozenset(),
+    ),
     (Actor.UI_USER, "session_coverage"): (
         frozenset({"session_id", "material_id", "source_version_id", "unit", "first_at", "last_at", "created_at"}),
         frozenset({"revoked_at"}),

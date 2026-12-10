@@ -124,3 +124,16 @@ def test_study_preview_exact_selection_and_late_result() -> None:
         {"context_id": "synthetic-study", "selections": [{"locator": "NET-M01:p1", "part": 1}]},
         {"context_id": "synthetic-study", "selections": [{"locator": "NET-M01:p1", "part": 1}]},
     ]
+
+
+def test_exam_draft_needs_explicit_ranges_and_never_sends_confirmation() -> None:
+    state = _run("exam-draft")["exam"]
+    assert isinstance(state, dict)
+    assert state["before"] and state["noHtml"] and state["active"] == "NET-E01"
+    assert "아직 확정되지 않았습니다" in state["after"]
+    first, second = state["examRequests"]
+    assert first == {"exam_id": None, "expected_revision": 0, "course_key": "NET", "title": PAYLOADS[0],
+                     "notice_revision": "synthetic notice 1", "ranges": [
+                         {"material_id": "NET-M01", "source_version": 1, "unit": "PAGE", "start": 2, "end": 3}
+                     ]}
+    assert second == {**first, "exam_id": "NET-E01", "expected_revision": 1, "notice_revision": "synthetic notice 2"}
