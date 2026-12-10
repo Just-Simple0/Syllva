@@ -7,12 +7,14 @@ const staticDir = process.argv[2];
 const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
 const dom = new JSDOM(html, { url: "http://syllva.localhost/", runScripts: "outside-only" });
 const w = dom.window;
+const originalTimeout = w.setTimeout.bind(w);
+w.setTimeout = (fn, delay) => originalTimeout(fn, delay === 1500 ? 8 : delay);
 const doc = w.document;
 const node = (id) => doc.getElementById("audio-" + id);
 const tick = () => new Promise((resolve) => setTimeout(resolve, 15));
 const preview = '[00:00:00] TCP <img src=x onerror="alert(1)">';
 const calls = [];
-let owned = false, deletes = 0, imports = 0;
+let owned = false, deletes = 0, imports = 0, importReads = 0;
 const route = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 w.fetch = async (url, init) => {
   calls.push([url, init]);
@@ -27,10 +29,15 @@ w.fetch = async (url, init) => {
     deletes += 1;
     throw new Error("not dispatched");
   }
+  if (url === "/api/transcription/synthetic" && imports) {
+    importReads += 1;
+    if (importReads === 1) return route({ state: "IMPORTING" });
+    owned = false;
+    return route({ error: "NOT_FOUND" }, 404);
+  }
   if (url === "/api/transcription/synthetic") return route({ state: "READY", preview, truncated: true });
   if (url === "/api/transcription/synthetic/import") {
     imports += 1;
-    owned = false;
     return route({ error: "CORE_UNREACHABLE" }, 502);
   }
   if (url === "/api/library/items") return route({ items: [] });
@@ -56,9 +63,13 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(deletes, 1);
     assert.equal(node("preview").textContent, preview);
     assert.equal(node("preview-panel").hidden, false);
+    const readsBefore = calls.filter(([url]) => url === "/api/intake/candidates").length;
     node("import").click();
     await tick();
+    await tick();
     assert.equal(imports, 1);
+    assert.equal(importReads, 2);
+    assert.ok(calls.filter(([url]) => url === "/api/intake/candidates").length > readsBefore);
     assert.equal(node("preview-panel").hidden, true);
     assert.equal(node("run").disabled, false);
     assert.match(node("status").textContent, /확인 목록/);

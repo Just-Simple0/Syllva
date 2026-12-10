@@ -352,7 +352,7 @@ function bindAudio() {
     note.textContent = "";
     discard.hidden = true;
   };
-  const schedule = () => { timer = setTimeout(poll, 1500); };
+  const schedule = (fallback) => { timer = setTimeout(() => poll(fallback), 1500); };
   function clearJob() {
     if (timer !== null) clearTimeout(timer);
     timer = null;
@@ -360,7 +360,7 @@ function bindAudio() {
     run.disabled = false;
     clearPreview();
   }
-  async function poll() {
+  async function poll(fallback) {
     const expected = job;
     if (!expected) return;
     try {
@@ -368,10 +368,11 @@ function bindAudio() {
       if (expected !== job) return;
       if (result.status === 404 || result.status === 401) {
         clearJob();
-        setStatus("초안을 찾지 못했습니다. 앱에 다시 연결한 뒤 시도하세요.");
+        setStatus(fallback || "초안을 찾지 못했습니다. 앱에 다시 연결한 뒤 시도하세요.");
+        if (fallback && result.status === 404) await refresh();
       } else if (!result.ok) {
-        setStatus("임시 연결 오류입니다. 작업 상태를 다시 확인합니다.");
-        schedule();
+        setStatus(fallback || "임시 연결 오류입니다. 작업 상태를 다시 확인합니다.");
+        schedule(fallback);
       } else if (result.data.state === "READY") {
         preview.textContent = result.data.preview;
         note.textContent = result.data.truncated
@@ -384,13 +385,13 @@ function bindAudio() {
         discard.hidden = false;
         setStatus("전사할 수 없습니다: " + result.data.error);
       } else {
-        setStatus("로컬에서 전사 중입니다…");
-        schedule();
+        setStatus(fallback || "로컬에서 전사 중입니다…");
+        schedule(fallback);
       }
     } catch {
       if (expected === job) {
-        setStatus("연결이 끊겼습니다. 작업 상태를 다시 확인합니다.");
-        schedule();
+        setStatus(fallback || "연결이 끊겼습니다. 작업 상태를 다시 확인합니다.");
+        schedule(fallback);
       }
     }
   }
@@ -411,7 +412,7 @@ function bindAudio() {
       form.hidden = false;
       if (config.data.job_id) {
         job = config.data.job_id;
-        await poll();
+        await poll(fallback);
       } else {
         clearJob();
         setStatus(fallback || "파일은 이 컴퓨터에서만 처리합니다.");
