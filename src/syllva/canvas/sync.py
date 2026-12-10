@@ -18,7 +18,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from datetime import UTC, datetime, tzinfo
 from typing import Any, Protocol
 
@@ -60,6 +60,12 @@ def live_fetch(origin: str, token: str) -> Iterator[Fetch]:
 
 def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _log_inbox_failure(code: str) -> None:
+    # File diagnostics are best-effort, not part of the optional Inbox state.
+    with suppress(OSError):
+        log_event(code)
 
 
 class CanvasSync:
@@ -240,14 +246,14 @@ class CanvasSync:
         try:
             return self._inbox.starting(profile)
         except Exception:  # noqa: BLE001 -- optional storage must not stop course collection
-            log_event("CANVAS_INBOX_START_FAILED")
+            _log_inbox_failure("CANVAS_INBOX_START_FAILED")
             return False
 
     def _close_pending_inbox(self, profile: Mapping[str, Any]) -> None:
         try:
             self._inbox.incomplete(profile)
         except Exception:  # noqa: BLE001 -- never mask course results or the original failure
-            log_event("CANVAS_INBOX_CLOSE_FAILED")
+            _log_inbox_failure("CANVAS_INBOX_CLOSE_FAILED")
 
     def _check_inbox(self, profile: Mapping[str, Any], origin: str, token: CanvasToken) -> None:
         if self._open_inbox is None or not self._same_profile(profile):
@@ -262,7 +268,7 @@ class CanvasSync:
                 snapshot = read_inbox(guarded_fetch, origin=origin, monotonic=self._monotonic)
             self._inbox.complete(profile, snapshot, self._now())
         except Exception:  # noqa: BLE001 -- the run's cleanup marks the scan incomplete
-            log_event("CANVAS_INBOX_SCAN_FAILED")
+            _log_inbox_failure("CANVAS_INBOX_SCAN_FAILED")
 
     def _principal(self, origin: str, token: CanvasToken, user_id: str) -> str | None:
         """None when ``users/self`` is still the connected user, else a FAILED reason."""

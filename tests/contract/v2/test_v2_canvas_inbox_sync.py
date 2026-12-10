@@ -12,6 +12,7 @@ from starlette.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from support.keychain import MemoryKeychain
+from syllva.canvas import sync as sync_module
 from syllva.canvas.credential import CanvasCredentials, CanvasToken
 from syllva.canvas.http import CanvasCheckError, CanvasResponse
 from syllva.canvas.sync import CanvasSync
@@ -196,7 +197,12 @@ def test_inbox_storage_start_rolls_back_only_its_write(env, v2_db, monkeypatch):
             raise OSError("LOCAL_STORAGE_FAILURE_DETAIL")
         return row_id
 
+    def fail_start_log(event, **fields):
+        if event == "CANVAS_INBOX_START_FAILED":
+            raise OSError("LOG_UNAVAILABLE")
+
     monkeypatch.setattr(writer, "insert", fail_after_insert)
+    monkeypatch.setattr(sync_module, "log_event", fail_start_log)
     assert sync.start()
     sync.wait(5)
     status = sync.status()
@@ -231,3 +237,35 @@ def test_course_finalization_failure_closes_open_inbox_attempt(env, v2_db, monke
     assert writer.query_one("SELECT snapshot_json FROM canvas_inbox_baselines")[0] == snapshot
     assert stub.calls == [1, 2]
     assert "LOCAL_STORAGE_FAILURE_DETAIL" not in repr(status)
+
+
+@pytest.mark.parametrize("operation", ["scan", "close"])
+def test_optional_inbox_log_failure_does_not_change_course_result(operation, env, v2_db, monkeypatch):
+    sync, stub, credentials = env
+    sync.run()
+    first = sync.status()["inbox"]["last_complete"]
+    _link_empty_course(sync, credentials, v2_db)
+    attempts = []
+
+    def fail_log(event, **fields):
+        if event == f"CANVAS_INBOX_{operation.upper()}_FAILED":
+            attempts.append(event)
+            raise OSError("LOG_UNAVAILABLE")
+
+    monkeypatch.setattr(sync_module, "log_event", fail_log)
+    if operation == "scan":
+        stub.fail = True
+    else:
+        def fail_close(_profile):
+            raise OSError("LOCAL_STORAGE_FAILURE_DETAIL")
+
+        monkeypatch.setattr(sync._inbox, "incomplete", fail_close)
+
+    [course] = sync.run()
+    assert course["status"] == "COMPLETE"
+    assert attempts == [f"CANVAS_INBOX_{operation.upper()}_FAILED"]
+    inbox = sync.status()["inbox"]
+    if operation == "scan":
+        assert inbox["state"] == "INCOMPLETE" and inbox["last_complete"] == first
+    else:
+        assert inbox["state"] == "COMPLETE" and inbox["last_complete"]["since"] == first["through"]

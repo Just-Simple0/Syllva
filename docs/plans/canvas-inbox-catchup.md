@@ -20,9 +20,20 @@ the **entire current Syllva data directory** (including the current database
 and `blobs/`) intact. In a separate data directory, use the blob files from that
 copy and restore a verified `backups/state-*-pre-migration.sqlite3` whose schema
 is supported by the older Core as `state.sqlite3`. Select the backup by its
-recorded migrations, not its timestamp alone. Point only the older Core at
-this separate directory via `SYLLVA_DATA_DIR`. The backup holds SQLite data,
-not the blobs or system keychain, and restoring it does not carry over any
-post-backup database writes (including unrelated course or study changes).
-Do not overwrite the current library or remove migration records to force a
-downgrade.
+recorded migrations, not its timestamp alone. A SQL backup alone does not
+carry the blob bytes, the system keychain or any post-backup database writes.
+
+**Do not start the older Core with the current OS user's credential store**,
+even with a separate `SYLLVA_DATA_DIR` or with networking disconnected. Canvas
+startup recovery can delete a profile's keychain entry when the restored
+database contains an interrupted connect or forget. The credential is keyed by
+profile, not by data directory, so that deletion could affect the current
+library.
+
+Start the older Core only under a separate OS user or in a separate VM with
+an isolated, initially empty credential store and no access to the current
+store. Point that instance to the restored directory via `SYLLVA_DATA_DIR`
+and do not copy or share keychain entries. If you cannot isolate credentials,
+inspect the backup without starting Core or open the current library with a
+compatible newer Core instead. Do not overwrite the current library or remove
+migration records to force a downgrade.
