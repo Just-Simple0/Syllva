@@ -37,7 +37,9 @@ KEEP_TERMINAL_S = 300.0
 ENTITY_ID = re.compile(r"[A-Z][A-Z0-9]*-[A-Z][0-9]{2}")
 ACTIONS = ("VERIFY_MATERIAL", "CONFIRM_EXAM_SCOPE", "SET_SUBMISSION_STATUS", "ADOPT_AI_ARTIFACT")
 ACTIVITY_ID = re.compile(r"[A-Z][A-Z0-9]*-A[0-9]{2}")
-WIRED = {"VERIFY_MATERIAL", "SET_SUBMISSION_STATUS"}
+WIRED = {"VERIFY_MATERIAL", "SET_SUBMISSION_STATUS", "CONFIRM_EXAM_SCOPE"}
+EXAM_ID = re.compile(r"[A-Z][A-Z0-9]*-E[0-9]{2}")
+MATERIAL_ID = re.compile(r"[A-Z][A-Z0-9]*-M[0-9]{2}")
 TERMINAL = {"COMMITTED", "REJECTED", "DENIED", "EXPIRED"}
 
 
@@ -67,6 +69,7 @@ class _Record:
     superseded: bool = False
     finished: float | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    exam_draft_id: int | None = None
 
 
 def request_hash(action: str, target_id: str, params: Mapping[str, Any], summary: str, fingerprint: str) -> str:
@@ -84,12 +87,14 @@ class GateService:
         secret: Secret | None,
         shell_version: str,
         clock: Callable[[], float] = time.monotonic,
+        exam_target: Callable[[StateWriter, str], fingerprints.ExamTarget | None] | None = None,
     ) -> None:
         self._writer = writer
         self._alive = session_alive
         self._secret = secret
         self._shell_version = shell_version
         self._clock = clock
+        self._exam_target = exam_target
         self._lock = threading.Lock()
         self._records: dict[str, _Record] = {}
         self._cooldown: dict[str, float] = {}
@@ -106,6 +111,7 @@ class GateService:
         if not isinstance(params, Mapping):
             raise GateError("BAD_REQUEST", 400)
         extra: dict[str, Any] = {}
+        exam_draft_id: int | None = None
         if action == "SET_SUBMISSION_STATUS":
             status = params.get("status")
             if (set(params) != {"activity_id", "status"} or params["activity_id"] != target_id
@@ -123,6 +129,25 @@ class GateService:
             source_ids: list[str] = []
             source_prefixes: list[str] = []
             extra = {"due_at": activity.due_at, "current_status": activity.status, "new_status": status}
+        elif action == "CONFIRM_EXAM_SCOPE":
+            material_ids = params.get("material_ids")
+            if (set(params) != {"exam_id", "material_ids"} or params["exam_id"] != target_id
+                    or not EXAM_ID.fullmatch(target_id) or len(target_id) > 124
+                    or not isinstance(material_ids, list) or not 1 <= len(material_ids) <= 12
+                    or not all(isinstance(key, str) and len(key) <= 80 and MATERIAL_ID.fullmatch(key) for key in material_ids)
+                    or len(set(material_ids)) != len(material_ids)):
+                raise GateError("BAD_REQUEST", 400)
+            if self._exam_target is None:
+                raise GateError("ACTION_NOT_AVAILABLE", 400)
+            exam = self._exam_target(self._writer, target_id)
+            if exam is None or sorted(material_ids) != [key for key, _ in exam.material_hashes]:
+                raise GateError("TARGET_CHANGED", 409)
+            clean = {"exam_id": target_id, "material_ids": sorted(material_ids)}
+            summary = self._exam_summary(exam, clean)
+            fingerprint, title = exam.fingerprint, exam.title
+            source_ids = [key for key, _ in exam.material_hashes]
+            source_prefixes = [digest.removeprefix("sha256:")[:12] for _, digest in exam.material_hashes]
+            exam_draft_id = exam.draft_id
         else:
             if (set(params) != {"material_id"} or not isinstance(params["material_id"], str)
                     or not ENTITY_ID.fullmatch(params["material_id"]) or target_id != params["material_id"]):
@@ -148,7 +173,7 @@ class GateService:
             nonce_id = secrets.token_hex(16)
             self._records[nonce_id] = _Record(
                 nonce_id, session_id, window_label, action, target_id, clean, digest, summary,
-                summaries.label(title), source_ids, source_prefixes, now + TTL_S, extra=extra,
+                summaries.label(title), source_ids, source_prefixes, now + TTL_S, extra=extra, exam_draft_id=exam_draft_id,
             )
         log_event("GATE_BEGIN", action=action, target=target_id)
         return nonce_id
@@ -206,8 +231,10 @@ class GateService:
             refusal: str | None = "COMMIT_FAILED"
             try:
                 refusal = self._writer.commit_gate(
-                    action=record.action, target_kind="activity" if record.action == "SET_SUBMISSION_STATUS" else "material",
-                    target_id=record.target_id, submission_status=record.params.get("status"),
+                    action=record.action, target_kind={
+                        "SET_SUBMISSION_STATUS": "activity", "CONFIRM_EXAM_SCOPE": "exam",
+                    }.get(record.action, "material"),
+                    target_id=record.target_id, submission_status=record.params.get("status"), exam_draft_id=record.exam_draft_id,
                     request_hash=record.request_hash, nonce_id=nonce_id,
                     confirmed_at=datetime.now(UTC).isoformat(timespec="seconds"), shell_version=self._shell_version,
                     verify=lambda w: self._recheck(w, record),
@@ -238,6 +265,14 @@ class GateService:
             summary = self._activity_summary(activity, record.params)
             digest = request_hash(record.action, record.target_id, record.params, summary, activity.fingerprint)
             return None if digest == record.request_hash else "TARGET_CHANGED"
+        if record.action == "CONFIRM_EXAM_SCOPE":
+            exam = self._exam_target(writer, record.target_id) if self._exam_target is not None else None
+            if (exam is None or exam.draft_id != record.exam_draft_id
+                    or record.params["material_ids"] != [key for key, _ in exam.material_hashes]):
+                return "TARGET_CHANGED"
+            summary = self._exam_summary(exam, record.params)
+            digest = request_hash(record.action, record.target_id, record.params, summary, exam.fingerprint)
+            return None if digest == record.request_hash else "TARGET_CHANGED"
         target = fingerprints.material_target(writer.query_one, record.target_id)
         if target is None or target.verified:
             return "TARGET_CHANGED"
@@ -245,6 +280,13 @@ class GateService:
         if request_hash(record.action, record.target_id, record.params, summary, target.fingerprint) != record.request_hash:
             return "TARGET_CHANGED"
         return None
+
+    @staticmethod
+    def _exam_summary(exam: fingerprints.ExamTarget, params: Mapping[str, Any]) -> str:
+        return summaries.summarize("CONFIRM_EXAM_SCOPE", params, {
+            "exam_title": exam.title, "course": exam.course, "notice": exam.notice, "revision": exam.revision,
+            "ranges": exam.ranges, "basis_hash": exam.basis_hash,
+        })
 
     @staticmethod
     def _activity_summary(activity: fingerprints.ActivityTarget, params: Mapping[str, Any]) -> str:

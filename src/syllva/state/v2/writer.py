@@ -280,6 +280,7 @@ class StateWriter:
         shell_version: str,
         verify: Callable[[StateWriter], str | None],
         submission_status: str | None = None,
+        exam_draft_id: int | None = None,
     ) -> str | None:
         """The only writer of human-only columns (spec §6.6, design §5.1(d)).
 
@@ -291,18 +292,21 @@ class StateWriter:
         Plain INSERT/UPDATE only (errata E9). Must be the outermost transaction.
         """
 
-        if (action, target_kind) not in {("VERIFY_MATERIAL", "material"), ("SET_SUBMISSION_STATUS", "activity")}:
+        if (action, target_kind) not in {("VERIFY_MATERIAL", "material"), ("SET_SUBMISSION_STATUS", "activity"), ("CONFIRM_EXAM_SCOPE", "exam")}:
             raise PolicyViolation("gate action and target kind do not match", details={"action": action})
-        if (target_kind == "material" and submission_status is not None) or (
+        if (target_kind != "activity" and submission_status is not None) or (
             target_kind == "activity" and (not isinstance(submission_status, str)
                 or submission_status not in {"NOT_SUBMITTED", "SUBMITTED", "LATE_SUBMITTED", "EXCUSED"})
         ):
             raise PolicyViolation("invalid gate status parameter")
+        if ((target_kind == "exam" and (type(exam_draft_id) is not int or exam_draft_id < 1))
+                or (target_kind != "exam" and exam_draft_id is not None)):
+            raise PolicyViolation("invalid gate draft parameter")
         with self._lock:  # waits for another thread's transaction; then _depth > 0 means same-thread nesting
             if self._depth or self._connection.in_transaction:
                 raise PolicyViolation("commit_gate must not run inside another transaction")
             return self._commit_gate_locked(
-                action, target_kind, target_id, request_hash, nonce_id, confirmed_at, shell_version, verify, submission_status
+                action, target_kind, target_id, request_hash, nonce_id, confirmed_at, shell_version, verify, submission_status, exam_draft_id
             )
 
     def _commit_gate_locked(
@@ -316,6 +320,7 @@ class StateWriter:
         shell_version: str,
         verify: Callable[[StateWriter], str | None],
         submission_status: str | None,
+        exam_draft_id: int | None,
     ) -> str | None:
         class _Refused(Exception):
             def __init__(self, reason: str) -> None:
@@ -339,6 +344,26 @@ class StateWriter:
                     ).rowcount
                     if updated != 1:
                         raise _Refused("TARGET_CHANGED")
+                    return None
+                if target_kind == "exam":
+                    draft = self._connection.execute(
+                        "SELECT e.id FROM exams e JOIN exam_scope_drafts d ON d.exam_row_id=e.id "
+                        "WHERE e.exam_id=? AND d.id=? AND NOT EXISTS (SELECT 1 FROM exam_scope_drafts n "
+                        "WHERE n.exam_row_id=e.id AND n.revision>d.revision) "
+                        "AND NOT EXISTS (SELECT 1 FROM exam_scope_confirmations proof WHERE proof.draft_id=d.id)",
+                        (target_id, exam_draft_id),
+                    ).fetchone()
+                    if draft is None:
+                        raise _Refused("TARGET_CHANGED")
+                    changed = self._connection.execute(
+                        "UPDATE exams SET scope_confirmed=1, scope_gate_id=? WHERE id=?", (gate_id, draft[0]),
+                    ).rowcount
+                    if changed != 1:
+                        raise _Refused("TARGET_CHANGED")
+                    self._connection.execute(
+                        "INSERT INTO exam_scope_confirmations (gate_id, exam_row_id, draft_id) VALUES (?,?,?)",
+                        (gate_id, draft[0], exam_draft_id),
+                    )
                     return None
                 row = self._connection.execute("SELECT id FROM materials WHERE material_id = ?", (target_id,)).fetchone()
                 if row is None:

@@ -61,6 +61,15 @@ routes["GET /api/study/exams"] = { exams, courses: [{ course_key: "NET", name: p
 routes["GET /api/study/exams/materials"] = { materials: [{ material_id: "NET-M01", title: p(1), kind: "LECTURE", source_version: 1 }] };
 const syncRequests = [];
 const reconnectScenario = process.argv[4];
+const nativeExam = [];
+const examBegins = [];
+if (reconnectScenario === "exam-native") {
+  window.__TAURI__ = { core: { invoke: async (command, args) => {
+    nativeExam.push({ command, args });
+    exams[0].state = "CONFIRMED";
+    return { status: "COMMITTED" };
+  } } };
+}
 window.fetch = async (url, init) => {
   const key = ((init && init.method) || "GET") + " " + String(url).split("?")[0];
   if (key === "POST /api/canvas/sync") {
@@ -75,6 +84,10 @@ window.fetch = async (url, init) => {
     return { ok: true, status: 200, json: async () => ({ evidence: [
       { locator: "NET-M01:p1", part: 1, parts: 1, source_version: 1, text: p(0) }
     ] }) };
+  }
+  if (key === "POST /api/gate/begin" && reconnectScenario === "exam-native") {
+    examBegins.push(JSON.parse(init.body));
+    return { ok: true, status: 200, json: async () => ({ nonce_id: "synthetic-native-exam" }) };
   }
   if (key === "POST /api/study/exams") {
     const request = JSON.parse(init.body);
@@ -158,7 +171,7 @@ setTimeout(async () => {
       cleared: doc.getElementById("study-pick").hidden && list.textContent === "" };
   }
   let exam = null;
-  if (reconnectScenario === "exam-draft") {
+  if (reconnectScenario === "exam-draft" || reconnectScenario === "exam-native") {
     const examNode = (id) => doc.getElementById("exam-" + id);
     const pause = () => new Promise((r) => setTimeout(r, 25));
     examNode("load").click();
@@ -175,7 +188,13 @@ setTimeout(async () => {
     examNode("notice").value = "synthetic notice 2";
     examNode("form").dispatchEvent(new window.Event("submit", { cancelable: true }));
     await pause();
+    const hiddenWithoutNative = examNode("confirm").hidden;
+    if (reconnectScenario === "exam-native") {
+      examNode("confirm").click();
+      await pause();
+    }
     exam = { before, after, examRequests, active: examNode("revise").value,
+      confirmed: examNode("status").textContent, nativeExam, examBegins, hiddenWithoutNative,
       noHtml: examNode("form").querySelector("img, script") === null };
   }
   const tags = new Set([...doc.querySelectorAll("*")].map((e) => e.tagName.toLowerCase()));

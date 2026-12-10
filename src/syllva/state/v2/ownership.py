@@ -64,7 +64,7 @@ DELETABLE_TABLES = frozenset({"canvas_profile", "canvas_courses"})
 
 # Tables no generic write may touch: the Human-Proof audit trail is written only
 # by the gate commit path (R2), and schema bookkeeping only by the migrator.
-GATE_ONLY_TABLES = frozenset({"human_gate_log", "human_gate_uses"})
+GATE_ONLY_TABLES = frozenset({"human_gate_log", "human_gate_uses", "exam_scope_confirmations"})
 # user_edits is written only by StateWriter itself when a USER row is edited.
 UNWRITABLE_TABLES = GATE_ONLY_TABLES | {"schema_migrations", "user_edits"}
 

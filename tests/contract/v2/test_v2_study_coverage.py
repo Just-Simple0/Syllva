@@ -261,3 +261,115 @@ def test_exam_draft_revision_is_explicit_and_never_confirms_scope(study, v2_db):
     assert intake.process(newer.candidate_id).state == "READY"
     [old] = client.get(base).json()["exams"]
     assert old["state"] == "STALE" and old["ranges"] == [revised_range]
+
+
+def test_exam_gate_binds_exact_draft_even_with_unchanged_material(study, v2_db):
+    import base64
+
+    from syllva.core.secret import Secret
+    from syllva.gate import mac
+    from syllva.gate.service import GateError, GateService
+    from syllva.study.exam_drafts import ExamDrafts
+
+    intake, _, _, material, other = study
+    drafts = ExamDrafts(v2_db.writer(), intake.blobs)
+    secret = bytes(range(32))  # synthetic fake Shell only
+    live = {"one"}
+    clock = [1000.0]
+    service = GateService(v2_db.writer(), live.__contains__, secret=Secret(secret), shell_version="test", clock=lambda: clock[0],
+                          exam_target=lambda writer, key: ExamDrafts(writer, intake.blobs).confirmation_target(key))
+    pick = {"material_id": material, "source_version": 1, "unit": "PAGE", "start": 1, "end": 2}
+    body = {"exam_id": None, "expected_revision": 0, "course_key": "NET", "title": "시험",
+            "notice_revision": "공지 1차", "ranges": [pick]}
+    exam, _ = drafts.save(body)
+    params = {"exam_id": exam, "material_ids": [material]}
+
+    def begin():
+        nonce = service.begin("one", "main", "CONFIRM_EXAM_SCOPE", exam, params)
+        view = service.view(nonce, "main")
+        token = base64.urlsafe_b64encode(mac.compute(secret, nonce, str(view["request_hash"]))).decode().rstrip("=")
+        return nonce, view, token
+
+    with pytest.raises(GateError):
+        service.begin("one", "main", "CONFIRM_EXAM_SCOPE", exam, {**params, "material_ids": [material, other]})
+    old, shown, sig = begin()
+    assert "공지 1차" in shown["summary"] and "1–2쪽" in shown["summary"]
+    assert service.confirm(old, "notes", sig)["reason"] == "WRONG_WINDOW"
+    drafts.save({**body, "exam_id": exam, "expected_revision": 1, "notice_revision": "공지 2차"})
+    assert service.confirm(old, "main", sig)["reason"] == "TARGET_CHANGED"
+    assert v2_db.connection.execute("SELECT COUNT(*) FROM human_gate_log").fetchone()[0] == 0
+
+    clock[0] += 3
+    nonce, view, sig = begin()
+    assert "공지 2차" in view["summary"]
+    assert service.confirm(nonce, "main", sig)["status"] == "COMMITTED"
+    assert service.confirm(nonce, "main", sig)["status"] == "COMMITTED"
+    assert [(x["state"], x["revision"]) for x in drafts.list()] == [("CONFIRMED", 2)]
+    assert v2_db.connection.execute("SELECT COUNT(*) FROM exam_scope_confirmations").fetchone()[0] == 1
+
+    drafts.save({**body, "exam_id": exam, "expected_revision": 2, "notice_revision": "공지 3차",
+                 "ranges": [{**pick, "start": 2, "end": 3}]})
+    assert [(x["state"], x["revision"]) for x in drafts.list()] == [("PROVISIONAL", 3)]
+    assert v2_db.connection.execute("SELECT COUNT(*) FROM exam_scope_confirmations").fetchone()[0] == 1
+    new_nonce, view, new_sig = begin()
+    assert "2–3쪽" in view["summary"]
+    newer = intake.replace(material, io.BytesIO(make_pdf_bytes(["new"])), display_name="Lec.1 fixture.pdf",
+                           mime_type="application/pdf")
+    assert intake.process(newer.candidate_id).state == "READY"
+    assert service.confirm(new_nonce, "main", new_sig)["reason"] == "TARGET_CHANGED"
+    assert drafts.list()[0]["state"] == "STALE"
+    assert v2_db.connection.execute("SELECT COUNT(*) FROM human_gate_log").fetchone()[0] == 1
+
+
+def test_exam_native_gate_rolls_back_if_receipt_cannot_be_written(study, v2_db):
+    import base64
+    import sqlite3
+    from contextlib import closing
+
+    from syllva.core.secret import Secret
+    from syllva.gate import mac
+    from syllva.gate.service import GateService
+    from syllva.study.exam_drafts import ExamDrafts
+
+    intake, _, _, material, _ = study
+    drafts = ExamDrafts(v2_db.writer(), intake.blobs)
+    exam, _ = drafts.save({"exam_id": None, "expected_revision": 0, "course_key": "NET", "title": "Test",
+                          "notice_revision": "notice", "ranges": [
+                              {"material_id": material, "source_version": 1, "unit": "PAGE", "start": 1, "end": 1}
+                          ]})
+    secret = bytes(range(32))
+    gate = GateService(v2_db.writer(), lambda _: True, secret=Secret(secret), shell_version="test",
+                       exam_target=lambda writer, key: ExamDrafts(writer, intake.blobs).confirmation_target(key))
+    nonce = gate.begin("one", "main", "CONFIRM_EXAM_SCOPE", exam, {"exam_id": exam, "material_ids": [material]})
+    sig = base64.urlsafe_b64encode(mac.compute(secret, nonce, str(gate.view(nonce, "main")["request_hash"]))).decode().rstrip("=")
+    with closing(sqlite3.connect(v2_db.layout.db_path)) as test_fixture:
+        test_fixture.execute("CREATE TRIGGER fail_exam_receipt BEFORE INSERT ON exam_scope_confirmations "
+                             "BEGIN SELECT RAISE(ABORT, 'SYNTHETIC_WRITE_FAILURE'); END")
+        test_fixture.commit()
+    assert gate.confirm(nonce, "main", sig)["reason"] == "COMMIT_FAILED"
+    assert v2_db.connection.execute("SELECT scope_confirmed, scope_gate_id FROM exams").fetchone()[:] == (0, None)
+    for table in ("human_gate_log", "human_gate_uses", "exam_scope_confirmations"):
+        assert v2_db.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    assert drafts.list()[0]["state"] == "PROVISIONAL"
+
+
+def test_native_exam_summary_includes_every_selected_range(study, v2_db):
+    from syllva.core.secret import Secret
+    from syllva.gate.service import GateService
+    from syllva.study.exam_drafts import ExamDrafts
+
+    intake, _, _, material, _ = study
+    new = intake.replace(material, io.BytesIO(make_pdf_bytes([f"Material page {p}" for p in range(1, 13)])),
+                         display_name="Lec.1 fixture.pdf", mime_type="application/pdf")
+    assert intake.process(new.candidate_id).state == "READY"
+    drafts = ExamDrafts(v2_db.writer(), intake.blobs)
+    exam, _ = drafts.save({"exam_id": None, "expected_revision": 0, "course_key": "NET", "title": "Test",
+                          "notice_revision": "notice", "ranges": [
+                              {"material_id": material, "source_version": 2, "unit": "PAGE", "start": p, "end": p}
+                              for p in range(1, 13)
+                          ]})
+    service = GateService(v2_db.writer(), lambda _: True, secret=Secret(b"k" * 32), shell_version="test",
+                          exam_target=lambda writer, key: ExamDrafts(writer, intake.blobs).confirmation_target(key))
+    n = service.begin("one", "main", "CONFIRM_EXAM_SCOPE", exam, {"exam_id": exam, "material_ids": [material]})
+    summary = service.view(n, "main")["summary"].splitlines()
+    assert all(f"{material} v2: {p}–{p}쪽" in summary for p in range(1, 13))

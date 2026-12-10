@@ -41,7 +41,7 @@ pub fn dialog_text(view: &Map<String, Value>) -> String {
             .unwrap_or_default()
     };
     let (ids, prefixes) = (clean(view.get("source_ids")), clean(view.get("source_hash_prefixes")));
-    let sources: Vec<String> = ids.iter().zip(prefixes.iter()).take(10).map(|(id, p)| format!("{id} (sha256 {p})")).collect();
+    let sources: Vec<String> = ids.iter().zip(prefixes.iter()).take(12).map(|(id, p)| format!("{id} (sha256 {p})")).collect();
     let seconds = view.get("expires_in_ms").and_then(Value::as_u64).unwrap_or(0) / 1000;
     fn submission_label(status: &str) -> Option<&'static str> {
         match status {
