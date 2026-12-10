@@ -366,9 +366,12 @@ function bindAudio() {
     try {
       const result = await api("GET", path + "/" + encodeURIComponent(expected));
       if (expected !== job) return;
-      if (!result.ok) {
+      if (result.status === 404 || result.status === 401) {
         clearJob();
         setStatus("초안을 찾지 못했습니다. 앱에 다시 연결한 뒤 시도하세요.");
+      } else if (!result.ok) {
+        setStatus("임시 연결 오류입니다. 작업 상태를 다시 확인합니다.");
+        schedule();
       } else if (result.data.state === "READY") {
         preview.textContent = result.data.preview;
         note.textContent = result.data.truncated
@@ -391,21 +394,32 @@ function bindAudio() {
       }
     }
   }
-  async function load() {
+  async function reconcile(fallback) {
+    // Never repeat a mutation after an uncertain reply. Read the current owned job instead.
+    run.disabled = true;
+    clearPreview();
     try {
       const config = await api("GET", path);
-      if (!config.ok || !config.data.enabled) throw new Error("unavailable");
+      if (config.status === 401 || config.status === 404 || (config.ok && !config.data.enabled)) {
+        clearJob();
+        form.hidden = true;
+        setStatus(fallback || "로컬 전사를 사용할 수 없습니다. 호환 모델과 선택 전사 구성 요소가 필요합니다.");
+        return;
+      }
+      if (!config.ok) throw new Error("temporary connection failure");
       max = config.data.max_bytes;
       form.hidden = false;
       if (config.data.job_id) {
         job = config.data.job_id;
-        run.disabled = true;
         await poll();
       } else {
-        setStatus("파일은 이 컴퓨터에서만 처리합니다.");
+        clearJob();
+        setStatus(fallback || "파일은 이 컴퓨터에서만 처리합니다.");
+        if (fallback) await refresh();
       }
     } catch {
-      setStatus("로컬 전사를 사용할 수 없습니다. 호환 모델과 선택 전사 구성 요소가 필요합니다.");
+      setStatus(fallback || "임시 연결 오류입니다. 전사 작업 상태를 다시 확인합니다.");
+      timer = setTimeout(() => reconcile(fallback), 1500);
     }
   }
   form.addEventListener("submit", async (event) => {
@@ -423,16 +437,19 @@ function bindAudio() {
       const result = await api("POST", path + "?language=" + encodeURIComponent(get("language").value), file,
         { "X-Syllva-Filename": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" });
       if (!result.ok) {
-        setStatus("전사를 시작할 수 없습니다: " + result.data.error);
-        run.disabled = false;
+        if (result.status >= 500 || result.data.error === "STT_BUSY") {
+          await reconcile("전사를 시작하지 못했습니다: " + result.data.error);
+        } else {
+          setStatus("전사를 시작할 수 없습니다: " + result.data.error);
+          run.disabled = false;
+        }
         return;
       }
       job = result.data.job_id;
       input.value = "";
       await poll();
     } catch {
-      run.disabled = false;
-      await load(); // Recover an accepted job if its response was lost.
+      await reconcile("전사 시작 응답을 받지 못했습니다.");
     } finally {
       busy = false;
     }
@@ -444,13 +461,18 @@ function bindAudio() {
     discard.disabled = true;
     try {
       const result = await api(commit ? "POST" : "DELETE", path + "/" + encodeURIComponent(job) + (commit ? "/import" : ""));
-      if (result.ok || result.status === 404 || result.data.error === "STT_IMPORT_CHECK_LIBRARY") clearJob();
+      if (!result.ok && (result.status >= 500 || result.status === 409)) {
+        await reconcile(commit ? "가져오기 결과가 확실하지 않습니다. 확인 목록을 먼저 확인하세요."
+          : "초안을 버렸는지 다시 확인합니다.");
+        return;
+      }
+      if (result.ok || result.status === 404 || result.status === 401) clearJob();
       setStatus(result.ok ? (commit ? "가져오기 결과: " + result.data.state : "초안을 버렸습니다.")
         : "완료하지 못했습니다: " + result.data.error);
       if (commit) await refresh();
     } catch {
-      setStatus("응답을 받지 못했습니다. 가져오기를 다시 시도하기 전에 확인 목록을 확인하세요.");
-      clearJob();
+      await reconcile(commit ? "가져오기 응답을 받지 못했습니다. 확인 목록을 먼저 확인하세요."
+        : "초안을 버렸는지 다시 확인합니다.");
     } finally {
       keep.disabled = false;
       discard.disabled = false;
@@ -459,7 +481,7 @@ function bindAudio() {
   }
   keep.addEventListener("click", () => finish(true));
   discard.addEventListener("click", () => finish(false));
-  void load();
+  void reconcile();
 }
 
 // --- Canvas settings (R3-1): the token is sent once and never shown again ---------------------
