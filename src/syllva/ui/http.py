@@ -33,10 +33,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from syllva.core.logging import log_event
 from syllva.gate.service import GateError, GateService
+from syllva.stt_local import MAX_AUDIO_BYTES
 from syllva.ui.canvas import TOKEN_BODY_LIMIT, TOKEN_PATH, CanvasApi
 from syllva.ui.library import LibraryApi
 from syllva.ui.relay import RelayVerifier
 from syllva.ui.sessions import Session, SessionStore, WrongWindow
+from syllva.ui.transcription import AUDIO_PATH, TranscriptionApi
 
 STATIC = Path(__file__).resolve().parent / "static"
 COOKIE = "syllva_sid"
@@ -101,6 +103,8 @@ class Boundary:
         path = scope.get("path", "")
         if path == TOKEN_PATH:
             return TOKEN_BODY_LIMIT  # the Canvas token body (R3 plan §6.1)
+        if path == AUDIO_PATH and scope.get("method") == "POST":
+            return MAX_AUDIO_BYTES
         return self.upload_limit if UPLOAD_PATH.fullmatch(path) else MAX_BODY
 
     def _deny(self, scope: Scope) -> tuple[int, str] | None:
@@ -175,6 +179,7 @@ def create_app(
     library: LibraryApi | None = None,
     relay: RelayVerifier | None = None,
     canvas: CanvasApi | None = None,
+    transcription: TranscriptionApi | None = None,
 ) -> ASGIApp:
     def window_of(request: Request) -> str | None:
         return request.scope.get("state", {}).get("syllva_window") if relay is not None else None
@@ -260,6 +265,7 @@ def create_app(
             Route("/api/session", session_delete, methods=["DELETE"]),
             Route("/api/gate/begin", gate_begin, methods=["POST"]),
             *(library.routes(current, mutation_ok) if library is not None else []),
+            *(transcription.routes(current, mutation_ok) if transcription is not None else []),
             *(canvas.routes(current, mutation_ok) if canvas is not None else []),
             Mount("/static", StaticFiles(directory=STATIC), name="static"),
         ],

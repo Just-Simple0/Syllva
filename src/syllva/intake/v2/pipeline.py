@@ -391,6 +391,11 @@ class LocalIntake:
             suggestion["blockers"] = list(self._auto_blockers(outcome, hint))
             if hints.get("archive_review_reason"):
                 suggestion["blockers"].append(hints["archive_review_reason"])
+            if hints.get("archive_review_reason") == "LOCAL_TRANSCRIPT_REVIEW":
+                # The local STT caller knows the draft format, not the course or date.
+                # Offer a type hint for manual review without changing frozen S1 rules.
+                suggestion["suggested_kind"] = Kind.TRANSCRIPT.value
+                suggestion["suggestion_source"] = "local_stt"
             if from_canvas and not self._canvas_basis_current(canvas_basis, hint):
                 suggestion["blockers"].append("CONNECTION_CHANGED")
         except (PolicyViolation, sqlite3.Error):

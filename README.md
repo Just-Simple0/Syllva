@@ -12,7 +12,9 @@
 - Check Canvas assignments, announcements and modules when the app reconnects.
 - Keep supported Canvas attachment bytes locally; content inside LearningX is separate.
 - Track submission status **in Syllva only**. It does not submit to Canvas or write back to Canvas status.
-- Import existing text transcripts and match them to confirmed recording dates. Audio capture and speech-to-text are not provided yet.
+- Import existing text transcripts and match them to confirmed recording dates. Source builds can optionally transcribe an existing local WAV and preview the result before importing. No recording or live captions.
+
+For source-build local transcription, install the optional `transcription` extra and set `SYLLVA_STT_MODEL_DIR` to an existing absolute local compatible CTranslate2 Whisper model directory. No models are downloaded or selected automatically. Audio input is limited to mono 16-bit PCM WAV at 16 kHz, up to 90 minutes. Only an explicitly imported transcript enters intake review; audio is not kept in the library. Packaged native model inference is not yet verified.
 
 > [!WARNING]
 > **Source-based beta.** This example uses the local library without a token. Canvas setup is in the desktop app; a live school account and native desktop validation are separate.

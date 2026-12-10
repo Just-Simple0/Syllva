@@ -78,15 +78,23 @@ def read_wav(path: Path) -> Recording:
             meta = os.fstat(source.fileno())
             if meta.st_size > MAX_AUDIO_BYTES:
                 raise TranscriptionRefused("AUDIO_TOO_LARGE")
-            with wave.open(source, "rb") as wav:
-                if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (1, 2, RATE, "NONE"):
-                    raise TranscriptionRefused("WAV_FORMAT_UNSUPPORTED")
-                count = wav.getnframes()
-                if not 0 < count <= MAX_SECONDS * RATE:
-                    raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
-                raw = wav.readframes(count)
-                if len(raw) != count * 2:
-                    raise TranscriptionRefused("WAV_TRUNCATED")
+            return read_wav_stream(source)
+    except OSError:
+        raise TranscriptionRefused("AUDIO_UNREADABLE") from None
+
+
+def read_wav_stream(source: BinaryIO) -> Recording:
+    """Decode only the allowed PCM shape from an already bounded local stream."""
+    try:
+        with wave.open(source, "rb") as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (1, 2, RATE, "NONE"):
+                raise TranscriptionRefused("WAV_FORMAT_UNSUPPORTED")
+            count = wav.getnframes()
+            if not 0 < count <= MAX_SECONDS * RATE:
+                raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
+            raw = wav.readframes(count)
+            if len(raw) != count * 2:
+                raise TranscriptionRefused("WAV_TRUNCATED")
     except (OSError, EOFError, wave.Error):
         raise TranscriptionRefused("AUDIO_UNREADABLE") from None
     return Recording(raw, count)
@@ -183,7 +191,7 @@ class LocalWhisper:
                 yield Segment(segment.start, segment.end, segment.text)
         except TranscriptionRefused:
             raise
-        except Exception:  # backend diagnostics can contain text or local paths
+        except Exception:  # noqa: BLE001 - backend diagnostics can contain text or local paths
             raise TranscriptionRefused("STT_ENGINE_FAILED") from None
 
 

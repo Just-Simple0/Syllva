@@ -336,6 +336,132 @@ function bindUpload() {
   });
 }
 
+function bindAudio() {
+  const get = (id) => document.getElementById("audio-" + id);
+  const form = get("form");
+  if (!form) return;
+  const status = get("status"), run = get("run"), input = get("file");
+  const panel = get("preview-panel"), preview = get("preview"), note = get("preview-note");
+  const keep = get("import"), discard = get("discard");
+  const path = "/api/transcription";
+  let job = null, max = 0, busy = false, timer = null;
+  const setStatus = (message) => { status.textContent = message; };
+  const clearPreview = () => {
+    panel.hidden = true;
+    preview.textContent = "";
+    note.textContent = "";
+    discard.hidden = true;
+  };
+  const schedule = () => { timer = setTimeout(poll, 1500); };
+  function clearJob() {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    job = null;
+    run.disabled = false;
+    clearPreview();
+  }
+  async function poll() {
+    const expected = job;
+    if (!expected) return;
+    try {
+      const result = await api("GET", path + "/" + encodeURIComponent(expected));
+      if (expected !== job) return;
+      if (!result.ok) {
+        clearJob();
+        setStatus("초안을 찾지 못했습니다. 앱에 다시 연결한 뒤 시도하세요.");
+      } else if (result.data.state === "READY") {
+        preview.textContent = result.data.preview;
+        note.textContent = result.data.truncated
+          ? "앞부분만 표시합니다. 가져오면 전체 전사문이 확인 목록에 추가됩니다."
+          : "가져오면 전사문이 확인 목록에 추가됩니다. 과목과 차시는 거기서 선택하세요.";
+        panel.hidden = false;
+        discard.hidden = false;
+        setStatus("전사 초안이 준비됐습니다. 아직 저장되지 않았습니다.");
+      } else if (result.data.state === "FAILED") {
+        discard.hidden = false;
+        setStatus("전사할 수 없습니다: " + result.data.error);
+      } else {
+        setStatus("로컬에서 전사 중입니다…");
+        schedule();
+      }
+    } catch {
+      if (expected === job) {
+        setStatus("연결이 끊겼습니다. 작업 상태를 다시 확인합니다.");
+        schedule();
+      }
+    }
+  }
+  async function load() {
+    try {
+      const config = await api("GET", path);
+      if (!config.ok || !config.data.enabled) throw new Error("unavailable");
+      max = config.data.max_bytes;
+      form.hidden = false;
+      if (config.data.job_id) {
+        job = config.data.job_id;
+        run.disabled = true;
+        await poll();
+      } else {
+        setStatus("파일은 이 컴퓨터에서만 처리합니다.");
+      }
+    } catch {
+      setStatus("로컬 전사를 사용할 수 없습니다. 호환 모델과 선택 전사 구성 요소가 필요합니다.");
+    }
+  }
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const file = input.files && input.files[0];
+    if (!file || job || busy) return;
+    if (!/\.wav$/i.test(file.name) || file.size > max) {
+      setStatus("지원하는 크기의 WAV 파일을 선택하세요.");
+      return;
+    }
+    busy = true;
+    run.disabled = true;
+    setStatus("WAV 파일을 불러오는 중입니다…");
+    try {
+      const result = await api("POST", path + "?language=" + encodeURIComponent(get("language").value), file,
+        { "X-Syllva-Filename": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" });
+      if (!result.ok) {
+        setStatus("전사를 시작할 수 없습니다: " + result.data.error);
+        run.disabled = false;
+        return;
+      }
+      job = result.data.job_id;
+      input.value = "";
+      await poll();
+    } catch {
+      run.disabled = false;
+      await load(); // Recover an accepted job if its response was lost.
+    } finally {
+      busy = false;
+    }
+  });
+  async function finish(commit) {
+    if (!job || busy) return;
+    busy = true;
+    keep.disabled = true;
+    discard.disabled = true;
+    try {
+      const result = await api(commit ? "POST" : "DELETE", path + "/" + encodeURIComponent(job) + (commit ? "/import" : ""));
+      if (result.ok || result.status === 404 || result.data.error === "STT_IMPORT_CHECK_LIBRARY") clearJob();
+      setStatus(result.ok ? (commit ? "가져오기 결과: " + result.data.state : "초안을 버렸습니다.")
+        : "완료하지 못했습니다: " + result.data.error);
+      if (commit) await refresh();
+    } catch {
+      setStatus("응답을 받지 못했습니다. 가져오기를 다시 시도하기 전에 확인 목록을 확인하세요.");
+      clearJob();
+    } finally {
+      keep.disabled = false;
+      discard.disabled = false;
+      busy = false;
+    }
+  }
+  keep.addEventListener("click", () => finish(true));
+  discard.addEventListener("click", () => finish(false));
+  void load();
+}
+
 // --- Canvas settings (R3-1): the token is sent once and never shown again ---------------------
 
 function renderCanvas(status) {
@@ -691,6 +817,7 @@ async function start() {
   }
   show("준비됨");
   bindUpload();
+  bindAudio();
   bindCanvas();
   bindStudy();
   await Promise.all([refresh(), loadCanvas(), pollCanvas()]);

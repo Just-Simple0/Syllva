@@ -26,6 +26,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, BinaryIO
 
 from syllva import __version__
@@ -223,10 +224,12 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     from syllva.gate.service import GateService
     from syllva.intake.v2 import IntakeConfig, LocalIntake
     from syllva.library.blobs import BlobStore
+    from syllva.stt_local import LocalWhisper
     from syllva.ui.canvas import CanvasApi
     from syllva.ui.http import create_app
     from syllva.ui.library import LibraryApi
     from syllva.ui.sessions import SessionStore
+    from syllva.ui.transcription import TranscriptionApi
 
     sessions = SessionStore()
     gate = GateService(db.writer(), sessions.alive, secret=hello.secret, shell_version=hello.shell_version)
@@ -235,6 +238,18 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     intake = LocalIntake(db.writer(), blobs)
     worker = IntakeWorker(intake)
     library = LibraryApi(db, blobs, intake, kick=worker.kick, upload_limit=IntakeConfig().max_bytes)
+    from importlib.metadata import PackageNotFoundError, version
+
+    model_dir = os.environ.get("SYLLVA_STT_MODEL_DIR")
+    engine = None
+    if model_dir:
+        model_path = Path(model_dir)
+        try:
+            if model_path.is_absolute() and model_path.is_dir() and version("faster-whisper") == "1.2.1":
+                engine = LocalWhisper(model_path)
+        except (OSError, PackageNotFoundError):
+            pass
+    transcription = TranscriptionApi(library, sessions.alive, engine)
     canvas_client = LiveCanvasClient()
     credentials = CanvasCredentials(db.writer(), verify=canvas_client.verify)
     credentials.recover()  # an interrupted token write/forget (R3 plan §6.1); keychain errors only defer it
@@ -246,7 +261,8 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     from syllva.ui.relay import RelayVerifier
 
     app = create_app(sessions, port=port, allowed_origins=APP_ORIGINS[hello.platform], gate=gate, library=library,
-                     relay=RelayVerifier(hello.secret), canvas=CanvasApi(credentials, canvas_client, canvas_sync))
+                     relay=RelayVerifier(hello.secret), canvas=CanvasApi(credentials, canvas_client, canvas_sync),
+                     transcription=transcription)
     server = _UiServer(app, sock)
     server.start()
     worker.start()
