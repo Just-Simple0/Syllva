@@ -119,6 +119,10 @@ class PracticeStore:
             if self._set(current) is not None:
                 raise PracticeRefused("this exam revision already has a question")
             encoded = json.dumps(supplied, ensure_ascii=False, separators=(",", ":"))
+            try:
+                encoded.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                raise PracticeRefused("authored question contains invalid text") from None
             if len(encoded) > 12_000:
                 raise PracticeRefused("authored question exceeds storage limits")
             self.writer.insert(Owner.CATALOG, Actor.UI_USER, "practice_sets", {

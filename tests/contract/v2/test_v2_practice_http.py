@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 
 import pytest
 from starlette.testclient import TestClient
@@ -65,6 +66,11 @@ def test_local_attempt_has_no_spoilers_and_survives_stale_scope(study, v2_db):  
     assert main.post(path + "/author", json=question, headers={"X-Syllva-CSRF": "wrong"}).status_code == 403
     assert main.post(path + "/author", json={**question, "locator": {**selected, "part": 2}}).status_code == 409
     assert main.post(path + "/author", json={**question, "locator": {**selected, "material_id": other}}).status_code == 409
+    for field, value in (("question", "\ud800"), ("choices", ["\ud800", "B"]), ("explanation", "\ud800")):
+        malformed = json.dumps({**question, field: value}, ensure_ascii=True)
+        rejected = main.post(path + "/author", content=malformed, headers={"Content-Type": "application/json"})
+        assert rejected.status_code == 409 and rejected.json() == {"error": "PRACTICE_REFUSED"}
+        assert not main.get(path).json()["authored"]
     assert main.post(path + "/author", json=question).status_code == 201
     assert main.post(path + "/author", json=question).status_code == 409  # sealed set
     attempt = main.post(path + "/start", json={"revision": revision, "retry_of": None})

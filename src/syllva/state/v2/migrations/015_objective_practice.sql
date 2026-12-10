@@ -8,7 +8,7 @@ CREATE TABLE practice_sets (
 );
 CREATE TRIGGER practice_sets_requires_exact_proof BEFORE INSERT ON practice_sets
 BEGIN
-    SELECT RAISE(ABORT, 'PRACTICE_SCOPE_MISMATCH') WHERE NOT EXISTS (
+    SELECT RAISE(ABORT, 'GATE_PRACTICE_SCOPE_MISMATCH') WHERE NOT EXISTS (
         SELECT 1 FROM exam_scope_confirmations c JOIN exam_scope_drafts d ON d.id=c.draft_id
         JOIN exams e ON e.id=d.exam_row_id
         WHERE c.draft_id=NEW.draft_id AND c.gate_id=NEW.gate_id AND e.scope_gate_id=c.gate_id
