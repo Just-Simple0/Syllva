@@ -305,11 +305,16 @@ def test_exam_gate_binds_exact_draft_even_with_unchanged_material(study, v2_db):
     assert service.confirm(nonce, "main", sig)["status"] == "COMMITTED"
     assert service.confirm(nonce, "main", sig)["status"] == "COMMITTED"
     assert [(x["state"], x["revision"]) for x in drafts.list()] == [("CONFIRMED", 2)]
+    practice = drafts.practice_scope(exam)
+    assert practice is not None and practice.proof.revision == 2
+    assert {(cut.start, cut.end, cut.part) for cut in practice.indexed_locators} == {(1, 1, 1), (2, 2, 1)}
+    assert all(cut.source.source_hash.startswith("sha256:") for cut in practice.indexed_locators)
     assert v2_db.connection.execute("SELECT COUNT(*) FROM exam_scope_confirmations").fetchone()[0] == 1
 
     drafts.save({**body, "exam_id": exam, "expected_revision": 2, "notice_revision": "공지 3차",
                  "ranges": [{**pick, "start": 2, "end": 3}]})
     assert [(x["state"], x["revision"]) for x in drafts.list()] == [("PROVISIONAL", 3)]
+    assert drafts.practice_scope(exam) is None
     assert v2_db.connection.execute("SELECT COUNT(*) FROM exam_scope_confirmations").fetchone()[0] == 1
     new_nonce, view, new_sig = begin()
     assert "2–3쪽" in view["summary"]

@@ -16,6 +16,7 @@ from syllva.library.blobs import BlobError, BlobStore
 from syllva.normalization.chunks import CHUNKS_SCHEMA, CHUNKS_SCHEMA_VERSION
 from syllva.state.v2.ownership import Actor, Owner
 from syllva.state.v2.writer import StateWriter
+from syllva.study.practice import CurrentScope, Locator, PracticeRefused, ScopeProof, SourcePin
 
 COURSE_CODE = re.compile(r"[A-Z][A-Z0-9]*")
 EXAM = re.compile(r"[A-Z][A-Z0-9]*-E[0-9]{2}")
@@ -85,7 +86,7 @@ class ExamDrafts:
         )
         return [dict(r) for r in rows]
 
-    def _spans(self, blob: str, material_id: str, unit: str) -> set[tuple[int, int]]:
+    def _parts(self, blob: str, material_id: str, unit: str) -> set[tuple[int, int, int]]:
         try:
             with self.blobs.open(blob) as handle:
                 raw = handle.read(MAX_SOURCE_INDEX_BYTES + 1)
@@ -97,12 +98,16 @@ class ExamDrafts:
             spans = set()
             for chunk in index["chunks"]:
                 locator = parse_locator(chunk["locator"])
-                if locator.entity_id != material_id:
+                part = chunk.get("part", 1)
+                if locator.entity_id != material_id or type(part) is not int or part < 1:
                     raise ValueError("mismatched source index")
+                content = chunk.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    continue
                 if isinstance(locator, PageLocator) and unit == "PAGE":
-                    spans.add((locator.start_page, locator.end_page))
+                    spans.add((locator.start_page, locator.end_page, part))
                 elif isinstance(locator, TimeLocator) and unit == "SECOND":
-                    spans.add((locator.start_seconds, locator.end_seconds))
+                    spans.add((locator.start_seconds, locator.end_seconds, part))
             return spans
         except (BlobError, OSError, ValueError, KeyError, TypeError, RecursionError, SyllvaError):
             raise ExamDraftRefused("local source ranges are unavailable") from None
@@ -129,7 +134,9 @@ class ExamDrafts:
             derivative = int(row["derivative_id"])
             if check_spans:
                 if derivative not in spans_by_source:
-                    spans_by_source[derivative] = self._spans(str(row["blob_sha256"]), material, unit)
+                    spans_by_source[derivative] = {
+                        (a, b) for a, b, _ in self._parts(str(row["blob_sha256"]), material, unit)
+                    }
                 spans = spans_by_source[derivative]
                 if (not spans or start < min(a for a, _ in spans) or end > max(b for _, b in spans)
                         or not any(start <= a <= b <= end for a, b in spans)):
@@ -213,6 +220,47 @@ class ExamDrafts:
                 return ExamTarget(row["id"], row["title"], row["name"], row["notice_revision"], row["revision"],
                                   proof, material_hashes, ranges)
             except (ExamDraftRefused, ValueError, KeyError, TypeError, RecursionError):
+                return None
+
+    def practice_scope(self, exam_id: str) -> CurrentScope | None:
+        """Current authoritative scope proof for practice; an old confirmed flag is insufficient."""
+        with self.writer.transaction():
+            row = self.writer.query_one(
+                "SELECT c.course_key, d.id, d.revision, d.title, d.notice_revision, d.basis_hash, d.ranges_json, "
+                "proof.gate_id FROM exams e JOIN courses c ON c.id=e.course_id "
+                "JOIN exam_scope_drafts d ON d.exam_row_id=e.id "
+                "JOIN exam_scope_confirmations proof ON proof.draft_id=d.id AND proof.exam_row_id=e.id "
+                "AND proof.gate_id=e.scope_gate_id "
+                "WHERE e.exam_id=? AND e.scope_confirmed=1 "
+                "AND NOT EXISTS (SELECT 1 FROM exam_scope_drafts n WHERE n.exam_row_id=e.id AND n.revision>d.revision)",
+                (exam_id,),
+            )
+            if row is None:
+                return None
+            try:
+                pinned = json.loads(row["ranges_json"])
+                current = self._pin(row["course_key"], [{k: r[k] for k in RANGE_KEYS} for r in pinned], check_spans=False)
+                proof_hash = _basis(exam_id, row["course_key"], row["revision"], row["title"], row["notice_revision"], current)
+                if pinned != current or proof_hash != row["basis_hash"]:
+                    return None
+                ranges, locators = [], set()
+                indexes: dict[int, set[tuple[int, int, int]]] = {}
+                for r in current:
+                    pin = SourcePin(r["material_id"], r["source_row_id"], r["source_version"],
+                                    r["source_hash"], r["derivative_id"], r["derivative_hash"])
+                    span = Locator(pin, r["unit"], r["start"], r["end"])
+                    ranges.append(span)
+                    if pin.derivative_id not in indexes:
+                        indexes[pin.derivative_id] = self._parts(pin.derivative_hash, pin.material_id, span.unit)
+                    selected = {Locator(pin, span.unit, first, last, part)
+                                for first, last, part in indexes[pin.derivative_id]
+                                if span.start <= first <= last <= span.end}
+                    if not selected:
+                        return None
+                    locators.update(selected)
+                return CurrentScope(ScopeProof(exam_id, row["course_key"], row["id"], row["revision"],
+                                               row["gate_id"], proof_hash, tuple(ranges)), frozenset(locators))
+            except (ExamDraftRefused, PracticeRefused, ValueError, KeyError, TypeError, RecursionError):
                 return None
 
     def list(self) -> list[dict[str, Any]]:
