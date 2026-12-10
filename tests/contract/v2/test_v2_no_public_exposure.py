@@ -1,30 +1,22 @@
-"""C-13 (partial, R1b-1): the local UI server binds loopback only.
-
-The v2 UI server starts from the v1.2 Settings server (implementation spec
-§1.1, §10.1). Its socket reservation must bind exactly 127.0.0.1 on an
-OS-assigned port. The remaining C-13 assertions (refusing 0.0.0.0 in config,
-remote MCP transports not loaded) activate with R2 when the UI server is
-rewritten; see test_v2_pending_contracts.py.
-"""
+"""C-13: exercise the actual v2 Core socket; do not import a retired launcher."""
 
 from __future__ import annotations
 
 import pytest
 
-from syllva.settings import launcher
+from syllva.core.stdio import LOOPBACK_HOST, bind_loopback
 
 pytestmark = pytest.mark.contract
 
 
-def test_loopback_host_constant_is_ipv4_loopback() -> None:
-    assert launcher.LOOPBACK_HOST == "127.0.0.1"
-
-
-def test_reserved_socket_binds_loopback_on_ephemeral_port() -> None:
-    sock = launcher.reserve_loopback_socket()
-    try:
+def test_core_socket_is_ipv4_loopback_on_an_assigned_port() -> None:
+    assert LOOPBACK_HOST == "127.0.0.1"
+    with bind_loopback() as sock:
         host, port = sock.getsockname()[:2]
-        assert host == "127.0.0.1"
-        assert port != 0
-    finally:
-        sock.close()
+        assert host == "127.0.0.1" and port > 0
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "localhost", "192.0.2.1"])
+def test_core_refuses_any_other_bind_host(host: str) -> None:
+    with pytest.raises(ValueError, match=r"127\.0\.0\.1"):
+        bind_loopback(host)

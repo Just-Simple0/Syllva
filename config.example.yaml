@@ -1,10 +1,10 @@
-# University Learning System — example configuration (spec §5)
-# Copy to config.yaml. The CLI does not automatically load .env files.
+# Historical v1.2 configuration example for retained compatibility helpers.
+# It is not the v2 desktop configuration; connect Canvas inside the desktop app.
 #
 # ── 표시 규칙 (config.yaml을 채울 때) ─────────────────────────────────────
 #   [비밀·직접]     비밀값. 본인이 직접 넣고, 커밋·채팅·스크린샷 금지.
 #   [직접]          본인 환경 값(ID·주소·날짜·계정 번호). 비밀 아님.
-#   [Settings 관리] `syllva setup`(Settings 화면)이 쓰는 값. 손으로 고치지 않음.
+#   [Settings 관리] 이전 v1.2 Settings 도구가 관리하던 항목.
 #   표시 없음       기본값 그대로 두면 됨.
 # 비밀값 대부분(Notion·Canvas·TypeSafe 토큰)은 이 파일이 아니라 OS 키체인에 있고,
 # 이 파일에는 "어디서 읽을지"(credentials: source)만 적습니다.
@@ -158,12 +158,8 @@ courses:
   #   section: "001"
   #   semester: "2026-2"
 
-# The KNU/Canvas LMS sidecar (scripts/knu_lms_probe.py, scripts/knu_lms_sync.py)
-# is a separately gated, standalone script suite. It has no top-level key in
-# this file and reads no setting from config.yaml; it keeps its own runtime
-# config/manifest under .review/knu-lms-hourly/. See
-# docs/operator-guide/lms-sync.md for its credential model and safety rules.
-# It stays paused by default and is never activated merely by editing config.yaml.
+# The standalone KNU/Canvas LMS scripts are retired. See docs/operator-guide/lms-sync.md
+# for the current desktop path. No YAML edit enables Canvas sync in v2.
 
 # ==============================================================================
 # Credentials Storage Configuration (docs/plans/credential-secret-file-launcher.md)
@@ -219,13 +215,11 @@ intake:
     canvas_course_map: {}
     #   67535: "2026-2_LMS67535-001"
     #
-    # Canvas metadata observation (off by default).  Connect Canvas first in
-    # "syllva setup" -> Connections -> Canvas LMS (address -> Test & connect -> token ->
-    # select courses -> Apply selection); the token stays in the OS keychain.
+    # Historical observation flags. The v2 app uses its own course links and OS keychain.
     canvas_observation_enabled: false
-    # [직접] Must equal canvas.profile.origin that Settings wrote, e.g. "https://canvas.example.edu".
+    # Historical Canvas origin used by the previous worker.
     canvas_origin: ""
-    # [직접] Must equal canvas.profile.user_id that Settings wrote (an account number, not a secret).
+    # Historical Canvas account identifier; not a secret.
     canvas_principal: ""
     max_canvas_courses_per_tick: 5
     # Canvas attachment download -> private Drive upload folder (P-E).  Needs

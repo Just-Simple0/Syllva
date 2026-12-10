@@ -7,71 +7,35 @@
 ![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-> A local-first, source-aware academic context system for AI study workflows.
+> A local-first desktop study library for course files and text transcripts.
 
-Syllva connects course materials, a Notion academic workspace, and supported AI clients without forcing study data into one application. Google Drive keeps source files, Notion provides the human-facing workspace, and Syllva retrieves bounded context through MCP so AI clients can work from the right material instead of guessing what they should use.
-
-**Local-first · Model-agnostic · Source-aware · MCP-centered**
+- Check Canvas assignments, announcements and modules when the app reconnects.
+- Keep supported Canvas attachment bytes locally; content inside LearningX is separate.
+- Track submission status **in Syllva only**. It does not submit to Canvas or write back to Canvas status.
+- Import existing text transcripts and match them to confirmed recording dates. Audio capture and speech-to-text are not provided yet.
 
 > [!WARNING]
-> **Syllva 0.1.3 is beta software and is not published as a public package release.** Source-based installation is intended for evaluation and development. Some provider/client paths still require environment-specific validation.
+> **Source-based beta.** This example uses the local library without a token. Canvas setup is in the desktop app; a live school account and native desktop validation are separate.
 
-## What it provides
+## Local quick start
 
-- source/provenance-aware retrieval for courses, sessions, materials, exams, activities, and user context;
-- Google Drive source storage plus deterministic normalized derivatives;
-- a Notion semester workspace for courses, sessions, tasks, calendar items, and file intake;
-- read-only MCP retrieval tools for supported AI clients;
-- human-owned verification boundaries that automation cannot silently promote.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    D[Google Drive\nsource files] --> W[Syllva\nlocal worker]
-    W --> N[Notion\nsemester workspace]
-    D --> R[Retrieval Engine]
-    N --> R
-    G[GitHub\nversioned sources] --> R
-    R --> M[Read-only MCP]
-    M --> A[AI clients]
-```
-
-The retrieval system decides what context is allowed and relevant; the AI client reasons over the context it receives.
-
-## Quick start
-
-Requirements: Python 3.11+ and a local checkout.
+Requires Python 3.11+ and a checkout. Close the desktop Core before the CLI opens the same library.
 
 ```bash
 git clone https://github.com/Just-Simple0/Syllva.git
 cd Syllva
-
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -e '.[dev,mcp,drive,notion,pdf]'
+pip install -e '.[pdf,web,keyring]'
 
-syllva init
-syllva doctor
-syllva behavior lint
+syllva core --self-check
+syllva course add NET "Computer Networks" --semester 2026-2
+syllva intake add lecture.pdf --course NET
+syllva intake run
+syllva intake list
 ```
 
-`syllva init` creates local configuration/state only. It does not automatically watch Drive, create a Notion workspace, enroll credentials, or enable a scheduler.
-
-Continue with the **[official documentation](https://just-simple0.github.io/Syllva/)** for the complete setup and usage flow.
-
-## Project status
-
-| Area | Status |
-| --- | --- |
-| Package | **0.1.3 beta**, unpublished/source install |
-| Core behavior protocol | **1.2**, frozen baseline |
-| Semester intake | **Preview** |
-| Claude local MCP | **Experimental** until real-client E2E is recorded |
-| ChatGPT remote MCP/App | **Deployment deferred** until account/auth validation |
-| LMS sidecar | Optional; scheduler remains gated/paused until validated |
-
-Package versioning and protocol versioning are intentionally independent: **0.1.3** is the beta package version, while **1.2** identifies the frozen core behavior/design protocol.
+Use a local course file you are allowed to keep in place of `lecture.pdf`. The v1.2 `syllva setup`, standalone KNU sync scripts and Notion/Drive settings interface are retired from the current runtime. Existing files and configuration are not removed.
 
 ## Documentation
 

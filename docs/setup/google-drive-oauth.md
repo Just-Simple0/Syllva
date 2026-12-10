@@ -1,5 +1,7 @@
 # Connecting Google Drive with your own Google account (personal OAuth)
 
+> Historical v1.2 instructions. Current main no longer provides the `syllva setup` browser launcher. These notes do not enable Drive OAuth in the v2 desktop app.
+
 Syllva can read and organize your Drive files with **your own Google account**
 instead of a service account. You create one Google Cloud *Desktop* OAuth
 client, put its ID and secret into your local `config.yaml`, and then approve
