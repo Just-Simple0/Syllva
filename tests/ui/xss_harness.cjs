@@ -44,10 +44,23 @@ const routes = {
     code: p(i + 1), term_name: p(i + 2), linked_course_key: p(i + 3) })) },
 };
 const syncRequests = [];
+const reconnectScenario = process.argv[4];
 window.fetch = async (url, init) => {
   const key = ((init && init.method) || "GET") + " " + String(url).split("?")[0];
-  if (key === "POST /api/canvas/sync") { syncRequests.push(init.headers["X-Syllva-CSRF"]); }
-  const body = routes[key];
+  if (key === "POST /api/canvas/sync") {
+    syncRequests.push(init.headers["X-Syllva-CSRF"]);
+    if (reconnectScenario && syncRequests.length === 1) {
+      return { ok: false, status: 409, json: async () => ({ error: "SYNC_RUNNING" }) };
+    }
+  }
+  let body = routes[key];
+  if (key === "GET /api/canvas/status" && reconnectScenario && syncRequests.length === 1) {
+    const results = reconnectScenario === "prior-failed" ? ["FAILED"]
+      : reconnectScenario === "prior-mixed" ? ["FAILED", "COMPLETE"] : ["COMPLETE"];
+    body = { ...body, error: null, courses: results.map((status, index) => ({
+      ...body.courses[index], last: { status },
+    })) };
+  }
   return { ok: body !== undefined, status: body ? 200 : 404, json: async () => body || { error: "NOT_FOUND" } };
 };
 window.eval(fs.readFileSync(path.join(STATIC, "app.js"), "utf8"));

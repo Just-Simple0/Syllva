@@ -338,11 +338,11 @@ async function loadActivities() {
   }
   if (!status.ok) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
-    return false;
+    return null;
   }
   renderSyncStatus(status.data);
   renderBriefing(status.data);
-  return status.data.running;
+  return status.data;
 }
 
 let canvasRefresh = null;
@@ -350,9 +350,14 @@ let canvasRefresh = null;
 function pollCanvas() {
   if (!canvasRefresh) {
     canvasRefresh = (async () => {
-      for (let i = 0; i < 60 && await loadActivities(); i++) {
+      for (let i = 0; i < 60; i++) {
+        const snapshot = await loadActivities();
+        if (!snapshot || !snapshot.running) {
+          return snapshot;
+        }
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
+      return null;
     })().finally(() => { canvasRefresh = null; });
   }
   return canvasRefresh;
@@ -362,7 +367,16 @@ async function requestCanvasSync(interactive) {
   try {
     let result = await api("POST", "/api/canvas/sync");
     if (!interactive && !result.ok && result.data.error === "SYNC_RUNNING") {
-      await pollCanvas();
+      const snapshot = await pollCanvas();
+      // This route syncs every course. Keep any briefing the concurrent run
+      // produced instead of replacing it with an empty delta on a second run.
+      const courses = snapshot?.courses || [];
+      const allUnconfirmed = snapshot && (snapshot.error || (courses.length && courses.every(
+        (course) => ["FAILED", "INCOMPLETE"].includes(course.last?.status)
+      )));
+      if (!allUnconfirmed) {
+        return;
+      }
       result = await api("POST", "/api/canvas/sync");
     }
     if (!result.ok && result.data.error !== "SYNC_RUNNING") {

@@ -34,13 +34,13 @@ ALLOWED_TAGS = {"html", "head", "body", "meta", "title", "link", "main", "p", "h
                 "button", "span", "div", "form", "label", "input", "select", "option", "pre", "small", "nav", "header"}
 
 
-def _run() -> dict[str, object]:
+def _run(*args: str) -> dict[str, object]:
     node = shutil.which("node")
     if node is None or not (ROOT / "tests" / "ui" / "node_modules" / "jsdom").is_dir():
         if os.environ.get("CI"):
             pytest.fail("C-18 must run in CI: node and tests/ui/node_modules (npm ci --prefix tests/ui) are required")
         pytest.skip("node + jsdom not installed (npm ci --prefix tests/ui)")
-    out = subprocess.run([node, str(HARNESS), str(STATIC), json.dumps(PAYLOADS)], capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+    out = subprocess.run([node, str(HARNESS), str(STATIC), json.dumps(PAYLOADS), *args], capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert out.returncode == 0, out.stderr
     result: dict[str, object] = json.loads(out.stdout)
     return result
@@ -77,6 +77,14 @@ def test_reconnect_refreshes_briefing_once_and_renders_titles_as_text() -> None:
     assert isinstance(requests, list) and len(requests) == 1 and requests[0]
     assert "마감 변경 · 과제 · briefing: " + PAYLOADS[0] in str(result["briefing"])
     assert "최근 확인 미완료" in str(result["briefing"])
+
+
+
+@pytest.mark.parametrize(("scenario", "count"), [("prior-complete", 1), ("prior-failed", 2), ("prior-mixed", 1)])
+def test_reconnect_retries_only_if_all_courses_lack_a_complete_sync(scenario: str, count: int) -> None:
+    result = _run(scenario)
+    requests = result["syncRequests"]
+    assert isinstance(requests, list) and len(requests) == count
 
 
 
