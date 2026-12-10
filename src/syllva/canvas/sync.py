@@ -164,7 +164,7 @@ class CanvasSync:
                             "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None,
                             "briefing": json.loads(row["briefing_json"]) if row["briefing_json"] else None,
                             "previous_changes": json.loads(row["previous_changes_json"]) if row["previous_changes_json"] else None})
-        result = {"running": running, "error": self._last_error, "courses": courses}
+        result: dict[str, Any] = {"running": running, "error": self._last_error, "courses": courses}
         if self._open_inbox is not None:
             inbox = self._inbox.status()
             if inbox is not None:
@@ -191,21 +191,32 @@ class CanvasSync:
                     "FROM canvas_profile WHERE id = 1 AND token_state = 'SET'")
                 if connected is not None:
                     profile = dict(connected)
-            inbox_started = self._open_inbox is not None and profile is not None and self._inbox.starting(profile)
         self._last_error = None
         if profile is None:
             return []
+        # Optional Inbox storage must not be part of the committed course
+        # barriers or decide whether linked courses can be collected.
+        inbox_started = self._start_inbox(profile)
+        try:
+            return self._collect(links, barriers, profile, inbox_started=inbox_started)
+        finally:
+            if inbox_started:
+                # No-op after successful completion or credential replacement.
+                # Covers early exits and course write failures alike.
+                self._close_pending_inbox(profile)
+
+    def _collect(self, links: list[dict[str, Any]], barriers: list[int],
+                 profile: Mapping[str, Any], *, inbox_started: bool) -> list[dict[str, Any]]:
         try:
             token = self._credentials.token()
         except CredentialError as exc:
             self._last_error = exc.code
-            if inbox_started:
-                self._inbox.incomplete(profile)
             return [self._finish_alone(row_id, "FAILED", exc.code, str(link["canvas_course_id"]))
                     for link, row_id in zip(links, barriers, strict=True)]
         # The lookup could race with credential replacement; never send a token
         # obtained from a newer connection to the captured connection's origin.
         origin = str(profile["origin"])
+        principal: str | None
         if not self._same_profile(profile):
             principal = "CONNECTION_CHANGED"
         else:
@@ -217,14 +228,26 @@ class CanvasSync:
                                                   str(link["canvas_course_id"])))
                 continue
             results.append(self._course(link, row_id, origin, token))
-        if inbox_started:
-            if principal is None:
-                self._check_inbox(profile, origin, token)
-            else:
-                self._inbox.incomplete(profile)
+        if inbox_started and principal is None:
+            self._check_inbox(profile, origin, token)
         log_event("CANVAS_SYNC_DONE", courses=len(results),
                   complete=sum(1 for r in results if r["status"] == "COMPLETE"))
         return results
+
+    def _start_inbox(self, profile: Mapping[str, Any]) -> bool:
+        if self._open_inbox is None:
+            return False
+        try:
+            return self._inbox.starting(profile)
+        except Exception:  # noqa: BLE001 -- optional storage must not stop course collection
+            log_event("CANVAS_INBOX_START_FAILED")
+            return False
+
+    def _close_pending_inbox(self, profile: Mapping[str, Any]) -> None:
+        try:
+            self._inbox.incomplete(profile)
+        except Exception:  # noqa: BLE001 -- never mask course results or the original failure
+            log_event("CANVAS_INBOX_CLOSE_FAILED")
 
     def _check_inbox(self, profile: Mapping[str, Any], origin: str, token: CanvasToken) -> None:
         if self._open_inbox is None or not self._same_profile(profile):
@@ -238,8 +261,8 @@ class CanvasSync:
 
                 snapshot = read_inbox(guarded_fetch, origin=origin, monotonic=self._monotonic)
             self._inbox.complete(profile, snapshot, self._now())
-        except Exception:  # noqa: BLE001 -- provider errors and bodies never enter status or logs
-            self._inbox.incomplete(profile)
+        except Exception:  # noqa: BLE001 -- the run's cleanup marks the scan incomplete
+            log_event("CANVAS_INBOX_SCAN_FAILED")
 
     def _principal(self, origin: str, token: CanvasToken, user_id: str) -> str | None:
         """None when ``users/self`` is still the connected user, else a FAILED reason."""

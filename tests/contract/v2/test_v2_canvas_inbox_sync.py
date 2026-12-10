@@ -155,3 +155,79 @@ def test_restart_recovers_interrupted_scan_without_advancing(env, v2_db):
     assert sync.status()["inbox"]["state"] == "CHECKING"
     sync.recover()
     assert sync.status()["inbox"] == {"state": "INCOMPLETE", "last_complete": first, "previous_changes": None}
+
+
+def _link_empty_course(sync, credentials, v2_db):
+    v2_db.connection.execute(
+        "INSERT INTO courses(course_key, name, code, semester, created_at) "
+        "VALUES ('NET','Networks','NET','2026-2',?)", (STAMP,))
+    credentials.link_course("1234", "NET", {"name": "Networks", "code": "NET", "term_name": "2026-2"})
+
+    @contextmanager
+    def open_course(origin, token):
+        assert (origin, token) == (ORIGIN, "7~fixture_a")
+
+        def empty(url, deadline):
+            parsed = urlsplit(url)
+            if parsed.path == "/api/v1/announcements":
+                assert parse_qs(parsed.query)["context_codes[]"] == ["course_1234"]
+            else:
+                assert parsed.path in {"/api/v1/courses/1234/assignments", "/api/v1/courses/1234/modules"}
+            # Confirm a second connection can see the barrier before provider I/O.
+            with v2_db.reader() as reader:
+                assert reader.fetch_one(
+                    "SELECT status FROM canvas_collections ORDER BY id DESC LIMIT 1")[0] == "RUNNING"
+            return CanvasResponse(200, {}, b"[]")
+
+        yield empty
+
+    sync._open_fetch = open_course
+
+
+def test_inbox_storage_start_rolls_back_only_its_write(env, v2_db, monkeypatch):
+    sync, stub, credentials = env
+    _link_empty_course(sync, credentials, v2_db)
+    writer = v2_db.writer()
+    insert = writer.insert
+
+    def fail_after_insert(owner, actor, table, values):
+        row_id = insert(owner, actor, table, values)
+        if table == "canvas_inbox_baselines":
+            raise OSError("LOCAL_STORAGE_FAILURE_DETAIL")
+        return row_id
+
+    monkeypatch.setattr(writer, "insert", fail_after_insert)
+    assert sync.start()
+    sync.wait(5)
+    status = sync.status()
+    assert not status["running"] and status["courses"][0]["last"]["status"] == "COMPLETE", status
+    assert not stub.calls
+    assert writer.query("SELECT * FROM canvas_inbox_baselines") == []
+    assert "LOCAL_STORAGE_FAILURE_DETAIL" not in repr(status)
+
+
+def test_course_finalization_failure_closes_open_inbox_attempt(env, v2_db, monkeypatch):
+    sync, stub, credentials = env
+    sync.run()
+    first = sync.status()["inbox"]["last_complete"]
+    snapshot = v2_db.writer().query_one("SELECT snapshot_json FROM canvas_inbox_baselines")[0]
+    _link_empty_course(sync, credentials, v2_db)
+    writer = v2_db.writer()
+    update = writer.update
+    attempts = []
+
+    def fail_course_finish(owner, actor, table, key, values):
+        if table == "canvas_collections":
+            attempts.append(values["status"])
+            raise OSError("LOCAL_STORAGE_FAILURE_DETAIL")
+        return update(owner, actor, table, key, values)
+
+    monkeypatch.setattr(writer, "update", fail_course_finish)
+    assert sync.start()
+    sync.wait(5)
+    status = sync.status()
+    assert not status["running"] and attempts == ["COMPLETE", "FAILED"]
+    assert status["inbox"] == {"state": "INCOMPLETE", "last_complete": first, "previous_changes": None}
+    assert writer.query_one("SELECT snapshot_json FROM canvas_inbox_baselines")[0] == snapshot
+    assert stub.calls == [1, 2]
+    assert "LOCAL_STORAGE_FAILURE_DETAIL" not in repr(status)
