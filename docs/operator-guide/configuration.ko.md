@@ -1,5 +1,7 @@
 # 설정
 
+> v1.2 설정 참고 자료입니다. v2 데스크탑은 `syllva init`이나 이 YAML로 Canvas 자격증명을 설정하지 않습니다. 현행 로컬 명령은 루트 README를 참고하세요.
+
 [English](configuration.md) · [운영자 가이드](README.ko.md)
 
 Syllva는 명시적 설정과 process environment credential을 사용합니다. runtime은 `.env` 파일을 자동으로 읽지 않습니다.

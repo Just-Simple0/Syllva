@@ -19,14 +19,14 @@
 
 | 판정 | 파일 수 |
 |---|---|
-| 유지 | 20 |
-| 재작성 | 47 |
+| 유지 | 19 |
+| 재작성 | 25 |
 | 대체 | 1 |
-| 폐기 | 6 |
+| 폐기 | 1 |
 | 보류 | 4 |
-| **합계** | **78** (R1c 삭제 후 표에 남은 행; R3-1에서 1개 이동) |
+| **합계** | **50** |
 
-R1c 삭제 PR 이후 표에 남은 행이다(초기 판정 158개 중 79개는 아래 'R1c에서 삭제된 파일'로 옮김). 재작성 47개의 단계: R2 10 · R3 23 · R5 11 · R6 3. 그중 23개는 R1c에서 파일이 먼저 지워져 행만 남는다(`R1c 삭제 → Rn`). 남은 `폐기`·`대체` 7개는 아직 살아 있는 코드(설정의 Google OAuth·provider 점검 — R2 설정 재작성, Behavior Contract v3 — R4)를 검사하므로 그 코드와 함께 지운다. 집계는 `test_v2_test_disposition.py`가 표에서 다시 계산해 대조한다.
+R3-5 정리 후 현재 표를 남긴다. 완료된 레거시 테스트의 처분은 아래 별도 감사 목록에 남기고, 남은 행 수는 계약 검사에서 다시 계산한다.
 
 ## 삭제 순서와 import 금지
 
@@ -48,7 +48,6 @@ R1c 삭제 PR 이후 표에 남은 행이다(초기 판정 158개 중 79개는 �
 | `tests/contract/test_ephemeral_resolution.py` | 유지 | — | EphemeralStore 해석 선택(유지) |
 | `tests/contract/test_ephemeral_restart.py` | 유지 | — | 재시작 시 휘발(C-11과 정합) |
 | `tests/contract/test_exam_scope_lifecycle.py` | 재작성 | R1c 삭제 → R5 (+C-04·C-05) | 시험 범위 제안·확정 수명주기 |
-| `tests/contract/test_get_activity_context.py` | 재작성 | R1c 삭제 → R3 (E13) | `get_activity_context`를 `RetrievalService` 연산으로 |
 | `tests/contract/test_get_exam_context.py` | 재작성 | R1c 삭제 → R5 (E13) | `get_exam_context`를 `RetrievalService` 연산으로 |
 | `tests/contract/test_github_retrieval.py` | 보류 | 선택 GitHub 어댑터 | 정확한 ref만 증거(설계서 §1 선택 기능, 기본 꺼짐) |
 | `tests/contract/test_locator_containment.py` | 유지 | — | locator 포함 관계(도메인 유지) |
@@ -56,35 +55,13 @@ R1c 삭제 PR 이후 표에 남은 행이다(초기 판정 158개 중 79개는 �
 | `tests/contract/test_mcp_dispatch_distinctness.py` | 재작성 | R1c 삭제 → R6 (선택 MCP 어댑터 재도입 시; 신뢰 도메인 분리) | 워커/MCP 자격증명 분리(신뢰 도메인 분리로 대체 예정) |
 | `tests/contract/test_mcp_exam_activity_serialization.py` | 보류 | 선택 MCP 어댑터 | MCP 직렬화 |
 | `tests/contract/test_mcp_runtime.py` | 재작성 | R1c 삭제 → R6 (선택 MCP 어댑터 재도입 시, C-01·C-13) | MCP 전송·read-only 경계 |
-| `tests/contract/test_pd_assignment_filter.py` | 재작성 | R1c 삭제 → R3 | 과제 정책 필터(fail-closed) |
 | `tests/contract/test_persistence_jobkey.py` | 유지 | — | 잡 키 유도(`orchestration.jobs`, 설정 저널이 사용) |
 | `tests/contract/test_phase4_capability_review.py` | 유지 | — | capability 관리(ephemeral, 유지) |
 | `tests/contract/test_phase5_capability_revocation.py` | 유지 | — | capability 폐기(ephemeral, 유지) |
 | `tests/contract/test_session_enrichment_generation.py` | 재작성 | R1c 삭제 → R5 (C-06, C-21) | 세션 요약 생성 → 도구 없는 에이전트 |
 | `tests/contract/test_settings_canvas_checks.py` | 재작성 | R3 | Canvas 목적지·bounded GET(토큰 원점 고정) |
-| `tests/contract/test_settings_canvas_service.py` | 재작성 | R3 | Canvas 연결 서비스 |
-| `tests/contract/test_settings_cas.py` | 재작성 | R2 | 설정 CAS(설정 화면은 Tauri UI). 고정 sleep 불안정 테스트 포함 |
-| `tests/contract/test_settings_composition.py` | 재작성 | R2 | 설정 조립·fake 모드 격리 |
-| `tests/contract/test_settings_config.py` | 재작성 | R2 | 허용 목록 설정 스냅샷 |
-| `tests/contract/test_settings_credential_admission.py` | 재작성 | R3 (I9) | 자격증명 등록(Canvas 토큰만 남음) |
-| `tests/contract/test_settings_credential_http.py` | 재작성 | R3 (I9) | 자격증명 HTTP 경계 |
-| `tests/contract/test_settings_credential_journal.py` | 재작성 | R3 (I9) | 자격증명 저널 |
-| `tests/contract/test_settings_credential_roles.py` | 재작성 | R3 (I9) | 자격증명 역할(Notion/Google 역할 제거) |
-| `tests/contract/test_settings_credential_service.py` | 재작성 | R3 (I9) | 자격증명 서비스·키체인 |
-| `tests/contract/test_settings_credential_stores.py` | 재작성 | R3 (I9) | 자격증명 저장소 |
-| `tests/contract/test_settings_google_oauth.py` | 폐기 | — | Google OAuth |
-| `tests/contract/test_settings_google_oauth_composition.py` | 폐기 | — | Google OAuth |
-| `tests/contract/test_settings_google_oauth_http.py` | 폐기 | — | Google OAuth |
-| `tests/contract/test_settings_google_oauth_save.py` | 폐기 | — | Google OAuth |
-| `tests/contract/test_settings_http.py` | 재작성 | R2 (C-04, C-13, C-20) | UI 세션·CSRF·헤더 경계 → Core 로컬 HTTP |
-| `tests/contract/test_settings_journal.py` | 재작성 | R2 | 작업 저널·크래시 복구 |
-| `tests/contract/test_settings_provider_checks.py` | 폐기 | — | Notion/Drive provider 점검(Canvas 점검은 R3) |
-| `tests/contract/test_settings_ui.py` | 재작성 | R2 (C-18) | 브라우저 설정 셸 → Tauri UI |
 | `tests/integration/test_enrichment_end_to_end.py` | 재작성 | R1c 삭제 → R5 | 적재→요약→검색 e2e |
 | `tests/integration/test_exam_activity_end_to_end.py` | 재작성 | R1c 삭제 → R5 | 시험·활동 e2e |
-| `tests/integration/test_intake_worker_canvas_attachments.py` | 재작성 | R1c 삭제 → R3 | Canvas 첨부 다운로드(Drive 바인딩 제거) |
-| `tests/integration/test_intake_worker_canvas_auto_calendar.py` | 재작성 | R1c 삭제 → R3 | Canvas 자료 자동 계획 |
-| `tests/integration/test_intake_worker_canvas_observation.py` | 재작성 | R1c 삭제 → R3 | Canvas 메타데이터 관찰 |
 | `tests/integration/test_native_runtime.py` | 재작성 | R1c 삭제 → R2 | Core sidecar e2e(인메모리 엔드포인트) |
 | `tests/unit/test_activity_normalization.py` | 유지 | 청크 단언은 R1c에서 `normalization.chunks`로 | 활동 정규화(유지) |
 | `tests/unit/test_c4_classifier_timestamp_grammar.py` | 유지 | — | 분류기·정규화 타임스탬프 문법 공유 |
@@ -103,17 +80,12 @@ R1c 삭제 PR 이후 표에 남은 행이다(초기 판정 158개 중 79개는 �
 | `tests/unit/test_intake_classification_config.py` | 유지 | — | 분류 설정(분류기는 `intake.v2`가 재사용) |
 | `tests/unit/test_intake_classification_pipeline.py` | 유지 | — | S0/S1/S3 순수 결과(분류기는 `intake.v2`가 재사용) |
 | `tests/unit/test_intake_classification_rules.py` | 유지 | — | 결정적 규칙·분류표(분류기는 `intake.v2`가 재사용) |
-| `tests/unit/test_knu_lms_apply_lock.py` | 재작성 | R3 | LMS 동기화 적용 락 |
-| `tests/unit/test_knu_lms_probe.py` | 재작성 | R3 | LMS 탐침 |
-| `tests/unit/test_knu_lms_sync.py` | 재작성 | R3 | LMS 동기화(현 키체인 의존 기준선 실패 10건) |
-| `tests/unit/test_lms_platform.py` | 유지 | — | OS별 소유권·락 프리미티브 |
 | `tests/unit/test_local_worker_lock.py` | 유지 | R1c 워커에서 사용 | 로컬 워커 락 |
 | `tests/unit/test_mcp_oauth.py` | 보류 | 원격 MCP (R6) | 원격 MCP OAuth |
 | `tests/unit/test_mcp_oidc.py` | 보류 | 원격 MCP (R6) | 원격 MCP OIDC |
 | `tests/unit/test_normalization_pdf.py` | 유지 | — | PDF 추출(유지) |
 | `tests/unit/test_retry_backoff.py` | 유지 | — | 재시도 백오프 |
 | `tests/unit/test_secure_file.py` | 유지 | — | 보안 파일 쓰기 |
-| `tests/unit/test_settings_launcher.py` | 재작성 | R2 | 설정 런처 → Tauri 셸 |
 | `tests/unit/test_transcript_normalization.py` | 유지 | 청크 단언은 R1c에서 `normalization.chunks`로 | 전사문 정규화(유지) |
 
 ## R1c에서 삭제된 파일 (기록)
@@ -213,3 +185,34 @@ R1c 삭제 PR(정오표 E19)에서 대응 코드와 함께 지웠다. `폐기`�
 - `tests/unit/test_v2_state_migrate.py`
 - `tests/unit/test_v2_cli.py`
 - `tests/unit/test_v2_core_selfcheck.py`
+
+## R3-5에서 처리한 기존 행
+
+- `tests/contract/test_get_activity_context.py`: v2 Canvas·활동 컨텍스트 회귀로 대체.
+- `tests/contract/test_pd_assignment_filter.py`: v2 Canvas·활동 컨텍스트 회귀로 대체.
+- `tests/contract/test_settings_canvas_service.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_cas.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_composition.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_config.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_credential_admission.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_credential_http.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_credential_journal.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_credential_roles.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_credential_service.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_credential_stores.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_google_oauth.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_google_oauth_composition.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_google_oauth_http.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_google_oauth_save.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_http.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_journal.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_provider_checks.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/contract/test_settings_ui.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.
+- `tests/integration/test_intake_worker_canvas_attachments.py`: v2 Canvas·활동 컨텍스트 회귀로 대체.
+- `tests/integration/test_intake_worker_canvas_auto_calendar.py`: v2 Canvas·활동 컨텍스트 회귀로 대체.
+- `tests/integration/test_intake_worker_canvas_observation.py`: v2 Canvas·활동 컨텍스트 회귀로 대체.
+- `tests/unit/test_knu_lms_apply_lock.py`: 별도 LMS 스크립트 경로 폐기; v2 Canvas 수집·라이브러리 잠금 검증 유지.
+- `tests/unit/test_knu_lms_probe.py`: 별도 LMS 스크립트 경로 폐기; v2 Canvas 수집·라이브러리 잠금 검증 유지.
+- `tests/unit/test_knu_lms_sync.py`: 별도 LMS 스크립트 경로 폐기; v2 Canvas 수집·라이브러리 잠금 검증 유지.
+- `tests/unit/test_lms_platform.py`: 별도 LMS 스크립트 경로 폐기; v2 Canvas 수집·라이브러리 잠금 검증 유지.
+- `tests/unit/test_settings_launcher.py`: 레거시 Settings 전용; v2 Canvas 키체인·HTTP·Core 시험으로 경계 검증 또는 기능 폐기.

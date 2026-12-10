@@ -1,9 +1,8 @@
 """``syllva`` command line (v2).
 
-The v1.2 commands (Notion/Drive worker, sync, MCP server launcher, settings
-launcher) were removed with the legacy runtime in R1c (spec errata E19). Until
-the desktop app (R2) exists, this CLI drives the v2 Core directly so the local
-pipeline can be used and inspected:
+The v1.2 worker, sync, MCP and browser settings commands are retired. The
+desktop application owns Canvas connection settings. This CLI can inspect and
+drive the local library when the desktop Core is not using it:
 
     syllva course add NET "컴퓨터네트워크" --semester 2026-2 --alias 네트워크
     syllva intake add lecture.pdf --course NET
@@ -128,27 +127,9 @@ def _context(db: Database, args: argparse.Namespace) -> int:
     return 0
 
 
-def _setup(args: argparse.Namespace) -> int:
-    from syllva.settings.launcher import preflight, run_setup
-
-    refusal = preflight()
-    if refusal is not None:
-        sys.stderr.write(refusal.message + "\n")
-        _emit({"status": "failed", "code": refusal.code})
-        return 1
-    if not args.config.is_file():
-        sys.stderr.write(json.dumps({"error": "CONFIGURATION_INVALID", "message": "config file not found"}) + "\n")
-        return 2
-    result = run_setup(args.config, open_browser=not args.no_browser)
-    if result is not None:
-        _emit(result)
-    return 1 if isinstance(result, dict) and result.get("status") in {"failed", "unhealthy"} else 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="syllva", description="Syllva v2 Core (local library and intake).")
     parser.add_argument("--data-dir", type=Path, help="data directory (default: SYLLVA_DATA_DIR or the OS location)")
-    parser.add_argument("--config", type=Path, default=Path("config.yaml"), help="Local Settings config file (setup)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("version", help="print the version")
     core = sub.add_parser("core", help="run the Core process (started by the desktop Shell)")
@@ -156,8 +137,6 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--stdio", action="store_true", help="speak the Shell protocol on stdin/stdout (spec §2)")
     mode.add_argument("--headless", action="store_true", help="development only: no Shell, no Human-Proof (§6.7)")
     mode.add_argument("--self-check", action="store_true", help="check the runtime dependencies of a packaged Core (§13.6)")
-    setup = sub.add_parser("setup", help="open the Local Settings web interface (the R2 UI server's starting point)")
-    setup.add_argument("--no-browser", action="store_true", help="print the one-time local URL instead of opening a browser")
 
     course = sub.add_parser("course", help="courses").add_subparsers(dest="action", required=True)
     add = course.add_parser("add", help="add a course")
@@ -203,8 +182,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "version":
         _emit({"version": __version__})
         return 0
-    if args.command == "setup":
-        return _setup(args)
     if args.command == "core" and args.self_check:
         from syllva.core.selfcheck import self_check
 

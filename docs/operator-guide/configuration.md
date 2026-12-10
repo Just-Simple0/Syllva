@@ -1,5 +1,7 @@
 # Configuration
 
+> Historical v1.2 configuration reference. The v2 desktop does not start from `syllva init` or use this YAML for Canvas credentials. For current local commands see the repository README.
+
 [한국어](configuration.ko.md) · [Operator Guide](README.md)
 
 Syllva uses explicit configuration and process-environment credentials. The runtime does not implicitly load `.env` files.
