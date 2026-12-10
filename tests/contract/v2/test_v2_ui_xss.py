@@ -137,3 +137,13 @@ def test_exam_draft_needs_explicit_ranges_and_never_sends_confirmation() -> None
                          {"material_id": "NET-M01", "source_version": 1, "unit": "PAGE", "start": 2, "end": 3}
                      ]}
     assert second == {**first, "exam_id": "NET-E01", "expected_revision": 1, "notice_revision": "synthetic notice 2"}
+
+
+def test_exam_native_dialog_only_receives_a_nonce() -> None:
+    state = _run("exam-native")["exam"]
+    assert isinstance(state, dict)
+    assert not state["hiddenWithoutNative"]
+    assert state["examBegins"] == [{"action": "CONFIRM_EXAM_SCOPE", "target_id": "NET-E01",
+                                    "params": {"exam_id": "NET-E01", "material_ids": ["NET-M01"]}}]
+    assert state["nativeExam"] == [{"command": "confirm_gate", "args": {"nonceId": "synthetic-native-exam"}}]
+    assert "확정된 시험 범위" in state["confirmed"]

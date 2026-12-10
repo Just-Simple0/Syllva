@@ -390,7 +390,8 @@ function bindStudy() {
 function bindExamDrafts() {
   const get = (id) => document.getElementById("exam-" + id);
   const form = get("form"), course = get("course"), material = get("material"), revise = get("revise");
-  const list = get("ranges"), save = get("save"), status = get("status");
+  const list = get("ranges"), save = get("save"), status = get("status"), confirm = get("confirm");
+  const tauri = window.__TAURI__;
   const title = get("title"), notice = get("notice"), first = get("first"), last = get("last");
   let drafts = [], selectedRanges = [], materials = [], materialTurn = 0, busy = false;
 
@@ -441,7 +442,9 @@ function bindExamDrafts() {
     notice.value = selected?.notice_revision || "";
     selectedRanges = selected ? [...selected.ranges] : [];
     if (selected) course.value = selected.course_key;
+    confirm.hidden = selected?.state !== "PROVISIONAL" || !tauri?.core?.invoke;
     status.textContent = selected?.state === "STALE" ? "이전 버전의 자료가 있습니다. 해당 범위를 빼고 현재 자료를 직접 선택하세요."
+      : selected?.state === "CONFIRMED" ? "확정된 시험 범위입니다. 변경해 저장하면 새 초안이 됩니다."
       : "아직 확정하지 않은 시험 범위입니다.";
     renderRanges();
     await loadMaterials();
@@ -493,6 +496,38 @@ function bindExamDrafts() {
     selectedRanges.push({ material_id: selected.material_id, source_version: selected.source_version, unit, start, end });
     first.value = last.value = "";
     renderRanges();
+  });
+  confirm.addEventListener("click", async () => {
+    const selected = drafts.find((x) => x.exam_id === revise.value);
+    if (!selected || selected.state !== "PROVISIONAL" || busy || !tauri?.core?.invoke) return;
+    if (selected.title !== title.value || selected.notice_revision !== notice.value
+        || JSON.stringify(selected.ranges) !== JSON.stringify(selectedRanges)) {
+      status.textContent = "수정한 내용을 초안에 먼저 저장하세요.";
+      return;
+    }
+    busy = true;
+    confirm.disabled = true;
+    save.disabled = true;
+    try {
+      const begun = await api("POST", "/api/gate/begin", {
+        action: "CONFIRM_EXAM_SCOPE", target_id: selected.exam_id,
+        params: { exam_id: selected.exam_id, material_ids: [...new Set(selected.ranges.map((r) => r.material_id))].sort() },
+      });
+      if (!begun.ok) {
+        await load(selected.exam_id);
+        status.textContent = "확정을 시작하지 못했습니다. 최신 초안을 다시 확인하세요.";
+        return;
+      }
+      const result = await tauri.core.invoke("confirm_gate", { nonceId: begun.data.nonce_id });
+      await load(selected.exam_id);
+      if (result.status !== "COMMITTED") status.textContent = "시험 범위를 확정하지 않았습니다.";
+    } catch {
+      status.textContent = "확정 결과를 받지 못했습니다. 목록을 다시 불러와 확인하세요.";
+    } finally {
+      busy = false;
+      confirm.disabled = false;
+      renderRanges();
+    }
   });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();

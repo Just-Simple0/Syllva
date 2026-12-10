@@ -42,8 +42,16 @@ def summarize(action: str, params: Mapping[str, Any], view: Mapping[str, Any]) -
     if action == "VERIFY_MATERIAL":
         return f"자료 {params['material_id']} \"{label(view.get('title'))}\"({label(view.get('course'))})를 '검증됨'으로 표시합니다."
     if action == "CONFIRM_EXAM_SCOPE":
-        return (f"{label(view.get('course'))} {label(view.get('exam_title'))}({params['exam_id']})의 범위를 "
-                f"자료 {len(params['material_ids'])}개로 확정합니다.")
+        summary = (f"{label(view.get('course'))} {label(view.get('exam_title'))}({params['exam_id']})의 범위를 "
+                   f"자료 {len(params['material_ids'])}개로 확정합니다.")
+        if "basis_hash" not in view:
+            return summary
+        lines = [summary, f"초안 {view['revision']}차 · 공지: {label(view['notice'])}"]
+        for material, version, unit, first, last in view["ranges"]:
+            suffix = "쪽" if unit == "PAGE" else "초"
+            lines.append(f"{material} v{version}: {first}–{last}{suffix}")
+        lines.append(f"범위 확인 지문: {view['basis_hash']}")
+        return "\n".join(lines)
     if action == "SET_SUBMISSION_STATUS":
         status = SUBMISSION_LABELS[str(params["status"])]
         return (f"과제 {params['activity_id']} \"{label(view.get('activity_title'))}\"({due_label(view.get('due_at'))})의 "

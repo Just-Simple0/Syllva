@@ -11,6 +11,7 @@ from typing import Any
 
 from syllva.domain.errors import SyllvaError
 from syllva.domain.models import PageLocator, TimeLocator, parse_locator
+from syllva.gate.fingerprints import ExamTarget
 from syllva.library.blobs import BlobError, BlobStore
 from syllva.normalization.chunks import CHUNKS_SCHEMA, CHUNKS_SCHEMA_VERSION
 from syllva.state.v2.ownership import Actor, Owner
@@ -173,7 +174,7 @@ class ExamDrafts:
             else:
                 row = self.writer.query_one(
                     "SELECT e.id, max(d.revision) AS revision FROM exams e JOIN exam_scope_drafts d ON d.exam_row_id=e.id "
-                    "WHERE e.exam_id=? AND e.course_id=? AND e.scope_confirmed=0 GROUP BY e.id",
+                    "WHERE e.exam_id=? AND e.course_id=? GROUP BY e.id",
                     (exam, course_id),
                 )
                 if row is None or row["revision"] != expected:
@@ -188,22 +189,56 @@ class ExamDrafts:
             })
             return exam, revision
 
+    def confirmation_target(self, exam_id: str) -> ExamTarget | None:
+        """Read the newest exact source-valid basis in the native gate's writer transaction."""
+        with self.writer.transaction():
+            row = self.writer.query_one(
+                "SELECT e.exam_id, c.course_key, c.name, d.id, d.revision, d.title, d.notice_revision, "
+                "d.basis_hash, d.ranges_json, EXISTS(SELECT 1 FROM exam_scope_confirmations proof "
+                "WHERE proof.draft_id=d.id) AS already_confirmed "
+                "FROM exam_scope_drafts d JOIN exams e ON e.id=d.exam_row_id JOIN courses c ON c.id=e.course_id "
+                "WHERE e.exam_id=? ORDER BY d.revision DESC LIMIT 1", (exam_id,),
+            )
+            if row is None or row["already_confirmed"]:
+                return None
+            try:
+                pinned = json.loads(row["ranges_json"])
+                requested = [{k: r[k] for k in RANGE_KEYS} for r in pinned]
+                current = self._pin(row["course_key"], requested)
+                proof = _basis(exam_id, row["course_key"], row["revision"], row["title"], row["notice_revision"], current)
+                if current != pinned or proof != row["basis_hash"]:
+                    return None
+                material_hashes = tuple(sorted({(r["material_id"], r["source_hash"]) for r in current}))
+                ranges = tuple((r["material_id"], r["source_version"], r["unit"], r["start"], r["end"]) for r in current)
+                return ExamTarget(row["id"], row["title"], row["name"], row["notice_revision"], row["revision"],
+                                  proof, material_hashes, ranges)
+            except (ExamDraftRefused, ValueError, KeyError, TypeError, RecursionError):
+                return None
+
     def list(self) -> list[dict[str, Any]]:
         with self.writer.transaction():
             rows = self.writer.query(
-                "SELECT e.exam_id, c.course_key, d.revision, d.title, d.notice_revision, d.ranges_json "
+                 "SELECT e.exam_id, c.course_key, d.revision, d.title, d.notice_revision, d.ranges_json, d.basis_hash, "
+                "EXISTS(SELECT 1 FROM exam_scope_confirmations proof "
+                "WHERE proof.draft_id=d.id AND proof.gate_id=e.scope_gate_id AND e.scope_confirmed=1) AS confirmed "
                 "FROM exam_scope_drafts d JOIN exams e ON e.id=d.exam_row_id JOIN courses c ON c.id=e.course_id "
-                "WHERE e.scope_confirmed=0 AND NOT EXISTS (SELECT 1 FROM exam_scope_drafts n "
+                "WHERE NOT EXISTS (SELECT 1 FROM exam_scope_drafts n "
                 "WHERE n.exam_row_id=d.exam_row_id AND n.revision>d.revision) ORDER BY d.id DESC LIMIT 51",
             )
             result = []
             for row in rows:
                 item = dict(row)
+                confirmed = bool(item.pop("confirmed"))
+                basis_hash = item.pop("basis_hash")
                 ranges = json.loads(item.pop("ranges_json"))
                 raw = [{k: r[k] for k in RANGE_KEYS} for r in ranges]
                 try:
-                    current = ranges == self._pin(item["course_key"], raw, check_spans=False)
+                    current = ranges == self._pin(item["course_key"], raw, check_spans=confirmed)
+                    current = current and basis_hash == _basis(
+                        item["exam_id"], item["course_key"], item["revision"], item["title"], item["notice_revision"], ranges,
+                    )
                 except ExamDraftRefused:
                     current = False
-                result.append({**item, "state": "PROVISIONAL" if current else "STALE", "ranges": raw})
+                state = ("CONFIRMED" if confirmed else "PROVISIONAL") if current else "STALE"
+                result.append({**item, "state": state, "ranges": raw})
             return result

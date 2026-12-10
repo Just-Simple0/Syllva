@@ -25,6 +25,22 @@ def exam_scope(materials: Sequence[tuple[str, str]]) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
+@dataclass(frozen=True)
+class ExamTarget:
+    draft_id: int
+    title: str
+    course: str
+    notice: str
+    revision: int
+    basis_hash: str
+    material_hashes: tuple[tuple[str, str], ...]
+    ranges: tuple[tuple[str, int, str, int, int], ...]
+
+    @property
+    def fingerprint(self) -> str:
+        return exam_scope(self.material_hashes)
+
+
 def submission(activity_id: str, current_status: str, current_gate_id: int | None, title: str,
                due_at: str | None) -> str:
     """Everything the dialog shows about the activity (R3 plan §6.5): a re-sync that changes the title

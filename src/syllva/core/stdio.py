@@ -225,6 +225,7 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     from syllva.intake.v2 import IntakeConfig, LocalIntake
     from syllva.library.blobs import BlobStore
     from syllva.stt_local import LocalWhisper
+    from syllva.study.exam_drafts import ExamDrafts
     from syllva.ui.canvas import CanvasApi
     from syllva.ui.http import create_app
     from syllva.ui.library import LibraryApi
@@ -232,9 +233,12 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     from syllva.ui.transcription import TranscriptionApi
 
     sessions = SessionStore()
-    gate = GateService(db.writer(), sessions.alive, secret=hello.secret, shell_version=hello.shell_version)
     blobs = BlobStore(db.layout.blobs_dir, db.layout.tmp_dir)
     blobs.clean_tmp()  # leftovers of an interrupted upload (spec §3.1: tmp/ is cleaned at start)
+    gate = GateService(
+        db.writer(), sessions.alive, secret=hello.secret, shell_version=hello.shell_version,
+        exam_target=lambda writer, key: ExamDrafts(writer, blobs).confirmation_target(key),
+    )
     intake = LocalIntake(db.writer(), blobs)
     worker = IntakeWorker(intake)
     library = LibraryApi(db, blobs, intake, kick=worker.kick, upload_limit=IntakeConfig().max_bytes)
