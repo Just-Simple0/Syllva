@@ -163,7 +163,9 @@ v2에서 비밀은 Canvas 토큰 하나뿐이다(설계 §8). 비밀이 아닌 C
 **`get_activity_context`**(E13): `RetrievalService`에 읽기 전용 연산을 추가한다.
 
 - 범위: 과제 + 같은 과목·주차의 자료 근거.
-- 과제 정책 필터는 fail-closed다(`test_pd_assignment_filter` 재작성).
+- 과제의 마감일로 주차를 추정하지 않는다. 같은 과목의 활성 Canvas 과제와 완결 수집이 확인한 단일 모듈 주차가 있어야 한다.
+- 주차 내 녹화 날짜와 연결된 세션에서 사용자가 검증한 완결 자료만 참고 근거로 사용한다. 과제 지시문 및 과제 신호가 있는 자료는 답안 생성의 근거로 넘기지 않는다.
+- 주차, 달력 또는 연결이 오래되었거나 모호할 때는 과제 메타데이터만 반환하며 원문 열기 권한은 발급하지 않는다. 과제 상태는 Canvas가 아니라 Syllva에만 기록한다.
 
 ### D7. HTTP 표면 (§10.3 표 채움)
 
@@ -277,6 +279,7 @@ v2에서 비밀은 Canvas 토큰 하나뿐이다(설계 §8). 비밀이 아닌 C
 | `008_canvas_files.sql` | R3-3a | `canvas_files`, 수집별 첨부 보관 결과 |
 | `009_recording_calendar.sql` | R3-3b | `recording_calendar` |
 | `010_canvas_source_revision.sql` | R3-3 | 검증되지 않은 Canvas 자료의 자동 버전 전환 |
+| `011_canvas_assignment_module.sql` | R3-4 | 과제의 명시적인 모듈 연결 |
 
 **쓰기 권한**
 

@@ -165,7 +165,7 @@ SOURCE_MUTABLE_COLUMNS: dict[str, frozenset[str]] = {
     "source_files": frozenset({"deleted_at", "display_name"}),
     # the Canvas mirror follows Canvas; identity columns are immutable (IMMUTABLE_COLUMNS)
     "canvas_items": frozenset({"title", "module_name", "week", "item_type", "due_at", "canvas_updated_at",
-                               "attachment_json", "active", "last_seen_at"}),
+                               "attachment_json", "active", "last_seen_at", "linked_assignment_id"}),
 }
 
 

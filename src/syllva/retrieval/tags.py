@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import re
-import unicodedata
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
+
+from syllva.retrieval.assignment_signals import canonical_text as _canonical, has_strong_assignment_signal
 
 from syllva.intake.classification.taxonomy import (
     QUESTION_SET_VERSION,
@@ -31,16 +32,6 @@ ALWAYS_UNRESOLVED_KINDS: Final[frozenset[str]] = frozenset({"LAB_MATERIAL"})
 OFFICIAL_ACTIVITY_CLASS: Final[str] = "official_activity"
 SIGNAL_WITHHELD_CODE: Final[str] = "SIGNAL_ASSIGNMENT_WITHHELD"
 
-# Strong assignment vocabulary: Latin words match on word boundaries, Hangul by substring.
-_STRONG_LATIN = (
-    r"assignments?", r"homework", r"hw\s?\d+", r"deliverables?", r"due(?!\s+to\b)", r"deadlines?", r"submit(?:ted|ting|s)?",
-    r"submission", r"upload(?:ed|ing|s)?", r"hand[\s\-]?in", r"hand[\s\-]?out\s+(?:the\s+)?report",
-    r"turn[\s\-]?in", r"problem\s+set", r"lab\s+report", r"term\s+project", r"grading\s+criteria",
-)
-_STRONG_HANGUL = ("과제", "숙제", "제출", "마감", "기한", "업로드", "레포트", "리포트", "보고서", "배점", "채점 기준", "평가 기준")
-_LATIN = re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(_STRONG_LATIN) + r")(?![A-Za-z0-9])", re.IGNORECASE)
-_HANGUL = re.compile("|".join(re.escape(word) for word in _STRONG_HANGUL))
-
 # Informational labels only (never used to filter or to claim authority).
 _LABELS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ("example_code", re.compile(r"```|^\s{4,}\S", re.MULTILINE)),
@@ -53,16 +44,6 @@ _LABELS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
     ("reference", re.compile(r"(?i)\b(?:reference|bibliography)\b|참고 문헌|참고문헌")),
     ("resource_link", re.compile(r"(?i)https?://|www\.")),
 )
-
-
-def _canonical(text: str) -> str:
-    text = unicodedata.normalize("NFKC", text)
-    return "".join(ch for ch in text if unicodedata.category(ch) not in ("Cf", "Co", "Cn"))
-
-
-def has_strong_assignment_signal(text: str) -> bool:
-    canonical = _canonical(text)
-    return bool(_LATIN.search(canonical) or _HANGUL.search(canonical))
 
 
 def chunk_id_for(doc_id: str, locator: Any, content: str) -> str:

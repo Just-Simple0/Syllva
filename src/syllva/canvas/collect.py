@@ -324,6 +324,11 @@ def collect_course(fetch: Fetch, canvas_course_id: str, *, origin: str = "https:
             row = _row(raw, "title")
             row.update(module_name=name, week=week, item_type=_text(raw.get("type")),
                        canvas_updated_at=_stamp(raw.get("updated_at")))
+            if row["item_type"] == "Assignment":
+                try:
+                    row["linked_assignment_id"] = _id(raw.get("content_id"))
+                except Incomplete:
+                    pass
             if row["item_type"] == "File":
                 try:
                     declared = {"id": _id(raw.get("content_id"))}

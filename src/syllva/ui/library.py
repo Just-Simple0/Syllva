@@ -115,6 +115,7 @@ class LibraryApi:
             Route("/api/library/{key}/canvas-replacement", guarded(self.canvas_replacement, mutate=True), methods=["POST"]),
             Route("/api/library/{key}", guarded(self.delete, mutate=True), methods=["DELETE"]),
             Route("/api/library/{key}/context", guarded(self.context, mutate=False), methods=["GET"]),
+            Route("/api/activities/{key}/context", guarded(self.activity_context, mutate=False), methods=["GET"]),
             Route("/api/library/{key}/chunk", guarded(self.chunk, mutate=False), methods=["GET"]),
         ]
 
@@ -159,6 +160,18 @@ class LibraryApi:
         package = await run_in_threadpool(build)
         return JSONResponse({
             "material_id": request.path_params["key"], "context_id": package.context_id, "warnings": list(package.warnings),
+            "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts, "text": i.content} for i in package.sources],
+        })
+
+    async def activity_context(self, request: Request, session: Any) -> Response:
+        def build() -> Any:
+            with self._service_lock:
+                return self._service.get_activity_context(request.path_params["key"], caller_scope=session.session_id,
+                                                          query=request.query_params.get("query") or None)
+
+        package = await run_in_threadpool(build)
+        return JSONResponse({
+            "activity": dict(package.entity), "context_id": package.context_id, "warnings": list(package.warnings),
             "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts, "text": i.content} for i in package.sources],
         })
 

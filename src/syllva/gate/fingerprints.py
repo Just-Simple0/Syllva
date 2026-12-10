@@ -73,3 +73,23 @@ def material_target(query_one: QueryOne, material_id: str) -> MaterialTarget | N
         int(row["id"]), str(row["display_name"]), str(row["course"]), str(row["source_id"]), str(row["source_hash"]),
         int(row["source_version"]), str(derivative["completeness"]) if derivative else "NONE", bool(row["verified"]),
     )
+
+
+@dataclass(frozen=True)
+class ActivityTarget:
+    activity_id: str
+    title: str
+    due_at: str | None
+    status: str
+    gate_id: int | None
+
+    @property
+    def fingerprint(self) -> str:
+        return submission(self.activity_id, self.status, self.gate_id, self.title, self.due_at)
+
+
+def activity_target(query_one: QueryOne, activity_id: str) -> ActivityTarget | None:
+    row = query_one("SELECT activity_id, title, due_at, submission_status, submission_gate_id "
+                    "FROM activities WHERE activity_id = ?", (activity_id,))
+    return None if row is None else ActivityTarget(
+        str(row["activity_id"]), str(row["title"]), row["due_at"], str(row["submission_status"]), row["submission_gate_id"])

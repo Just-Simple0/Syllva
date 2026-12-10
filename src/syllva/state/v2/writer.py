@@ -279,6 +279,7 @@ class StateWriter:
         confirmed_at: str,
         shell_version: str,
         verify: Callable[[StateWriter], str | None],
+        submission_status: str | None = None,
     ) -> str | None:
         """The only writer of human-only columns (spec §6.6, design §5.1(d)).
 
@@ -290,13 +291,18 @@ class StateWriter:
         Plain INSERT/UPDATE only (errata E9). Must be the outermost transaction.
         """
 
-        if action != "VERIFY_MATERIAL" or target_kind != "material":
-            raise PolicyViolation("gate action not wired yet (errata E24)", details={"action": action})
+        if (action, target_kind) not in {("VERIFY_MATERIAL", "material"), ("SET_SUBMISSION_STATUS", "activity")}:
+            raise PolicyViolation("gate action and target kind do not match", details={"action": action})
+        if (target_kind == "material" and submission_status is not None) or (
+            target_kind == "activity" and (not isinstance(submission_status, str)
+                or submission_status not in {"NOT_SUBMITTED", "SUBMITTED", "LATE_SUBMITTED", "EXCUSED"})
+        ):
+            raise PolicyViolation("invalid gate status parameter")
         with self._lock:  # waits for another thread's transaction; then _depth > 0 means same-thread nesting
             if self._depth or self._connection.in_transaction:
                 raise PolicyViolation("commit_gate must not run inside another transaction")
             return self._commit_gate_locked(
-                action, target_kind, target_id, request_hash, nonce_id, confirmed_at, shell_version, verify
+                action, target_kind, target_id, request_hash, nonce_id, confirmed_at, shell_version, verify, submission_status
             )
 
     def _commit_gate_locked(
@@ -309,6 +315,7 @@ class StateWriter:
         confirmed_at: str,
         shell_version: str,
         verify: Callable[[StateWriter], str | None],
+        submission_status: str | None,
     ) -> str | None:
         class _Refused(Exception):
             def __init__(self, reason: str) -> None:
@@ -325,6 +332,14 @@ class StateWriter:
                     (action, target_kind, target_id, request_hash, nonce_id, confirmed_at, shell_version),
                 )
                 gate_id = int(cursor.lastrowid or 0)
+                if target_kind == "activity":
+                    updated = self._connection.execute(
+                        "UPDATE activities SET submission_status = ?, submission_gate_id = ? "
+                        "WHERE activity_id = ? AND submission_status <> ?", (submission_status, gate_id, target_id, submission_status),
+                    ).rowcount
+                    if updated != 1:
+                        raise _Refused("TARGET_CHANGED")
+                    return None
                 row = self._connection.execute("SELECT id FROM materials WHERE material_id = ?", (target_id,)).fetchone()
                 if row is None:
                     raise _Refused("TARGET_CHANGED")

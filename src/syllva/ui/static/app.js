@@ -147,7 +147,10 @@ async function verify(material) {
   }
 }
 
+let evidenceReadSequence = 0;
+
 async function openMaterial(material) {
+  const sequence = ++evidenceReadSequence;
   const section = document.getElementById("material-section");
   section.hidden = false;
   document.getElementById("material-title").textContent = material.title;
@@ -163,6 +166,7 @@ async function openMaterial(material) {
   const list = document.getElementById("evidence-list");
   clear(list);
   const result = await api("GET", "/api/library/" + encodeURIComponent(material.material_id) + "/context");
+  if (sequence !== evidenceReadSequence) return;
   if (!result.ok) {
     list.appendChild(el("li", "원문을 불러올 수 없습니다."));
     return;
@@ -262,6 +266,55 @@ function dueLabel(due) {
   return due ? "마감 " + String(due).slice(0, 16).replace("T", " ") : "마감 없음";
 }
 
+async function openActivity(activity) {
+  const sequence = ++evidenceReadSequence;
+  const section = document.getElementById("material-section");
+  section.hidden = false;
+  document.getElementById("material-title").textContent = activity.title;
+  document.getElementById("material-meta").textContent = activity.course_name + " · " + dueLabel(activity.due_at);
+  clear(document.getElementById("material-actions"));
+  const list = document.getElementById("evidence-list");
+  clear(list);
+  try {
+    const result = await api("GET", "/api/activities/" + encodeURIComponent(activity.activity_id) + "/context");
+    if (sequence !== evidenceReadSequence) return;
+    if (!result.ok || !result.data.evidence.length) {
+      list.appendChild(el("li", "이 과제와 연결할 수 있는 확인된 학습 근거가 없습니다."));
+      return;
+    }
+    list.appendChild(el("li", "같은 주차의 참고 근거입니다. 실제 강의 범위나 과제 답안을 뜻하지 않습니다."));
+    for (const source of result.data.evidence) {
+      const item = el("li");
+      item.appendChild(el("small", source.locator));
+      item.appendChild(el("pre", source.text));
+      list.appendChild(item);
+    }
+  } catch (error) {
+    if (sequence === evidenceReadSequence) list.appendChild(el("li", "학습 근거를 불러올 수 없습니다."));
+  }
+}
+
+async function setSubmission(activityId, status) {
+  const tauri = window.__TAURI__;
+  if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") {
+    show("제출 상태는 데스크탑 앱의 확인 창에서만 바꿀 수 있습니다.");
+    return;
+  }
+  try {
+    const begun = await api("POST", "/api/gate/begin", { action: "SET_SUBMISSION_STATUS",
+      target_id: activityId, params: { activity_id: activityId, status } });
+    if (!begun.ok) {
+      show("제출 상태 확인을 시작할 수 없습니다: " + begun.data.error);
+      return;
+    }
+    const result = await tauri.core.invoke("confirm_gate", { nonceId: begun.data.nonce_id });
+    show(result?.status === "COMMITTED" ? "Syllva에 제출 상태를 표시했습니다." : "제출 상태를 바꾸지 않았습니다.");
+    await loadActivities();
+  } catch (error) {
+    show("제출 상태를 확인하지 못했습니다.");
+  }
+}
+
 function renderActivities(activities) {
   const list = document.getElementById("activity-list");
   clear(list);
@@ -279,6 +332,20 @@ function renderActivities(activities) {
     }
     entry.appendChild(el("small", " " + dueLabel(a.due_at) + " · " + (SUBMISSION_LABELS[a.submission_status] || a.submission_status)
       + canvas));
+    const select = el("select");
+    for (const [code, label] of Object.entries(SUBMISSION_LABELS)) {
+      const option = el("option", label);
+      option.value = code;
+      select.appendChild(option);
+    }
+    select.value = a.submission_status;
+    const button = el("button", "Syllva에서만 상태 변경", { type: "button" });
+    button.addEventListener("click", () => setSubmission(a.activity_id, select.value));
+    entry.appendChild(select);
+    entry.appendChild(button);
+    const context = el("button", "학습 근거", { type: "button" });
+    context.addEventListener("click", () => openActivity(a));
+    entry.appendChild(context);
     list.appendChild(entry);
   }
 }
