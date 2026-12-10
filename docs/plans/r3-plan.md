@@ -272,7 +272,8 @@ v2에서 비밀은 Canvas 토큰 하나뿐이다(설계 §8). 비밀이 아닌 C
 |---|---|---|
 | `004_canvas_profile.sql` | R3-1 | `canvas_profile`, `canvas_courses` |
 | `005_canvas_collect.sql` | R3-2 | `canvas_collections`, `canvas_items`, `activities` 열 추가, `activities_no_delete` |
-| `006_canvas_files_calendar.sql` | R3-3 | `canvas_files`, `recording_calendar` |
+| `006_canvas_return_briefing.sql` | R3-2 후속 | `canvas_collections` 요약·연결 범위 열 |
+| `007_canvas_files_calendar.sql` | R3-3 | `canvas_files`, `recording_calendar` |
 
 **쓰기 권한**
 

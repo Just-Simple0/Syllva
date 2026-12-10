@@ -280,27 +280,113 @@ function renderSyncStatus(status) {
   }
 }
 
+const BRIEFING_KINDS = new Map([["ASSIGNMENT", "과제"], ["ANNOUNCEMENT", "공지"], ["MODULE_ITEM", "모듈 항목"]]);
+const BRIEFING_CHANGES = new Map([["NEW", "새 항목"], ["UPDATED", "항목 변경"], ["DUE_CHANGED", "마감 변경"],
+  ["RETURNED", "목록에 다시 나타남"], ["NO_LONGER_LISTED", "현재 목록에 없음"]]);
+
+function renderBriefing(status) {
+  const pane = document.getElementById("canvas-briefing");
+  clear(pane);
+  if (status.running) {
+    pane.appendChild(el("p", "Canvas를 확인하는 중…"));
+  }
+  if (status.error) {
+    pane.appendChild(el("p", "이번 확인을 완료하지 못했습니다. 아래 내역은 이전 확인 결과일 수 있습니다."));
+  }
+  if (!(status.courses || []).length) {
+    pane.appendChild(el("p", "연결한 Canvas 과목이 없습니다."));
+  }
+  for (const course of status.courses || []) {
+    const card = el("section");
+    card.appendChild(el("h3", course.name));
+    const last = course.last;
+    const briefing = course.briefing;
+    if (last && last.status !== "COMPLETE" && last.status !== "RUNNING") {
+      card.appendChild(el("p", "최근 확인 미완료" + (last.reason ? ": " + last.reason : "")));
+    }
+    if (!briefing) {
+      card.appendChild(el("p", "아직 비교할 수 있는 기준이 없습니다."));
+    } else if (!briefing.since) {
+      card.appendChild(el("p", "첫 수집 기준을 저장했습니다: " + briefing.through));
+    } else {
+      card.appendChild(el("p", briefing.since + " → " + briefing.through));
+      card.appendChild(el("p", briefing.count ? "확인된 변경 " + briefing.count + "건"
+        : "확인한 Canvas 목록에 변경이 없습니다."));
+      if (briefing.changes.length) {
+        const list = el("ul");
+        for (const item of briefing.changes) {
+          const kind = BRIEFING_KINDS.get(item.kind) || "항목";
+          const change = BRIEFING_CHANGES.get(item.change) || "변경";
+          const due = item.change === "DUE_CHANGED"
+            ? " · " + dueLabel(item.previous_due_at) + " → " + dueLabel(item.due_at) : "";
+          list.appendChild(el("li", change + " · " + kind + " · " + item.title + due));
+        }
+        if (briefing.count > briefing.changes.length) {
+          list.appendChild(el("li", "외 " + (briefing.count - briefing.changes.length) + "건"));
+        }
+        card.appendChild(list);
+      }
+    }
+    pane.appendChild(card);
+  }
+}
+
 async function loadActivities() {
   const [activities, status] = await Promise.all([api("GET", "/api/activities"), api("GET", "/api/canvas/status")]);
   if (activities.ok) {
     renderActivities(activities.data.activities || []);
   }
-  if (status.ok) {
-    renderSyncStatus(status.data);
+  if (!status.ok) {
+    document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
+    return false;
   }
-  return status.ok && status.data.running;
+  renderSyncStatus(status.data);
+  renderBriefing(status.data);
+  return status.data.running;
 }
 
-function bindCanvas() {
-  document.getElementById("canvas-sync").addEventListener("click", async () => {
-    const result = await api("POST", "/api/canvas/sync");
-    if (!result.ok) {
-      show("동기화를 시작할 수 없습니다: " + result.data.error);
+let canvasRefresh = null;
+
+function pollCanvas() {
+  if (!canvasRefresh) {
+    canvasRefresh = (async () => {
+      for (let i = 0; i < 60 && await loadActivities(); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+      }
+    })().finally(() => { canvasRefresh = null; });
+  }
+  return canvasRefresh;
+}
+
+async function requestCanvasSync(interactive) {
+  try {
+    let result = await api("POST", "/api/canvas/sync");
+    if (!interactive && !result.ok && result.data.error === "SYNC_RUNNING") {
+      await pollCanvas();
+      result = await api("POST", "/api/canvas/sync");
+    }
+    if (!result.ok && result.data.error !== "SYNC_RUNNING") {
+      if (interactive) {
+        show("동기화를 시작할 수 없습니다: " + result.data.error);
+      }
       return;
     }
-    show("동기화를 시작했습니다.");
-    for (let i = 0; i < 60 && await loadActivities(); i++) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
+    if (interactive && result.ok) {
+      show("동기화를 시작했습니다.");
+    }
+    await pollCanvas();
+  } catch (error) {
+    document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
+  }
+}
+
+let canvasReconnect = null;
+
+function bindCanvas() {
+  document.getElementById("canvas-sync").addEventListener("click", () => requestCanvasSync(true));
+  window.addEventListener("online", () => {
+    if (!canvasReconnect) {
+      canvasReconnect = requestCanvasSync(false).finally(() => { canvasReconnect = null; });
     }
   });
   document.getElementById("canvas-form").addEventListener("submit", async (event) => {
@@ -334,7 +420,7 @@ function bindCanvas() {
   document.getElementById("canvas-forget").addEventListener("click", async () => {
     const result = await api("DELETE", "/api/settings/canvas");
     show(result.ok ? "연결을 끊었습니다." : "연결을 끊을 수 없습니다: " + result.data.error);
-    await loadCanvas();
+    await Promise.all([loadCanvas(), loadActivities()]);
   });
 }
 
@@ -358,7 +444,7 @@ async function start() {
   show("준비됨");
   bindUpload();
   bindCanvas();
-  await Promise.all([refresh(), loadCanvas(), loadActivities()]);
+  await Promise.all([refresh(), loadCanvas(), pollCanvas()]);
 }
 
 window.addEventListener("DOMContentLoaded", start);

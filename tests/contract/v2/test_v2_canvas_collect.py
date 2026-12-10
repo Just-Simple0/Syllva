@@ -332,3 +332,79 @@ def test_only_the_collector_writes_the_canvas_mirror(linked: Database) -> None:
     with pytest.raises(sqlite3.IntegrityError, match="CANVAS_ITEM_DELETE"):
         make_sync(linked, Canvas({A: ([assignment(1)], None)})).run()
         linked.connection.execute("DELETE FROM canvas_items")
+
+
+def test_return_briefing_uses_last_complete_and_existing_mirror(linked: Database) -> None:
+    initial = {A: ([assignment(1)], None)}
+    first = make_sync(linked, Canvas(initial))
+    first.run()
+    baseline = first.status()["courses"][0]["briefing"]
+    assert baseline["since"] is None and baseline["count"] == 0
+
+    failure = make_sync(linked, Canvas({A: ([assignment(9)], link(A, 3))}))
+    failure.run()
+    course = failure.status()["courses"][0]
+    assert course["last"]["status"] == "INCOMPLETE"
+    assert course["briefing"] == baseline
+
+    changed = {
+        A: ([assignment(1, due_at="2026-11-12T14:59:59Z"), assignment(2)], None),
+        N: ([{"id": 501, "title": "시험 범위"}], None),
+        M: ([module(7, "2주차", [item(1)])], None),
+    }
+    make_sync(linked, Canvas(changed)).run()
+    restarted = make_sync(linked, Canvas(changed))
+    course = restarted.status()["courses"][0]
+    briefing = course["briefing"]
+    assert briefing["since"] == baseline["through"]
+    assert briefing["count"] == 4
+    assert {(c["kind"], c["change"], c["title"]) for c in briefing["changes"]} == {
+        ("ASSIGNMENT", "DUE_CHANGED", "HW1"), ("ASSIGNMENT", "NEW", "HW2"),
+        ("ANNOUNCEMENT", "NEW", "시험 범위"), ("MODULE_ITEM", "NEW", "Slides"),
+    }
+    due = next(c for c in briefing["changes"] if c["change"] == "DUE_CHANGED")
+    assert due["previous_due_at"] == "2026-11-10T23:59:59+09:00"
+    assert due["due_at"] == "2026-11-12T23:59:59+09:00"
+    restarted.run()
+    assert restarted.status()["courses"][0]["briefing"]["count"] == 0
+
+
+def test_return_briefing_is_bounded_and_never_exposes_old_connection(linked: Database) -> None:
+    sync = make_sync(linked, Canvas())
+    sync.run()
+    sync = make_sync(linked, Canvas({A: ([assignment(i) for i in range(35)], None)}))
+    sync.run()
+    briefing = sync.status()["courses"][0]["briefing"]
+    assert briefing["count"] == 35 and len(briefing["changes"]) == 30
+    linked.connection.execute("UPDATE canvas_profile SET profile_id=? WHERE id=1", ("c" + "1" * 32,))
+    assert sync.status()["courses"][0]["briefing"] is None
+    sync.run()
+    baseline = sync.status()["courses"][0]["briefing"]
+    assert baseline["since"] is None and baseline["count"] == 0
+
+
+def test_return_briefing_detects_announcement_edit_without_reposting(linked: Database) -> None:
+    payload = {"id": 501, "title": "시험 범위", "posted_at": NOW}
+    make_sync(linked, Canvas({N: ([payload], None)})).run()
+    sync = make_sync(linked, Canvas({N: ([{**payload, "updated_at": "2026-11-12T14:59:59Z"}], None)}))
+    sync.run()
+    briefing = sync.status()["courses"][0]["briefing"]
+    assert [(x["kind"], x["change"], x["title"]) for x in briefing["changes"]] == [
+        ("ANNOUNCEMENT", "UPDATED", "시험 범위")
+    ]
+
+
+def test_return_briefing_applies_nothing_when_course_is_unlinked_mid_fetch(linked: Database) -> None:
+    class UnlinkedCanvas(Canvas):
+        def fetch(self, url: str, deadline: float) -> CanvasResponse:
+            if not self.calls:
+                linked.writer().delete(Owner.SETTINGS, Actor.UI_USER, "canvas_courses", {"canvas_course_id": CID})
+            return super().fetch(url, deadline)
+
+    sync = make_sync(linked, UnlinkedCanvas({A: ([assignment(1)], None)}))
+    [result] = sync.run()
+    assert result["reason"] == "CONNECTION_CHANGED"
+    assert rows(linked, "SELECT status, briefing_json FROM canvas_collections") == [("FAILED", None)]
+    assert rows(linked, "SELECT id FROM canvas_items") == []
+    assert rows(linked, "SELECT id FROM activities") == []
+    assert not sync.due_for_auto()

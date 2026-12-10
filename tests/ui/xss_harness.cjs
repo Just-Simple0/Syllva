@@ -32,16 +32,21 @@ const routes = {
   "GET /api/library/NET-M01/context": evidence,
   "GET /api/settings/canvas": { connected: true, needs_token: false, profile_id: "c" + "0".repeat(32), origin: p(5),
     display_name: p(1), token_set_at: p(2), file_hosts: [p(3)], courses: [] },
+  "POST /api/canvas/sync": { started: true },
   "GET /api/activities": { activities: PAYLOADS.map((_, i) => ({ activity_id: "NET-A0" + (i % 9 + 1), title: p(i),
     due_at: p(i + 1), submission_status: p(i + 2), origin: "CANVAS", course_key: p(i + 3), course_name: p(i + 4),
     canvas_active: i % 2 === 0 })) },
   "GET /api/canvas/status": { running: false, error: p(6), courses: PAYLOADS.map((_, i) => ({ canvas_course_id: "1",
-    name: p(i), course_key: p(i + 1), last: { status: p(i + 2), reason: p(i + 3), started_at: p(i), finished_at: null } })) },
+    name: p(i), course_key: p(i + 1), last: { status: p(i + 2), reason: p(i + 3), started_at: p(i), finished_at: null },
+    briefing: { since: p(i + 1), through: p(i + 2), count: 1, changes: [{ change: "DUE_CHANGED", kind: "ASSIGNMENT",
+      title: "briefing: " + p(i), previous_due_at: p(i + 4), due_at: p(i + 5) }] } })) },
   "GET /api/canvas/courses": { courses: PAYLOADS.map((_, i) => ({ canvas_course_id: String(100 + i), name: p(i),
     code: p(i + 1), term_name: p(i + 2), linked_course_key: p(i + 3) })) },
 };
+const syncRequests = [];
 window.fetch = async (url, init) => {
   const key = ((init && init.method) || "GET") + " " + String(url).split("?")[0];
+  if (key === "POST /api/canvas/sync") { syncRequests.push(init.headers["X-Syllva-CSRF"]); }
   const body = routes[key];
   return { ok: body !== undefined, status: body ? 200 : 404, json: async () => body || { error: "NOT_FOUND" } };
 };
@@ -54,6 +59,8 @@ setTimeout(async () => {
   if (open) { open.click(); }
   const load = doc.getElementById("canvas-load");
   if (load) { load.click(); }
+  window.dispatchEvent(new window.Event("online"));
+  window.dispatchEvent(new window.Event("online"));
   await new Promise((r) => setTimeout(r, 50));
   const tags = new Set([...doc.querySelectorAll("*")].map((e) => e.tagName.toLowerCase()));
   const attrs = [];
@@ -62,5 +69,6 @@ setTimeout(async () => {
   }
   process.stdout.write(JSON.stringify({
     tags: [...tags].sort(), attrs, text: doc.body.textContent, xss: window.__xss, hash: window.location.hash,
+    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests,
   }));
 }, 100);

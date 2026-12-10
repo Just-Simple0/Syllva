@@ -77,7 +77,7 @@ IMMUTABLE_COLUMNS: dict[str, frozenset[str]] = {
     "canvas_profile": frozenset({"profile_id", "origin", "user_id"}),
     "canvas_courses": frozenset({"canvas_course_id"}),
     "canvas_items": frozenset({"canvas_course_id", "kind", "resource_id", "first_seen_at"}),
-    "canvas_collections": frozenset({"canvas_course_id", "started_at"}),
+    "canvas_collections": frozenset({"canvas_course_id", "started_at", "briefing_scope"}),
 }
 
 # Human-only columns (design §5.5). Only the gate commit path may set them.

@@ -249,7 +249,7 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     server.start()
     worker.start()
     if credentials.status().get("connected") and canvas_sync.due_for_auto():
-        canvas_sync.start()  # once per start-up when the last complete sync is older than six hours
+        canvas_sync.start()  # catch up once per app start
     channel.send({"t": "ready", "port": port, "bootstrap": sessions.issue_bootstrap("main"), "core_version": __version__})
     log_event("CORE_READY", port=port)
     try:

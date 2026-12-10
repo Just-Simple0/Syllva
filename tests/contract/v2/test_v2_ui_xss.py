@@ -71,6 +71,15 @@ def test_hostile_strings_are_visible_as_text() -> None:
     assert "동기화할 수 없습니다: " + PAYLOADS[6] in text  # sync status
 
 
+def test_reconnect_refreshes_briefing_once_and_renders_titles_as_text() -> None:
+    result = _run()
+    requests = result["syncRequests"]
+    assert isinstance(requests, list) and len(requests) == 1 and requests[0]
+    assert "마감 변경 · 과제 · briefing: " + PAYLOADS[0] in str(result["briefing"])
+    assert "최근 확인 미완료" in str(result["briefing"])
+
+
+
 def test_the_bootstrap_token_is_removed_from_the_address() -> None:
     assert _run()["hash"] == ""
 
