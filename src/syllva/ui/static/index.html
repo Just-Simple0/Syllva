@@ -32,6 +32,20 @@
       <p>연결한 Canvas 과목의 과제·공지·모듈 목록만 비교합니다. 받은편지함과 LearningX 내부 자료는 이 브리핑에서 확인하지 않습니다.</p>
       <div id="canvas-briefing" aria-live="polite"></div></section>
     <section id="activities-section"><h2>과제</h2><ul id="activity-list"></ul></section>
+    <section id="study-room"><h2>학습실 · 실제 진도</h2>
+      <p>한 차시에 여러 자료를 연결할 수 있습니다. 선택한 페이지·시간은 강의 진도이며 시험 범위가 아닙니다.</p>
+      <button id="study-load" type="button">차시 불러오기</button>
+      <label for="study-session">차시</label><select id="study-session"></select>
+      <form id="study-range-form" hidden>
+        <label for="study-material">자료</label><select id="study-material"></select>
+        <label for="study-first">시작</label><input id="study-first" type="number" step="1" required>
+        <label for="study-last">끝</label><input id="study-last" type="number" step="1" required>
+        <span id="study-units"></span>
+        <button type="submit">이 범위를 진도로 확정</button>
+      </form>
+      <button id="study-evidence-open" type="button">확정 범위 원문 보기</button>
+      <ul id="study-ranges" aria-live="polite"></ul>
+    </section>
     <section id="material-section" hidden><h2 id="material-title"></h2><p id="material-meta"></p>
       <div id="material-actions"></div><ul id="evidence-list"></ul></section>
   </main>

@@ -155,6 +155,7 @@ class RetrievalService:
         # context_id -> {material_id: derivative + (locator, part) pieces used in that package}
         self._context_derivatives: dict[str, dict[str, _Packaged]] = {}
         self._activity_contexts: dict[str, tuple[str, int]] = {}
+        self._coverage_contexts: dict[str, tuple[str, tuple[int, ...]]] = {}
         self._lock = threading.Lock()
 
     # -- resolution -------------------------------------------------------------
@@ -209,6 +210,67 @@ class RetrievalService:
             self._activity_contexts[package.context_id] = (activity_id, revision)
         return package
 
+    def _study_coverage(self, session_id: str) -> list[Any]:
+        return self.reader.fetch_all(
+            "SELECT cf.id, m.material_id, cf.source_version_id, cf.unit, cf.first_at, cf.last_at "
+            "FROM session_coverage cf JOIN sessions s ON s.id=cf.session_id "
+            "JOIN materials m ON m.id=cf.material_id AND m.course_id=s.course_id "
+            "JOIN source_files f ON f.id=m.source_file_id AND f.deleted_at IS NULL "
+            "JOIN source_versions v ON v.id=cf.source_version_id AND v.source_file_id=f.id "
+            "WHERE s.session_id=? AND cf.revoked_at IS NULL AND m.processing_status='READY' "
+            "AND NOT EXISTS (SELECT 1 FROM source_versions n WHERE n.source_file_id=f.id "
+            "AND n.source_version>v.source_version) ORDER BY cf.id LIMIT 251", (session_id,),
+        )
+
+    @staticmethod
+    def _covered(item: EvidenceItem, rows: list[Any]) -> bool:
+        locator = item.locator
+        if isinstance(locator, PageLocator):
+            unit, first, last = "PAGE", locator.start_page, locator.end_page
+        elif isinstance(locator, TimeLocator):
+            unit, first, last = "SECOND", locator.start_seconds, locator.end_seconds
+        else:
+            return False
+        return any(r["material_id"] == item.entity_id and r["unit"] == unit
+                   and r["first_at"] <= first <= last <= r["last_at"] for r in rows)
+
+    def get_study_context(self, session_id: str, *, caller_scope: str) -> ContextPackage:
+        """Use only explicit current-version coverage, never all material attached to a session."""
+        self._require_scope(caller_scope)
+        row = self.reader.fetch_one(
+            "SELECT s.held_on, c.course_key FROM sessions s JOIN courses c ON c.id=s.course_id WHERE s.session_id=?",
+            (session_id,),
+        )
+        if row is None:
+            raise EntityUnknown("unknown study session", details={"session_id": session_id})
+        entity = {"type": "study_session", "id": session_id, "course_key": row["course_key"], "held_on": row["held_on"]}
+        coverage = self._study_coverage(session_id)
+        if len(coverage) > 250:
+            return ContextPackage(entity=entity, warnings=({"code": "STUDY_COVERAGE_LIMIT"},),
+                                  protocol_version=PROTOCOL_VERSION)
+        basis = tuple(int(r["id"]) for r in coverage)
+        material_versions = {(r["material_id"], r["source_version_id"]) for r in coverage}
+        sources = [s for s in (self._current_source(key) for key in sorted({k for k, _ in material_versions}))
+                   if s is not None and (s.material_id, s.source_version_id) in material_versions]
+        items, warnings, derivatives = self._collect(sources)
+        partial = {w["material_id"] for w in warnings if w["code"] == "PARTIAL_SOURCE"}
+        bounded = [i for i in items if i.entity_id not in partial and self._covered(i, coverage)]
+        if tuple(int(r["id"]) for r in self._study_coverage(session_id)) != basis:
+            return ContextPackage(entity=entity, warnings=({"code": "STUDY_COVERAGE_CHANGED"},), protocol_version=PROTOCOL_VERSION)
+        fitting = self._fitting(bounded, warnings)
+        selected = self._in_order(fitting, limit=self.budget.max_evidence_items, chars=self.budget.max_total_chars)
+        if not selected:
+            return ContextPackage(entity=entity, warnings=(*warnings, {"code": "NO_COVERED_EVIDENCE"}),
+                                  protocol_version=PROTOCOL_VERSION)
+        if len(selected) < len(bounded):
+            warnings.append({"code": "PARTIAL_CONTEXT", "used": len(selected), "total": len(bounded)})
+        chosen = {e.entity_id for e in selected}
+        package = self._issue(entity, [s for s in sources if s.material_id in chosen], selected, warnings, derivatives, caller_scope)
+        assert package.context_id is not None
+        with self._lock:
+            self._coverage_contexts[package.context_id] = (session_id, basis)
+        return package
+
     def get_material_windows(
         self, material_id: str, *, caller_scope: str, window_chars: int | None = None, max_windows: int = DEFAULT_MAX_WINDOWS
     ) -> ContextWindows:
@@ -254,6 +316,9 @@ class RetrievalService:
             raise LocatorNotAuthorized("invalid locator")
         with self._lock:
             activity = self._activity_contexts.get(context_id)
+            study = self._coverage_contexts.get(context_id)
+        if study is not None and tuple(int(r["id"]) for r in self._study_coverage(study[0])) != study[1]:
+            raise LocatorNotAuthorized("the confirmed study coverage changed")
         if activity is not None:
             basis = activity_basis(self.reader, activity[0])
             if basis is None or basis[1] != activity[1] or parsed.entity_id not in basis[2]:
@@ -511,6 +576,7 @@ class RetrievalService:
             for stale_id in [c for c in self._context_derivatives if self.ephemeral.get_context_capability(c) is None]:
                 del self._context_derivatives[stale_id]
                 self._activity_contexts.pop(stale_id, None)
+                self._coverage_contexts.pop(stale_id, None)
             self._context_derivatives[capability.context_id] = {
                 m: _Packaged(used_derivatives[m], frozenset(p)) for m, p in pieces.items()
             }
