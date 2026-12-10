@@ -66,6 +66,15 @@ def _paired_marker_is_valid(opening: str, closing: str) -> bool:
     return (opening, closing) in {("[", "]"), ("【", "】"), ("(", ")")}
 
 
+def literalize_timestamp_brackets(text: str) -> str:
+    """Keep machine-generated prose visually bracketed, but never parse it as markers.
+
+    Prefix markers generated from trusted segment offsets are added separately.
+    Do not apply this transform to imported transcripts or generated prefix markers.
+    """
+    return text.translate(str.maketrans({"[": "［", "]": "］", "(": "（", ")": "）", "【": "〔", "】": "〕"}))
+
+
 def extract_timestamp_marks(body: str) -> tuple[tuple[TimestampMark, ...], bool]:
     """Extract sidecar marks and report whether any timestamp parse failed.
 

@@ -127,6 +127,17 @@ def _context(db: Database, args: argparse.Namespace) -> int:
     return 0
 
 
+def _transcribe(args: argparse.Namespace) -> int:
+    from syllva.stt_local import LocalWhisper, TranscriptionRefused, transcribe_file
+
+    try:
+        transcribe_file(args.recording, args.output, LocalWhisper(args.model_dir), language=args.language)
+    except TranscriptionRefused as exc:
+        return _fail(exc.code, "local transcription did not create an output file")
+    _emit({"status": "written"})
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="syllva", description="Syllva v2 Core (local library and intake).")
     parser.add_argument("--data-dir", type=Path, help="data directory (default: SYLLVA_DATA_DIR or the OS location)")
@@ -170,6 +181,11 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(handler=_intake_simple(name))
     intake.add_parser("run", help="recover, classify and process what is pending").set_defaults(handler=_intake_run)
 
+    speech = sub.add_parser("transcribe", help="convert an existing PCM WAV into timestamped Markdown offline")
+    speech.add_argument("recording", type=Path, help="local WAV (16 kHz, 16-bit PCM, mono)")
+    speech.add_argument("--model-dir", required=True, type=Path, help="existing local multilingual CTranslate2 model")
+    speech.add_argument("--output", required=True, type=Path, help="new Markdown file (never overwritten)")
+    speech.add_argument("--language", choices=("ko", "en", "auto"), default="ko")
     context = sub.add_parser("context", help="show the evidence package of a material")
     context.add_argument("material")
     context.add_argument("--query")
@@ -179,6 +195,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "transcribe":
+        return _transcribe(args)
     if args.command == "version":
         _emit({"version": __version__})
         return 0
