@@ -20,7 +20,7 @@ const longChoice = "🙂".repeat(251);
 const history = [];
 let authored = false, next = 0, release, delayRead = false, pending = null;
 let failSummary = false, dropStart = true, submitCount = 0, stale = false;
-let examRevision = 2;
+let examRevision = 2, rejectDraft = true, heldSave = null, releaseSave = null;
 const active = "/api/study/practice/N-E01", archived = "/api/study/practice/N-E02";
 const prior = { attempt_id: "old", retry_of: null, outcome: "WRONG", selected_choice: 1, revision: 1 };
 const submitted = (id, pick) => ({
@@ -45,6 +45,10 @@ w.fetch = async (url, init) => {
   if (route === "POST /api/study/exams") {
     assert.equal(body.exam_id, "N-E01");
     assert.equal(body.expected_revision, 2);
+    if (rejectDraft) {
+      if (heldSave) await heldSave;
+      return response({error: "PRACTICE_REFUSED"}, 409);
+    }
     stale = true;
     examRevision += 1;
     if (loseDraftResponse) return response({ error: "RELAY_UNAVAILABLE" }, 502);
@@ -114,6 +118,16 @@ function select(id) {
   get("exam").value = id;
   get("exam").dispatchEvent(new w.Event("change"));
 }
+async function beginDraftSave() {
+  draft("load").click();
+  await tick();
+  draft("revise").value = "N-E01";
+  draft("revise").dispatchEvent(new w.Event("change"));
+  await tick();
+  draft("notice").value = "replacement";
+  draft("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+  await tick();
+}
 function openRun1Review() {
   [...get("history").querySelectorAll("li")].find((li) => li.textContent.includes("오답"))
     .querySelector("button").click();
@@ -133,6 +147,19 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     get("correct").value = "2";
     get("explanation").value = secret;
     get("locator").value = "0";
+    heldSave = new Promise((resolve) => { releaseSave = resolve; });
+    await beginDraftSave();
+    assert.equal(get("author").hidden, true, "practice must be suspended while the scope write is pending");
+    assert.equal(get("feedback").hidden, true);
+    releaseSave();
+    heldSave = null;
+    await tick();
+    assert.equal(get("question").value, "Which?");
+    assert.equal(get("options").value, longChoice + "\nSecond");
+    assert.equal(get("correct").value, "2");
+    assert.equal(get("explanation").value, secret);
+    assert.equal(get("locator").value, "0");
+    assert.equal(examRevision, 2);
     submit("author");
     await tick();
     assert.match(get("status").textContent, /문제를 저장했습니다.*새로 고치지 못했습니다/);
@@ -148,6 +175,14 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     get("load").click();
     await tick();
     assert.equal(get("choices").querySelector("input:checked").value, "0", "same-exam refresh preserves checked answer");
+    failSummary = true; // scope save is refused, but the first read also fails
+    await beginDraftSave();
+    assert.equal(get("attempt").hidden, true);
+    assert.equal(get("feedback").hidden, true);
+    assert.equal(examRevision, 2);
+    get("load").click();
+    await tick();
+    assert.equal(get("choices").querySelector("input:checked").value, "0", "restore the matching pending answer only after a fresh read");
     submit("attempt");
     await tick();
     assert.equal(submitCount, 1, "never auto-replay failed POST");
@@ -204,14 +239,8 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     openRun1Review();
     await tick();
     assert.equal(typeof release, "function");
-    draft("load").click();
-    await tick();
-    draft("revise").value = "N-E01";
-    draft("revise").dispatchEvent(new w.Event("change"));
-    await tick();
-    draft("notice").value = "replacement";
-    draft("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
-    await tick();
+    rejectDraft = false;
+    await beginDraftSave();
     assert.equal(examRevision, 3);
     release();
     await tick();
