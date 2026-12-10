@@ -49,12 +49,18 @@ window.fetch = async (url, init) => {
   const key = ((init && init.method) || "GET") + " " + String(url).split("?")[0];
   if (key === "POST /api/canvas/sync") {
     syncRequests.push(init.headers["X-Syllva-CSRF"]);
-    if (reconnectScenario && syncRequests.length === 1) {
+    if (reconnectScenario && reconnectScenario !== "success-empty" && syncRequests.length === 1) {
       return { ok: false, status: 409, json: async () => ({ error: "SYNC_RUNNING" }) };
     }
   }
   let body = routes[key];
-  if (key === "GET /api/canvas/status" && reconnectScenario && syncRequests.length === 1) {
+  if (key === "GET /api/canvas/status" && reconnectScenario === "success-empty") {
+    const course = body.courses[0];
+    body = { ...body, error: null, courses: [{ ...course, last: { status: "COMPLETE" },
+      ...(syncRequests.length < 2 ? {} : { previous_changes: course.briefing,
+        briefing: { since: "2026-12-01T00:00:00Z", through: "2026-12-01T00:01:00Z", count: 0, changes: [] } }),
+    }] };
+  } else if (key === "GET /api/canvas/status" && reconnectScenario && syncRequests.length === 1) {
     const results = reconnectScenario === "prior-failed" ? ["FAILED"]
       : reconnectScenario === "prior-mixed" ? ["FAILED", "COMPLETE"] : ["COMPLETE"];
     body = { ...body, error: null, courses: results.map((status, index) => ({
@@ -75,6 +81,10 @@ setTimeout(async () => {
   window.dispatchEvent(new window.Event("online"));
   window.dispatchEvent(new window.Event("online"));
   await new Promise((r) => setTimeout(r, 50));
+  if (reconnectScenario === "success-empty") {
+    window.dispatchEvent(new window.Event("online"));
+    await new Promise((r) => setTimeout(r, 50));
+  }
   const tags = new Set([...doc.querySelectorAll("*")].map((e) => e.tagName.toLowerCase()));
   const attrs = [];
   for (const el of doc.querySelectorAll("*")) {

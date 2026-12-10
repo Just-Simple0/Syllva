@@ -238,6 +238,7 @@ function renderCanvasCourses(courses) {
       const result = await api("PUT", "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id),
         { course_key: value === "" ? null : value });
       show(result.ok ? (value === "" ? "연결을 해제했습니다." : "과목을 연결했습니다.") : "연결할 수 없습니다: " + result.data.error);
+      if (result.ok) await loadActivities();
     });
     entry.appendChild(form);
     list.appendChild(entry);
@@ -257,8 +258,17 @@ function renderActivities(activities) {
   for (const a of activities) {
     const entry = el("li");
     entry.appendChild(el("span", a.course_name + " · " + a.title));
+    let canvas = "";
+    if (a.origin === "CANVAS") {
+      canvas = " · Canvas";
+      if (!a.canvas_linked) {
+        canvas += " (현재 연결에서 확인되지 않은 기록)";
+      } else if (!a.canvas_active) {
+        canvas += "에서 사라짐";
+      }
+    }
     entry.appendChild(el("small", " " + dueLabel(a.due_at) + " · " + (SUBMISSION_LABELS[a.submission_status] || a.submission_status)
-      + (a.origin === "CANVAS" ? " · Canvas" : "") + (a.canvas_active ? "" : " · Canvas에서 사라짐")));
+      + canvas));
     list.appendChild(entry);
   }
 }
@@ -312,27 +322,39 @@ function renderBriefing(status) {
       card.appendChild(el("p", briefing.since + " → " + briefing.through));
       card.appendChild(el("p", briefing.count ? "확인된 변경 " + briefing.count + "건"
         : "확인한 Canvas 목록에 변경이 없습니다."));
-      if (briefing.changes.length) {
-        const list = el("ul");
-        for (const item of briefing.changes) {
-          const kind = BRIEFING_KINDS.get(item.kind) || "항목";
-          const change = BRIEFING_CHANGES.get(item.change) || "변경";
-          const due = item.change === "DUE_CHANGED"
-            ? " · " + dueLabel(item.previous_due_at) + " → " + dueLabel(item.due_at) : "";
-          list.appendChild(el("li", change + " · " + kind + " · " + item.title + due));
-        }
-        if (briefing.count > briefing.changes.length) {
-          list.appendChild(el("li", "외 " + (briefing.count - briefing.changes.length) + "건"));
-        }
-        card.appendChild(list);
-      }
+      appendBriefingChanges(card, briefing);
+    }
+    if (course.previous_changes) {
+      const previous = course.previous_changes;
+      card.appendChild(el("p", "이전에 확인된 변경 " + previous.count + "건: " + previous.since + " → " + previous.through));
+      appendBriefingChanges(card, previous);
     }
     pane.appendChild(card);
   }
 }
 
+function appendBriefingChanges(card, briefing) {
+  if (!briefing.changes.length) return;
+  const list = el("ul");
+  for (const item of briefing.changes) {
+    const kind = BRIEFING_KINDS.get(item.kind) || "항목";
+    const change = BRIEFING_CHANGES.get(item.change) || "변경";
+    const due = item.change === "DUE_CHANGED"
+      ? " · " + dueLabel(item.previous_due_at) + " → " + dueLabel(item.due_at) : "";
+    list.appendChild(el("li", change + " · " + kind + " · " + item.title + due));
+  }
+  if (briefing.count > briefing.changes.length) {
+    list.appendChild(el("li", "외 " + (briefing.count - briefing.changes.length) + "건"));
+  }
+  card.appendChild(list);
+}
+
+let canvasReadSequence = 0;
+
 async function loadActivities() {
+  const sequence = ++canvasReadSequence;
   const [activities, status] = await Promise.all([api("GET", "/api/activities"), api("GET", "/api/canvas/status")]);
+  if (sequence !== canvasReadSequence) return status.ok ? status.data : null;
   if (activities.ok) {
     renderActivities(activities.data.activities || []);
   }
@@ -416,6 +438,7 @@ function bindCanvas() {
       show("연결할 수 없습니다: " + result.data.error);
       await loadCanvas();
     }
+    await loadActivities();
   });
   document.getElementById("canvas-hosts-form").addEventListener("submit", async (event) => {
     event.preventDefault();

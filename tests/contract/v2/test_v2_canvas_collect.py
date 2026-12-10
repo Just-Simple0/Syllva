@@ -19,17 +19,22 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import NOW
+from conftest import NOW, gate
 
 from syllva.canvas.collect import MAX_ITEMS, PER_PAGE, Incomplete, collect_course
+from syllva.canvas.credential import CanvasCredentials, CanvasToken, profile_id
 from syllva.canvas.http import CanvasCheckError, CanvasResponse
 from syllva.canvas.sync import CanvasSync
 from syllva.domain.errors import PolicyViolation
-from syllva.state.v2.database import Database
+from syllva.library.paths import layout
+from syllva.state.v2 import migrate
+from syllva.state.v2.database import Database, open_database
 from syllva.state.v2.ownership import Actor, Owner
+from syllva.ui.canvas import CanvasApi
 
 pytestmark = pytest.mark.contract
 
@@ -255,8 +260,6 @@ def test_a_vanished_assignment_keeps_its_activity(linked: Database) -> None:
 
 
 def test_a_resync_changes_title_and_due_but_never_the_submission_status(linked: Database) -> None:
-    from conftest import gate
-
     make_sync(linked, Canvas({A: ([assignment(1)], None)})).run()
     gate_id = gate(linked.connection, "SET_SUBMISSION_STATUS", "activity", "NET-A01", "n1")
     linked.connection.execute("UPDATE activities SET submission_status='SUBMITTED', submission_gate_id=? WHERE activity_id='NET-A01'",
@@ -334,6 +337,136 @@ def test_only_the_collector_writes_the_canvas_mirror(linked: Database) -> None:
         linked.connection.execute("DELETE FROM canvas_items")
 
 
+def _settings(linked: Database) -> CanvasCredentials:
+    return CanvasCredentials(linked.writer(), verify=lambda origin, token: {}, now=lambda: NOW)
+
+
+@pytest.mark.parametrize(("code", "new_id"), [("ALT", "ALT-A01"), ("NET", "NET-A02")])
+def test_relink_preserves_old_course_submission_and_syncs_the_new_course(
+    linked: Database, code: str, new_id: str,
+) -> None:
+    make_sync(linked, Canvas({A: ([assignment(1, name="Original")], None)})).run()
+    gate_id = gate(linked.connection, "SET_SUBMISSION_STATUS", "activity", "NET-A01", "scope-1")
+    linked.connection.execute(
+        "UPDATE activities SET submission_status='SUBMITTED', submission_gate_id=? WHERE activity_id='NET-A01'",
+        (gate_id,),
+    )
+    linked.connection.execute(
+        "INSERT INTO courses(course_key,name,code,semester,created_at) VALUES ('ALT','Alternate',?,'2026-2',?)",
+        (code, NOW),
+    )
+    scope = _settings(linked)
+    scope.link_course(CID, "ALT", {"name": "Alternate"})
+    alternate = make_sync(linked, Canvas({A: ([assignment(1, name="Revised")], None)}))
+    assert alternate.run()[0]["status"] == "COMPLETE"
+    assert alternate.run()[0]["status"] == "COMPLETE"
+    assert rows(linked, "SELECT activity_id, title, submission_status, submission_gate_id FROM activities ORDER BY id") == [
+        ("NET-A01", "Original", "SUBMITTED", gate_id), (new_id, "Revised", "NOT_SUBMITTED", None),
+    ]
+    assert rows(linked, "SELECT gate_id, used_by FROM human_gate_uses") == [(gate_id, "activities:NET-A01")]
+    api = CanvasApi(scope, None)  # type: ignore[arg-type]
+    assert {x["activity_id"]: (x["canvas_linked"], x["canvas_active"]) for x in api._activities()} == {
+        "NET-A01": (False, False), new_id: (True, True),
+    }
+    scope.link_course(CID, "NET", {"name": "Networks"})
+    assert make_sync(linked, Canvas({A: ([assignment(1, name="Back to Networks")], None)})).run()[0]["status"] == "COMPLETE"
+    assert rows(linked, "SELECT activity_id, title, submission_status, submission_gate_id FROM activities ORDER BY id") == [
+        ("NET-A01", "Back to Networks", "SUBMITTED", gate_id), (new_id, "Revised", "NOT_SUBMITTED", None),
+    ]
+
+
+@pytest.mark.parametrize("relink", [False, True], ids=["unlinked", "identical-relink"])
+def test_changed_course_link_fences_inflight_writes_even_with_same_timestamp(linked: Database, relink: bool) -> None:
+    make_sync(linked, Canvas({A: ([assignment(1, name="Original")], None)})).run()
+    settings = _settings(linked)
+    old = rows(linked, "SELECT course_id, linked_at, generation FROM canvas_courses")[0]
+
+    class RelinkingCanvas(Canvas):
+        def fetch(self, url: str, deadline: float) -> CanvasResponse:
+            if not self.calls:
+                settings.link_course(CID, None, {})
+                if relink:
+                    settings.link_course(CID, "NET", {"name": "Networks"})
+                    current = rows(linked, "SELECT course_id, linked_at, generation FROM canvas_courses")[0]
+                    assert current[:2] == old[:2] and current[2] != old[2]
+            return super().fetch(url, deadline)
+
+    sync = make_sync(linked, RelinkingCanvas({A: ([assignment(1, name="Stale"), assignment(2)], None)}))
+    [result] = sync.run()
+    assert (result["status"], result["reason"]) == ("FAILED", "CONNECTION_CHANGED")
+    assert rows(linked, "SELECT status, items FROM canvas_collections ORDER BY id") == [
+        ("COMPLETE", 1), ("FAILED", None),
+    ]
+    assert rows(linked, "SELECT title, active FROM canvas_items") == [("Original", 1)]
+    assert rows(linked, "SELECT activity_id, title FROM activities") == [("NET-A01", "Original")]
+    assert [course["last"] for course in sync.status()["courses"]] == ([None] if relink else [])
+
+
+def test_same_numeric_canvas_ids_on_two_origins_do_not_share_a_mirror_or_activity(linked: Database) -> None:
+    old_profile = rows(linked, "SELECT profile_id FROM canvas_profile")[0][0]
+    make_sync(linked, Canvas({A: ([assignment(1, name="First origin")], None)})).run()
+    second_origin = "https://other.example.edu"
+    second_profile = profile_id(second_origin, "42")
+    linked.connection.execute("DELETE FROM canvas_courses")
+    linked.connection.execute("DELETE FROM canvas_profile")
+    linked.connection.execute(
+        "INSERT INTO canvas_profile(id, profile_id, origin, user_id, display_name, token_state, token_set_at, created_at) "
+        "VALUES (1, ?, ?, '42', 'Different', 'SET', ?, ?)", (second_profile, second_origin, NOW, NOW),
+    )
+    _settings(linked).link_course(CID, "NET", {"name": "Different provider"})
+    seen = []
+
+    def verify(origin: str, token: str) -> dict[str, str]:
+        seen.append(origin)
+        return {"user_id": "42"}
+
+    @contextmanager
+    def fetch_second(origin: str, token: str):
+        assert origin == second_origin
+        fake = Canvas({A: ([assignment(1, name="Second origin")], None)})
+        yield lambda url, deadline: fake.fetch(url.replace(second_origin, ORIGIN, 1), deadline)
+
+    sync = CanvasSync(linked.writer(), FakeCredentials(), verify=verify, open_fetch=fetch_second, tz=KST)
+    assert sync.status()["courses"][0]["last"] is None
+    assert sync.run()[0]["status"] == "COMPLETE"
+    assert seen == [second_origin]
+    assert rows(linked, "SELECT canvas_profile_id, title FROM canvas_items ORDER BY id") == [
+        (old_profile, "First origin"), (second_profile, "Second origin"),
+    ]
+    assert rows(linked, "SELECT activity_id, canvas_profile_id, title FROM activities ORDER BY id") == [
+        ("NET-A01", old_profile, "First origin"), ("NET-A02", second_profile, "Second origin"),
+    ]
+
+
+def test_token_rotation_during_token_lookup_does_not_call_the_captured_origin(linked: Database) -> None:
+    class ReplacingCredentials(FakeCredentials):
+        def token(self) -> CanvasToken:
+            # Same principal and timestamps: the generation still rotates.
+            linked.connection.execute("UPDATE canvas_profile SET token_set_at = token_set_at")
+            return CanvasToken("8~new-synthetic-token")
+
+    def unexpected_verify(origin: str, token: str) -> dict[str, str]:
+        pytest.fail("Outbound verification must not run with a token from a different generation")
+
+    sync = CanvasSync(linked.writer(), ReplacingCredentials(), verify=unexpected_verify)
+    [result] = sync.run()
+    assert (result["status"], result["reason"]) == ("FAILED", "CONNECTION_CHANGED")
+    assert rows(linked, "SELECT id FROM canvas_items") == []
+
+
+def test_token_rotation_mid_fetch_does_not_apply_stale_items(linked: Database) -> None:
+    class RotatingTokenCanvas(Canvas):
+        def fetch(self, url: str, deadline: float) -> CanvasResponse:
+            if not self.calls:
+                linked.connection.execute("UPDATE canvas_profile SET token_set_at = token_set_at")
+            return super().fetch(url, deadline)
+
+    [result] = make_sync(linked, RotatingTokenCanvas({A: ([assignment(1)], None)})).run()
+    assert (result["status"], result["reason"]) == ("FAILED", "CONNECTION_CHANGED")
+    assert rows(linked, "SELECT id FROM canvas_items") == []
+    assert rows(linked, "SELECT id FROM activities") == []
+
+
 def test_return_briefing_uses_last_complete_and_existing_mirror(linked: Database) -> None:
     initial = {A: ([assignment(1)], None)}
     first = make_sync(linked, Canvas(initial))
@@ -366,7 +499,11 @@ def test_return_briefing_uses_last_complete_and_existing_mirror(linked: Database
     assert due["previous_due_at"] == "2026-11-10T23:59:59+09:00"
     assert due["due_at"] == "2026-11-12T23:59:59+09:00"
     restarted.run()
-    assert restarted.status()["courses"][0]["briefing"]["count"] == 0
+    after_empty = restarted.status()["courses"][0]
+    assert after_empty["briefing"]["count"] == 0
+    assert after_empty["previous_changes"] == briefing
+    restarted.run()
+    assert restarted.status()["courses"][0]["previous_changes"] == briefing
 
 
 def test_return_briefing_is_bounded_and_never_exposes_old_connection(linked: Database) -> None:
@@ -376,8 +513,9 @@ def test_return_briefing_is_bounded_and_never_exposes_old_connection(linked: Dat
     sync.run()
     briefing = sync.status()["courses"][0]["briefing"]
     assert briefing["count"] == 35 and len(briefing["changes"]) == 30
-    linked.connection.execute("UPDATE canvas_profile SET profile_id=? WHERE id=1", ("c" + "1" * 32,))
+    linked.connection.execute("UPDATE canvas_profile SET token_set_at = token_set_at")
     assert sync.status()["courses"][0]["briefing"] is None
+    assert sync.status()["courses"][0]["previous_changes"] is None
     sync.run()
     baseline = sync.status()["courses"][0]["briefing"]
     assert baseline["since"] is None and baseline["count"] == 0
@@ -408,3 +546,61 @@ def test_return_briefing_applies_nothing_when_course_is_unlinked_mid_fetch(linke
     assert rows(linked, "SELECT id FROM canvas_items") == []
     assert rows(linked, "SELECT id FROM activities") == []
     assert not sync.due_for_auto()
+
+
+def test_briefing_does_not_reuse_baseline_after_same_timestamp_relink(linked: Database) -> None:
+    sync = make_sync(linked, Canvas({A: ([assignment(1)], None)}))
+    assert sync.due_for_auto()
+    assert sync.run()[0]["status"] == "COMPLETE"
+    assert sync.due_for_auto()  # a new app start catches up even within six hours
+    assert sync.status()["courses"][0]["briefing"] is not None
+    settings = _settings(linked)
+    settings.link_course(CID, None, {})
+    assert sync.status()["courses"] == []
+    settings.link_course(CID, "NET", {"name": "Networks"})
+    assert sync.status()["courses"][0]["last"] is None
+    assert sync.status()["courses"][0]["briefing"] is None
+    revised = make_sync(linked, Canvas({A: ([assignment(1, name="Revised")], None)}))
+    revised.run()
+    assert revised.status()["courses"][0]["briefing"]["since"] is None
+    assert revised.status()["courses"][0]["briefing"]["count"] == 0
+
+
+def test_main_006_upgrade_reuses_scope_as_briefing_baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = layout(tmp_path / "main-006")
+    bundled = migrate.bundled_migrations
+    main = bundled()[:6]
+    assert main[-1].checksum == "ed257842a98ed6f16805143a0dcfbfe47927bd15038a3b7048ca7ead7e7cba85"
+    monkeypatch.setattr(migrate, "bundled_migrations", lambda: main)
+    with open_database(data) as db:
+        c = db.connection
+        c.execute("INSERT INTO courses(id,course_key,name,code,semester,created_at) "
+                  "VALUES (1,'NET','Networks','NET','2026-2',?)", (NOW,))
+        pid = "c" + "0" * 32
+        c.execute("INSERT INTO canvas_profile(id,profile_id,origin,user_id,display_name,token_state,token_set_at,created_at) "
+                  "VALUES (1,?,?,'42','Example','SET',?,?)", (pid, ORIGIN, NOW, NOW))
+        c.execute("INSERT INTO canvas_courses(canvas_course_id,course_id,name,code,term_name,linked_at) "
+                  "VALUES (?,1,'Networks','CS101','2026-2',?)", (CID, NOW))
+        c.execute("INSERT INTO canvas_items(canvas_profile_id,canvas_course_id,kind,resource_id,title,first_seen_at,last_seen_at) "
+                  "VALUES (?,?,'ASSIGNMENT','101','Previous',?,?)", (pid, CID, NOW, NOW))
+        c.execute("INSERT INTO canvas_collections(canvas_course_id,started_at,finished_at,status,items,profile_generation,link_generation) "
+                  "SELECT k.canvas_course_id,?,?,'COMPLETE',1,p.generation,k.generation FROM canvas_courses k "
+                  "JOIN canvas_profile p ON p.id=1", (NOW, NOW))
+        c.execute("INSERT INTO activities(activity_id,course_id,origin,canvas_assignment_id,canvas_profile_id,canvas_course_id,title,created_at) "
+                  "VALUES ('NET-A01',1,'CANVAS','101',?,?,'Previous',?)", (pid, CID, NOW))
+        gate_id = gate(c, "SET_SUBMISSION_STATUS", "activity", "NET-A01", "upgrade-gate")
+        c.execute("UPDATE activities SET submission_status='SUBMITTED',submission_gate_id=? WHERE activity_id='NET-A01'",
+                  (gate_id,))
+    monkeypatch.setattr(migrate, "bundled_migrations", bundled)
+    with open_database(data) as db:
+        assert db.applied_migrations == [7] and db.backup_path is not None
+        sync = make_sync(db, Canvas({A: ([assignment(1, name="Revised"), assignment(2)], None)}))
+        assert sync.status()["courses"][0]["briefing"] is None
+        assert sync.run()[0]["status"] == "COMPLETE"
+        report = sync.status()["courses"][0]["briefing"]
+        assert report["since"] == NOW and report["count"] == 2
+        assert {x["title"] for x in report["changes"]} == {"Revised", "HW2"}
+        assert rows(db, "SELECT title, submission_status, submission_gate_id FROM activities WHERE activity_id='NET-A01'") == [
+            ("Revised", "SUBMITTED", gate_id),
+        ]
+        assert rows(db, "SELECT gate_id, used_by FROM human_gate_uses") == [(gate_id, "activities:NET-A01")]

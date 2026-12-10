@@ -88,6 +88,16 @@ def test_reconnect_retries_only_if_all_courses_lack_a_complete_sync(scenario: st
 
 
 
+def test_sequential_successful_reconnect_keeps_the_last_changes_visible() -> None:
+    result = _run("success-empty")
+    assert result["syncRequests"] == ["c", "c"]
+    briefing = str(result["briefing"])
+    assert "확인한 Canvas 목록에 변경이 없습니다." in briefing
+    assert "이전에 확인된 변경 1건" in briefing
+    assert "마감 변경 · 과제 · briefing: " + PAYLOADS[0] in briefing
+    assert result["xss"] == []
+
+
 def test_the_bootstrap_token_is_removed_from_the_address() -> None:
     assert _run()["hash"] == ""
 

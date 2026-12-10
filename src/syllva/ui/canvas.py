@@ -163,14 +163,19 @@ class CanvasApi:
     def _activities(self) -> list[dict[str, Any]]:
         rows = self.credentials.query(
             "SELECT a.activity_id, a.title, a.due_at, a.submission_status, a.origin, c.course_key, c.name AS course_name, "
-            "COALESCE(i.active, 1) AS canvas_active FROM activities a JOIN courses c ON c.id = a.course_id "
-            "LEFT JOIN canvas_courses k ON k.course_id = a.course_id "
+            "CASE WHEN a.origin = 'USER' THEN 1 ELSE COALESCE(i.active, 0) END AS canvas_active, "
+            "CASE WHEN p.id IS NOT NULL THEN 1 ELSE 0 END AS canvas_linked "
+            "FROM activities a JOIN courses c ON c.id = a.course_id "
+            "LEFT JOIN canvas_courses k ON k.course_id = a.course_id AND k.canvas_course_id = a.canvas_course_id "
+            "LEFT JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' AND k.id IS NOT NULL "
+            "AND p.profile_id = a.canvas_profile_id "
             "LEFT JOIN canvas_items i ON i.kind = 'ASSIGNMENT' AND i.resource_id = a.canvas_assignment_id "
-            "AND i.canvas_course_id = k.canvas_course_id "
+            "AND i.canvas_course_id = k.canvas_course_id AND i.canvas_profile_id = p.profile_id "
             "ORDER BY a.due_at IS NULL, a.due_at, a.activity_id")
         return [{"activity_id": r["activity_id"], "title": r["title"], "due_at": r["due_at"],
                  "submission_status": r["submission_status"], "origin": r["origin"], "course_key": r["course_key"],
-                 "course_name": r["course_name"], "canvas_active": bool(r["canvas_active"])} for r in rows]
+                 "course_name": r["course_name"], "canvas_active": bool(r["canvas_active"]),
+                 "canvas_linked": bool(r["canvas_linked"])} for r in rows]
 
     async def activities(self, request: Request) -> Response:
         return JSONResponse({"activities": await run_in_threadpool(self._activities)})
