@@ -101,3 +101,59 @@ def test_corrupt_database_refuses_startup(tmp_path: Path) -> None:
     # the lock is released after the failure
     with pytest.raises((DatabaseCorrupt, sqlite3.DatabaseError)):
         open_database(data)
+
+
+def test_canvas_scope_migration_preserves_but_does_not_attribute_005_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = layout(tmp_path / "canvas")
+    bundled = migrate.bundled_migrations
+    old = bundled()[:5]
+    monkeypatch.setattr(migrate, "bundled_migrations", lambda: old)
+    with open_database(data) as db:
+        conn = db.connection
+        conn.execute("INSERT INTO courses(id, course_key, name, semester, created_at) VALUES (1,'NET','Network','s','t')")
+        conn.execute(
+            "INSERT INTO canvas_profile(id,profile_id,origin,user_id,display_name,token_state,token_set_at,created_at) "
+            "VALUES (1,?,'https://canvas.example.edu','42','Example','SET','t','t')",
+            ("c" + "0" * 32,),
+        )
+        conn.execute(
+            "INSERT INTO canvas_courses(canvas_course_id,course_id,name,code,term_name,linked_at) "
+            "VALUES ('1234',1,'Network','NET','s','t')",
+        )
+        conn.execute(
+            "INSERT INTO canvas_items(id,canvas_course_id,kind,resource_id,title,first_seen_at,last_seen_at) "
+            "VALUES (7,'1234','ASSIGNMENT','101','Legacy item','t','t')",
+        )
+        conn.execute(
+            "INSERT INTO activities(id,course_id,activity_id,title,origin,canvas_assignment_id,created_at) "
+            "VALUES (8,1,'NET-A01','Legacy work','CANVAS','101','t')",
+        )
+        conn.execute(
+            "INSERT INTO human_gate_log(id,action,target_kind,target_id,request_hash,nonce_id,confirmed_at,shell_version) "
+            "VALUES (9,'SET_SUBMISSION_STATUS','activity','NET-A01',?,'old-gate','t','test')", ("a" * 64,),
+        )
+        conn.execute("UPDATE activities SET submission_status='SUBMITTED',submission_gate_id=9 WHERE id=8")
+        conn.execute(
+            "INSERT INTO canvas_collections(id,canvas_course_id,started_at,finished_at,status,items) "
+            "VALUES (10,'1234','t','t','COMPLETE',1)",
+        )
+    monkeypatch.setattr(migrate, "bundled_migrations", bundled)
+    with open_database(data) as db:
+        assert db.applied_migrations == [6] and db.backup_path is not None
+        conn = db.connection
+        assert tuple(conn.execute("SELECT id,canvas_profile_id,title FROM canvas_items").fetchone()) == (
+            7, "", "Legacy item",
+        )
+        assert tuple(conn.execute(
+            "SELECT id,canvas_profile_id,canvas_course_id,submission_status,submission_gate_id FROM activities"
+        ).fetchone()) == (8, None, None, "SUBMITTED", 9)
+        assert tuple(conn.execute("SELECT gate_id,used_by FROM human_gate_uses").fetchone()) == (
+            9, "activities:NET-A01",
+        )
+        assert tuple(conn.execute("SELECT id,profile_generation,link_generation FROM canvas_collections").fetchone()) == (
+            10, None, None,
+        )
+        assert len(conn.execute("SELECT generation FROM canvas_profile").fetchone()[0]) == 32
+        assert len(conn.execute("SELECT generation FROM canvas_courses").fetchone()[0]) == 32

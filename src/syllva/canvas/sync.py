@@ -1,0 +1,324 @@
+"""The Canvas sync: collect each linked course and record it fail-closed (R3 plan §6.2, §6.3).
+
+Order per run: read the token (keychain) → the principal check (``users/self`` must still be
+the connected user) → per linked course: commit a ``canvas_collections`` row ``RUNNING``
+(the barrier; R3-3 also closes the recording calendar here) → collect → **only if the
+collection is COMPLETE**, one transaction writes ``canvas_items`` and the Canvas activities
+and finishes the row. INCOMPLETE/FAILED finish the row and write nothing else. A row still
+``RUNNING`` at start-up is ``FAILED(INTERRUPTED)``.
+
+The sync writes as ``CANVAS_COLLECTOR`` (ownership.ACTOR_TABLES/ACTOR_COLUMNS): Canvas-origin
+activities' ``title/due_at/canvas_updated_at/updated_at`` only — never ``submission_status``,
+never a delete. Canvas UTC timestamps for due dates are stored in local time.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager
+from datetime import UTC, datetime, tzinfo
+from typing import Any, Protocol
+
+from syllva.canvas import http
+from syllva.canvas.collect import KINDS, Fetch, Incomplete, collect_course
+from syllva.canvas.credential import CanvasToken, CredentialError
+from syllva.canvas.http import CanvasCheckError
+from syllva.core.logging import log_event
+from syllva.state.v2.ownership import Actor, Owner
+from syllva.state.v2.writer import StateWriter
+
+AUTO_SYNC_AFTER_S = 6 * 3600
+MAX_ACTIVITY_SEQUENCE = 99
+_CODE = re.compile(r"[A-Z][A-Z0-9]*")
+COLLECTOR = Actor.CANVAS_COLLECTOR
+
+
+class Credentials(Protocol):
+    def token(self) -> CanvasToken: ...
+
+
+OpenFetch = Callable[[str, str], AbstractContextManager[Fetch]]
+Verify = Callable[[str, str], Mapping[str, str]]
+
+
+@contextmanager
+def live_fetch(origin: str, token: str) -> Iterator[Fetch]:
+    """One pinned connection per course (bounded by ``http.OBSERVATION_MAX_REQUESTS``)."""
+
+    with http.open_canvas_connection(origin) as connection:
+        yield lambda url, deadline: connection.observe(url, token, deadline=deadline)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class CanvasSync:
+    def __init__(self, writer: StateWriter, credentials: Credentials, *, verify: Verify,
+                 open_fetch: OpenFetch = live_fetch, now: Callable[[], str] = _now, tz: tzinfo | None = None,
+                 monotonic: Callable[[], float] = time.monotonic) -> None:
+        self._writer = writer
+        self._credentials = credentials
+        self._verify = verify
+        self._open_fetch = open_fetch
+        self._now = now
+        self._tz = tz
+        self._monotonic = monotonic
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._last_error: str | None = None
+
+    # -- life cycle ----------------------------------------------------------------------------
+
+    def recover(self) -> int:
+        """Start-up: a run still RUNNING was interrupted (the Core stopped mid-collection)."""
+
+        count = 0
+        with self._writer.transaction():
+            for row in self._writer.query("SELECT id FROM canvas_collections WHERE status = 'RUNNING'"):
+                self._finish(int(row["id"]), "FAILED", "INTERRUPTED")
+                count += 1
+        if count:
+            log_event("CANVAS_SYNC_INTERRUPTED", runs=count)
+        return count
+
+    def start(self) -> bool:
+        """Run in the background; False when a run is already going."""
+
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            self._thread = threading.Thread(target=self._background, name="canvas-sync", daemon=True)
+            self._thread.start()
+            return True
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def wait(self, timeout: float) -> None:
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+
+    def due_for_auto(self) -> bool:
+        """Linked courses exist and the last COMPLETE run is older than six hours (or missing)."""
+
+        rows = self._writer.query(
+            "SELECT (SELECT max(x.finished_at) FROM canvas_collections x "
+            "WHERE x.canvas_course_id = k.canvas_course_id AND x.status = 'COMPLETE' "
+            "AND x.profile_generation = p.generation AND x.link_generation = k.generation) AS last "
+            "FROM canvas_courses k JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET'")
+        now = datetime.fromisoformat(self._now())
+        return any(r["last"] is None or (now - datetime.fromisoformat(r["last"])).total_seconds() > AUTO_SYNC_AFTER_S
+                   for r in rows)
+
+    def _background(self) -> None:
+        try:
+            self.run()
+        except Exception as exc:  # noqa: BLE001 - a fixed code; the run's rows already say what happened
+            log_event("CANVAS_SYNC_CRASHED", error=type(exc).__name__)
+
+    def status(self) -> dict[str, Any]:
+        running = self.running
+        courses = []
+        for row in self._writer.query(
+                "SELECT k.canvas_course_id, k.name, c.course_key, x.id AS attempt_id, "
+                "x.status, x.reason, x.started_at, x.finished_at, x.items FROM canvas_courses k "
+                "JOIN courses c ON c.id = k.course_id "
+                "JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' "
+                "LEFT JOIN canvas_collections x ON x.id = (SELECT max(id) FROM canvas_collections "
+                "WHERE canvas_course_id = k.canvas_course_id AND link_generation = k.generation "
+                "AND profile_generation = p.generation) ORDER BY k.canvas_course_id"):
+            keys = ("status", "reason", "started_at", "finished_at", "items")
+            courses.append({"canvas_course_id": row["canvas_course_id"], "name": row["name"],
+                            "course_key": row["course_key"],
+                            "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None})
+        return {"running": running, "error": self._last_error, "courses": courses}
+
+    # -- one run -------------------------------------------------------------------------------
+
+    def run(self) -> list[dict[str, Any]]:
+        links = [dict(r) for r in self._writer.query(
+            "SELECT k.canvas_course_id, k.course_id, c.course_key, c.code, "
+            "k.generation AS link_generation, p.generation AS profile_generation, "
+            "p.profile_id, p.user_id, p.origin FROM canvas_courses k "
+            "JOIN courses c ON c.id = k.course_id "
+            "JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' "
+            "ORDER BY k.canvas_course_id")]
+        self._last_error = None
+        if not links:
+            return []
+        try:
+            token = self._credentials.token()
+        except CredentialError as exc:
+            self._last_error = exc.code
+            return [{"canvas_course_id": link["canvas_course_id"], "status": "FAILED", "reason": exc.code}
+                    for link in links]
+        # The lookup could race with credential replacement; never send a token
+        # obtained from a newer connection to the captured connection's origin.
+        profile = links[0]
+        origin = str(profile["origin"])
+        if not self._same_profile(profile):
+            principal = "CONNECTION_CHANGED"
+        else:
+            principal = self._principal(origin, token, str(profile["user_id"]))
+        results = []
+        for link in links:
+            row_id = self._barrier(link)
+            if principal is not None or not self._same_binding(link):
+                results.append(self._finish_alone(row_id, "FAILED", principal or "CONNECTION_CHANGED",
+                                                  str(link["canvas_course_id"])))
+                continue
+            results.append(self._course(link, row_id, origin, token))
+        log_event("CANVAS_SYNC_DONE", courses=len(results),
+                  complete=sum(1 for r in results if r["status"] == "COMPLETE"))
+        return results
+
+    def _principal(self, origin: str, token: CanvasToken, user_id: str) -> str | None:
+        """None when ``users/self`` is still the connected user, else a FAILED reason."""
+
+        try:
+            user = self._verify(origin, token.reveal_token())
+        except CanvasCheckError as exc:
+            return exc.code
+        except Exception:  # noqa: BLE001
+            return "COLLECT_FAILED"
+        if str(user.get("user_id")) != user_id:
+            return "PRINCIPAL_CHANGED"
+        return None
+
+    def _same_profile(self, snapshot: Mapping[str, Any]) -> bool:
+        return self._writer.query_one(
+            "SELECT 1 FROM canvas_profile WHERE id = 1 AND token_state = 'SET' "
+            "AND profile_id = ? AND generation = ? AND origin = ? AND user_id = ?",
+            (snapshot["profile_id"], snapshot["profile_generation"], snapshot["origin"], snapshot["user_id"]),
+        ) is not None
+
+    def _same_binding(self, link: Mapping[str, Any]) -> bool:
+        return self._same_profile(link) and self._writer.query_one(
+            "SELECT 1 FROM canvas_courses WHERE canvas_course_id = ? AND course_id = ? AND generation = ?",
+            (link["canvas_course_id"], link["course_id"], link["link_generation"]),
+        ) is not None
+
+    def _barrier(self, link: Mapping[str, Any]) -> int:
+        """Committed before anything can fail (R3-3 closes the recording calendar in the same transaction)."""
+
+        with self._writer.transaction():
+            return self._writer.insert(Owner.SYSTEM, COLLECTOR, "canvas_collections", {
+                "canvas_course_id": link["canvas_course_id"], "started_at": self._now(), "status": "RUNNING",
+                "profile_generation": link["profile_generation"], "link_generation": link["link_generation"]})
+
+    def _course(self, link: Mapping[str, Any], row_id: int, origin: str, token: CanvasToken) -> dict[str, Any]:
+        cid = str(link["canvas_course_id"])
+        try:
+            with self._open_fetch(origin, token.reveal_token()) as fetch:
+                collected = collect_course(fetch, cid, origin=origin, monotonic=self._monotonic)
+        except Incomplete as exc:
+            return self._finish_alone(row_id, "INCOMPLETE", exc.reason, cid)
+        except CanvasCheckError as exc:
+            return self._finish_alone(row_id, "FAILED", exc.code, cid)
+        except Exception as exc:  # noqa: BLE001 - fixed code; Canvas text never surfaces
+            log_event("CANVAS_COLLECT_ERROR", error=type(exc).__name__)
+            return self._finish_alone(row_id, "FAILED", "COLLECT_FAILED", cid)
+        try:
+            with self._writer.transaction():
+                if not self._same_binding(link):
+                    return self._finish_alone(row_id, "FAILED", "CONNECTION_CHANGED", cid)
+                note = self._apply(link, collected)
+                count = sum(len(rows) for rows in collected.values())
+                self._finish(row_id, "COMPLETE", note, items=count)
+        except Exception as exc:  # noqa: BLE001 - the transaction rolled back: nothing of the run was written
+            log_event("CANVAS_APPLY_ERROR", error=type(exc).__name__)
+            return self._finish_alone(row_id, "FAILED", "APPLY_FAILED", cid)
+        return {"canvas_course_id": cid, "status": "COMPLETE", "reason": note}
+
+    def _finish(self, row_id: int, status: str, reason: str | None, *, items: int | None = None) -> None:
+        self._writer.update(Owner.SYSTEM, COLLECTOR, "canvas_collections", {"id": row_id},
+                            {"status": status, "reason": reason, "finished_at": self._now(), "items": items})
+
+    def _finish_alone(self, row_id: int, status: str, reason: str, cid: str = "") -> dict[str, Any]:
+        with self._writer.transaction():
+            self._finish(row_id, status, reason)
+        log_event("CANVAS_COLLECTION_" + status, reason=reason)
+        return {"canvas_course_id": cid, "status": status, "reason": reason}
+
+    # -- writing a COMPLETE collection ---------------------------------------------------------
+
+    def _local(self, stamp: str | None) -> str | None:
+        if stamp is None:
+            return None
+        value = datetime.fromisoformat(stamp)
+        if value.tzinfo is None:
+            return value.isoformat(timespec="seconds")
+        return value.astimezone(self._tz).isoformat(timespec="seconds")
+
+    def _apply(self, link: Mapping[str, Any], collected: Mapping[str, list[dict[str, Any]]]) -> str | None:
+        cid, now = str(link["canvas_course_id"]), self._now()
+        profile_id = str(link["profile_id"])
+        for kind in KINDS:
+            existing = {r["resource_id"]: dict(r) for r in self._writer.query(
+                "SELECT * FROM canvas_items WHERE canvas_profile_id = ? AND canvas_course_id = ? AND kind = ?",
+                (profile_id, cid, kind))}
+            seen = set()
+            for row in collected.get(kind, []):
+                seen.add(row["resource_id"])
+                values = {"title": row["title"], "module_name": row["module_name"], "week": row["week"],
+                          "item_type": row["item_type"], "due_at": self._local(row["due_at"]),
+                          "canvas_updated_at": row["canvas_updated_at"],
+                          "attachment_json": json.dumps(row["attachments"], ensure_ascii=False, separators=(",", ":")),
+                          "active": 1, "last_seen_at": now}
+                old = existing.get(row["resource_id"])
+                if old is None:
+                    self._writer.insert(Owner.SOURCE, COLLECTOR, "canvas_items", {
+                        "canvas_profile_id": profile_id, "canvas_course_id": cid, "kind": kind, "resource_id": row["resource_id"],
+                        "first_seen_at": now, **values})
+                else:
+                    self._writer.update(Owner.SOURCE, COLLECTOR, "canvas_items", {"id": old["id"]}, values)
+            for resource_id, old in existing.items():
+                if resource_id not in seen and old["active"]:
+                    self._writer.update(Owner.SOURCE, COLLECTOR, "canvas_items", {"id": old["id"]},
+                                        {"active": 0, "last_seen_at": now})
+        return self._activities(link, collected.get("ASSIGNMENT", []), now)
+
+    def _activities(self, link: Mapping[str, Any], assignments: list[dict[str, Any]], now: str) -> str | None:
+        note: str | None = None
+        code = str(link["code"] or link["course_key"])
+        profile_id, cid, course_id = str(link["profile_id"]), str(link["canvas_course_id"]), int(link["course_id"])
+        for row in assignments:
+            values = {"title": row["title"], "due_at": self._local(row["due_at"]),
+                      "canvas_updated_at": row["canvas_updated_at"]}
+            current = self._writer.query_one(
+                "SELECT activity_id, title, due_at, canvas_updated_at FROM activities "
+                "WHERE canvas_profile_id = ? AND canvas_course_id = ? AND course_id = ? AND canvas_assignment_id = ?",
+                (profile_id, cid, course_id, row["resource_id"]))
+            if current is not None:
+                if any(current[k] != v for k, v in values.items()):
+                    self._writer.update(Owner.CATALOG, COLLECTOR, "activities", {"activity_id": current["activity_id"]},
+                                        {**values, "updated_at": now})
+                continue
+            if not _CODE.fullmatch(code):
+                note = "COURSE_CODE_INVALID"
+                continue
+            activity_id = self._next_activity_id(f"{code}-A")
+            if activity_id is None:
+                note = "ID_SPACE_EXHAUSTED"  # the assignment stays in canvas_items only
+                continue
+            self._writer.insert(Owner.CATALOG, COLLECTOR, "activities", {
+                "activity_id": activity_id, "course_id": course_id, "origin": "CANVAS",
+                "canvas_profile_id": profile_id, "canvas_course_id": cid, "canvas_assignment_id": row["resource_id"], "created_at": now, "updated_at": now, **values})
+        return note
+
+    def _next_activity_id(self, prefix: str) -> str | None:
+        # IDs are globally unique even when two local courses reuse a display code.
+        used = [int(str(r["activity_id"])[-2:]) for r in self._writer.query(
+            "SELECT activity_id FROM activities WHERE activity_id GLOB ?", (prefix + "[0-9][0-9]",))]
+        number = max(used, default=0) + 1
+        return f"{prefix}{number:02d}" if number <= MAX_ACTIVITY_SEQUENCE else None
+
+
+__all__ = ["AUTO_SYNC_AFTER_S", "CanvasSync", "live_fetch"]

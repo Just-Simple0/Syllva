@@ -272,7 +272,8 @@ v2에서 비밀은 Canvas 토큰 하나뿐이다(설계 §8). 비밀이 아닌 C
 |---|---|---|
 | `004_canvas_profile.sql` | R3-1 | `canvas_profile`, `canvas_courses` |
 | `005_canvas_collect.sql` | R3-2 | `canvas_collections`, `canvas_items`, `activities` 열 추가, `activities_no_delete` |
-| `006_canvas_files_calendar.sql` | R3-3 | `canvas_files`, `recording_calendar` |
+| `006_canvas_collection_scope.sql` | R3-2 | 프로필·연결 세대와 수집·과제의 출처 범위 |
+| 다음 연속 번호의 `canvas_files_calendar.sql` | R3-3 | `canvas_files`, `recording_calendar` |
 
 **쓰기 권한**
 
@@ -282,8 +283,15 @@ v2에서 비밀은 Canvas 토큰 하나뿐이다(설계 §8). 비밀이 아닌 C
 **수명·한도**
 
 - 완결 수집에서 사라진 과제는 활동 행을 유지하고 `canvas_items.active=0`이 된다. UI에 "Canvas에서 사라짐"을 표시하며, 삭제하지 않는다.
-- 활동 id는 `<CODE>-A<NN>`이다. 과목당 99개를 넘으면 그 과제는 `canvas_items`에만 남고 수집 결과에 `ID_SPACE_EXHAUSTED`를 기록한다. 수집 자체는 COMPLETE이다.
-- 004~006은 마이그레이션 단계에서 적용된다(E7: 실행 중 DDL 금지 authorizer 이전).
+- 활동 id는 `<CODE>-A<NN>`이다. 같은 코드 접두사에서 99개를 넘으면 그 과제는 `canvas_items`에만 남고 수집 결과에 `ID_SPACE_EXHAUSTED`를 기록한다. 수집 자체는 COMPLETE이다.
+- 004 이후 파일은 번호순으로 마이그레이션 단계에서 적용된다(E7: 실행 중 DDL 금지 authorizer 이전).
+
+### 6.2a 현재 연결과 기존 기록의 분리 (R3-2, #58)
+
+- Canvas 과제의 동일성은 (Canvas 프로필, Canvas 과목, 로컬 과목, 과제 ID)다. 다른 로컬 과목에 연결하면 새 활동을 만들고, 이전 활동의 제출 상태·게이트 이력은 그대로 둔다. 같은 연결 대상으로 돌아오면 원래 활동을 재사용한다. Canvas 거울은 (프로필, Canvas 과목, 종류, 항목 ID)로 구분한다.
+- 004/005는 변경하지 않는다. 006 이전 행은 출처를 소급 추정하지 않고 보존한다. 현재 연결에 귀속되지 않는 활동은 화면에 '현재 연결에서 확인되지 않은 기록'으로 표시한다.
+- 연결과 토큰 확정에는 독립적인 세대를 둔다. 수집은 토큰을 읽은 뒤 원점·프로필 세대를 확인하고, 쓰기 트랜잭션에 진입한 뒤 현재 프로필·과목 연결 세대를 다시 확인한다. 중간에 변경되면 `FAILED(CONNECTION_CHANGED)`로 시도만 기록하고 거울·활동은 수정하지 않는다. 같은 초에 연결을 해제하고 되돌리는 경우도 동일하다.
+- 과목 코드가 중복될 수 있으므로 `<CODE>-A<NN>`의 번호는 코드 접두사 전체에서 충돌하지 않게 할당한다.
 
 ### 6.3 D3 수집 (필수 2)
 
