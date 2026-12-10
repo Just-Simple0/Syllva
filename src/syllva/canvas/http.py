@@ -32,6 +32,10 @@ _FIXED_CODES = frozenset({
     "INVALID_CREDENTIAL", "PERMISSION_MISSING", "NOT_FOUND", "PROVIDER_UNAVAILABLE",
     "TIMEOUT", "RATE_LIMITED", "DESTINATION_NOT_ALLOWED", "CHECK_NOT_READ_ONLY", "SIZE_MISMATCH",
 })
+INBOX_PATH = "/api/v1/conversations"
+INBOX_PER_PAGE = 50
+INBOX_MAX_PAGES = 10
+_INBOX_QUERY = re.compile(r"per_page=50(?:&page=([1-9][0-9]?))?|page=([1-9][0-9]?)&per_page=50")
 MAX_DOWNLOAD_REDIRECTS = 2
 DOWNLOAD_TIMEOUT_SECONDS = 60.0
 
@@ -282,7 +286,13 @@ class _HTTPTransport:
             body = response.read(MAX_RESPONSE_BYTES + 1)
             if len(body) > MAX_RESPONSE_BYTES:
                 raise CanvasCheckError("PROVIDER_UNAVAILABLE")
-            return CanvasResponse(response.status, dict(response.getheaders()), body)
+            fields = response.getheaders()
+            headers_out = dict(fields)
+            if target.split("?", 1)[0] == INBOX_PATH:
+                # Never silently discard a repeated Link field before the Inbox validator.
+                links = [value for key, value in fields if key.lower() == "link"]
+                headers_out = {"Link": ",".join(links)} if links else {}
+            return CanvasResponse(response.status, headers_out, body)
         finally:
             # Each subsequent request reconnects to the same validated IP.
             # No response file/socket from an earlier deadline can be reused.
@@ -359,6 +369,27 @@ def _observation_target(origin: CanvasOrigin, url: str) -> str:
         if not (bounded or plain):
             raise CanvasCheckError("CHECK_NOT_READ_ONLY")
     return urlunsplit(("", "", parsed.path, parsed.query, ""))
+
+
+def inbox_target(origin: CanvasOrigin, url: str) -> tuple[str, int]:
+    """Exact same-origin non-archived conversations index; canonical numeric pages only."""
+    if (not isinstance(url, str) or len(url) > 2048 or "\\" in url or "#" in url
+            or any(ord(char) <= 32 or ord(char) == 127 for char in url)):
+        raise CanvasCheckError("DESTINATION_NOT_ALLOWED")
+    try:
+        parsed = urlsplit(urljoin(origin.origin + "/", url))
+        destination = validate_canvas_origin(f"{parsed.scheme}://{parsed.netloc}")
+    except (ValueError, CanvasCheckError):
+        destination = None
+    if destination != origin:
+        raise CanvasCheckError("DESTINATION_NOT_ALLOWED")
+    match = _INBOX_QUERY.fullmatch(parsed.query)
+    if parsed.path != INBOX_PATH or match is None:
+        raise CanvasCheckError("CHECK_NOT_READ_ONLY")
+    page = int(match.group(1) or match.group(2) or "1")
+    if page > INBOX_MAX_PAGES:
+        raise CanvasCheckError("PROVIDER_UNAVAILABLE")
+    return f"{INBOX_PATH}?{parsed.query}", page
 
 
 _DOWNLOAD_QUERY_KEYS = frozenset({"download_frd", "verifier"})
@@ -450,6 +481,14 @@ class CanvasConnection:
         self._request_limit = OBSERVATION_MAX_REQUESTS
         self._admit()
         return self._send(_observation_target(self.target, url), token, deadline)
+
+    def inbox(self, url: str, token: str, *, deadline: float | None = None) -> CanvasResponse:
+        """Read only the conversations index, never an endpoint that can mark messages read."""
+        self._admit()
+        if self._request_count >= INBOX_MAX_PAGES:
+            raise CanvasCheckError("PROVIDER_UNAVAILABLE")
+        target, _ = inbox_target(self.target, url)
+        return self._send(target, token, deadline)
 
     def file_metadata(self, course_id: int, file_id: str, token: str, *,
                       deadline: float | None = None) -> Any:

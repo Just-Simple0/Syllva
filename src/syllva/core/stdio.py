@@ -219,6 +219,7 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     from syllva.canvas.archive import CanvasArchive
     from syllva.canvas.client import LiveCanvasClient
     from syllva.canvas.credential import CanvasCredentials
+    from syllva.canvas.inbox import live_inbox_fetch
     from syllva.canvas.sync import CanvasSync
     from syllva.core.worker import IntakeWorker
     from syllva.gate.service import GateService
@@ -258,7 +259,7 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     credentials = CanvasCredentials(db.writer(), verify=canvas_client.verify)
     credentials.recover()  # an interrupted token write/forget (R3 plan §6.1); keychain errors only defer it
     archive = CanvasArchive(db.writer(), intake, kick=worker.kick)
-    canvas_sync = CanvasSync(db.writer(), credentials, verify=canvas_client.verify, archive=archive)
+    canvas_sync = CanvasSync(db.writer(), credentials, verify=canvas_client.verify, archive=archive, open_inbox=live_inbox_fetch)
     canvas_sync.recover()  # runs interrupted by the last Core stop (R3 plan §6.3)
     sock = bind_loopback()
     port = int(sock.getsockname()[1])
