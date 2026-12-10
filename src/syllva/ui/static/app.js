@@ -317,9 +317,10 @@ function bindStudy() {
       const revoke = el("button", "연결 해제", { type: "button" });
       revoke.addEventListener("click", async () => {
         const result = await api("DELETE", path(selected) + "/coverage/" + encodeURIComponent(range.id));
+        if (selected !== sessions.value) return;
         show(result.ok ? "진도 연결을 해제했습니다." : "진도 연결을 해제하지 못했습니다.");
         if (result.ok) clearStudyEvidence();
-        if (selected === sessions.value) await loadCoverage();
+        await loadCoverage();
       });
       item.appendChild(revoke);
       ranges.appendChild(item);
@@ -353,9 +354,10 @@ function bindStudy() {
     if (!selected || !material) return;
     const result = await api("POST", path(selected) + "/coverage", { material_id: material.material_id,
       source_version: material.source_version, unit: unit(), start: first.valueAsNumber, end: last.valueAsNumber });
+    if (selected !== sessions.value) return;
     show(result.ok ? "차시에 진도 범위를 확정했습니다." : "진도를 확정하지 못했습니다: " + result.data.error);
     if (result.ok) clearStudyEvidence();
-    if (selected === sessions.value) await loadCoverage();
+    await loadCoverage();
   });
   document.getElementById("study-evidence-open").addEventListener("click", async () => {
     const selected = sessions.value;
