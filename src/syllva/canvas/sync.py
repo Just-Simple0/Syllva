@@ -24,11 +24,13 @@ from typing import Any, Protocol
 
 from syllva.canvas import http
 from syllva.canvas.archive import CanvasArchive
-from syllva.canvas.calendar import project
 from syllva.canvas.attachments import references
+from syllva.canvas.calendar import project
 from syllva.canvas.collect import KINDS, Fetch, Incomplete, collect_course
 from syllva.canvas.credential import CanvasToken, CredentialError
-from syllva.canvas.http import CanvasCheckError
+from syllva.canvas.http import CanvasCheckError, CanvasResponse
+from syllva.canvas.inbox import read_inbox
+from syllva.canvas.inbox_state import InboxState
 from syllva.core.logging import log_event
 from syllva.state.v2.ownership import Actor, Owner
 from syllva.state.v2.writer import StateWriter
@@ -63,7 +65,8 @@ def _now() -> str:
 class CanvasSync:
     def __init__(self, writer: StateWriter, credentials: Credentials, *, verify: Verify,
                  open_fetch: OpenFetch = live_fetch, now: Callable[[], str] = _now, tz: tzinfo | None = None,
-                 monotonic: Callable[[], float] = time.monotonic, archive: CanvasArchive | None = None) -> None:
+                 monotonic: Callable[[], float] = time.monotonic, archive: CanvasArchive | None = None,
+                 open_inbox: OpenFetch | None = None) -> None:
         self._writer = writer
         self._credentials = credentials
         self._verify = verify
@@ -72,6 +75,8 @@ class CanvasSync:
         self._tz = tz
         self._monotonic = monotonic
         self._archive = archive
+        self._open_inbox = open_inbox
+        self._inbox = InboxState(writer)
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._last_error: str | None = None
@@ -86,8 +91,9 @@ class CanvasSync:
             for row in self._writer.query("SELECT id FROM canvas_collections WHERE status = 'RUNNING'"):
                 self._finish(int(row["id"]), "FAILED", "INTERRUPTED")
                 count += 1
-        if count:
-            log_event("CANVAS_SYNC_INTERRUPTED", runs=count)
+        inbox_count = self._inbox.recover() if self._open_inbox is not None else 0
+        if count or inbox_count:
+            log_event("CANVAS_SYNC_INTERRUPTED", runs=count, inbox=inbox_count)
         return count
 
     def start(self) -> bool:
@@ -110,8 +116,10 @@ class CanvasSync:
             thread.join(timeout)
 
     def due_for_auto(self) -> bool:
-        """Opening the app triggers a single catch-up when a course is linked."""
+        """Opening the app triggers a catch-up for linked courses or account Inbox."""
 
+        if self._open_inbox is not None:
+            return self._writer.query_one("SELECT 1 FROM canvas_profile WHERE id = 1 AND token_state = 'SET'") is not None
         return bool(self._writer.query(
             "SELECT 1 FROM canvas_courses k JOIN canvas_profile p "
             "ON p.id = 1 AND p.token_state = 'SET' LIMIT 1"))
@@ -156,7 +164,12 @@ class CanvasSync:
                             "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None,
                             "briefing": json.loads(row["briefing_json"]) if row["briefing_json"] else None,
                             "previous_changes": json.loads(row["previous_changes_json"]) if row["previous_changes_json"] else None})
-        return {"running": running, "error": self._last_error, "courses": courses}
+        result = {"running": running, "error": self._last_error, "courses": courses}
+        if self._open_inbox is not None:
+            inbox = self._inbox.status()
+            if inbox is not None:
+                result["inbox"] = inbox
+        return result
 
     # -- one run -------------------------------------------------------------------------------
 
@@ -171,18 +184,27 @@ class CanvasSync:
                 "JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' "
                 "ORDER BY k.canvas_course_id")]
             barriers = [self._barrier(link) for link in links]
+            profile = links[0] if links else None
+            if profile is None and self._open_inbox is not None:
+                connected = self._writer.query_one(
+                    "SELECT generation AS profile_generation, profile_id, user_id, origin "
+                    "FROM canvas_profile WHERE id = 1 AND token_state = 'SET'")
+                if connected is not None:
+                    profile = dict(connected)
+            inbox_started = self._open_inbox is not None and profile is not None and self._inbox.starting(profile)
         self._last_error = None
-        if not links:
+        if profile is None:
             return []
         try:
             token = self._credentials.token()
         except CredentialError as exc:
             self._last_error = exc.code
+            if inbox_started:
+                self._inbox.incomplete(profile)
             return [self._finish_alone(row_id, "FAILED", exc.code, str(link["canvas_course_id"]))
                     for link, row_id in zip(links, barriers, strict=True)]
         # The lookup could race with credential replacement; never send a token
         # obtained from a newer connection to the captured connection's origin.
-        profile = links[0]
         origin = str(profile["origin"])
         if not self._same_profile(profile):
             principal = "CONNECTION_CHANGED"
@@ -195,9 +217,29 @@ class CanvasSync:
                                                   str(link["canvas_course_id"])))
                 continue
             results.append(self._course(link, row_id, origin, token))
+        if inbox_started:
+            if principal is None:
+                self._check_inbox(profile, origin, token)
+            else:
+                self._inbox.incomplete(profile)
         log_event("CANVAS_SYNC_DONE", courses=len(results),
                   complete=sum(1 for r in results if r["status"] == "COMPLETE"))
         return results
+
+    def _check_inbox(self, profile: Mapping[str, Any], origin: str, token: CanvasToken) -> None:
+        if self._open_inbox is None or not self._same_profile(profile):
+            return
+        try:
+            with self._open_inbox(origin, token.reveal_token()) as fetch:
+                def guarded_fetch(url: str, deadline: float) -> CanvasResponse:
+                    if not self._same_profile(profile):
+                        raise Incomplete("CONNECTION_CHANGED")
+                    return fetch(url, deadline)
+
+                snapshot = read_inbox(guarded_fetch, origin=origin, monotonic=self._monotonic)
+            self._inbox.complete(profile, snapshot, self._now())
+        except Exception:  # noqa: BLE001 -- provider errors and bodies never enter status or logs
+            self._inbox.incomplete(profile)
 
     def _principal(self, origin: str, token: CanvasToken, user_id: str) -> str | None:
         """None when ``users/self`` is still the connected user, else a FAILED reason."""

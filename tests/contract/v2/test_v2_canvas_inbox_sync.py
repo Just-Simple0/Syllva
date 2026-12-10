@@ -1,0 +1,157 @@
+"""Account-wide reconnect inbox: durable completion, scopes and authenticated DTO."""
+from __future__ import annotations
+
+import json
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from starlette.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from support.keychain import MemoryKeychain
+from syllva.canvas.credential import CanvasCredentials, CanvasToken
+from syllva.canvas.http import CanvasCheckError, CanvasResponse
+from syllva.canvas.sync import CanvasSync
+from syllva.state.v2.database import Database
+from syllva.ui.canvas import CanvasApi
+from syllva.ui.http import create_app
+from syllva.ui.sessions import SessionStore
+
+pytestmark = pytest.mark.contract
+ORIGIN = "https://canvas.example.edu"
+APP = "syllva://localhost"
+BASE = "http://127.0.0.1:49152"
+STAMP = "2026-11-01T20:00:00Z"
+
+
+def item(i: int, count: int, *, state: str = "read", stamp: str = STAMP) -> dict:
+    return {"id": i, "workflow_state": state, "message_count": count, "last_message_at": stamp,
+            "last_message": "DO_NOT_RETAIN_PREVIEW", "subject": "DO_NOT_RETAIN_SUBJECT",
+            "participants": [{"name": "DO_NOT_RETAIN_PARTICIPANT"}]}
+
+
+class InboxStub:
+    def __init__(self):
+        self.pages = {1: [item(10, 1)], 2: [item(20, 2)]}
+        self.calls = []
+        self.fail = False
+        self.on_second = None
+
+    @contextmanager
+    def open(self, origin, token):
+        assert origin == ORIGIN and token in {"7~fixture_a", "7~fixture_b"}
+        yield self.fetch
+
+    def fetch(self, url, deadline):
+        p = urlsplit(url)
+        assert p.path == "/api/v1/conversations"
+        query = parse_qs(p.query)
+        assert query.keys() <= {"per_page", "page"}
+        page = int(query.get("page", ["1"])[0])
+        self.calls.append(page)
+        if page == 2 and self.fail:
+            raise CanvasCheckError("PROVIDER_UNAVAILABLE")
+        if page == 2 and self.on_second:
+            self.on_second()
+        if page == 1:
+            headers = {"Link": f'<{ORIGIN}{p.path}?per_page={query["per_page"][0]}&page=2>; rel="next"'}
+        else:
+            headers = {}
+        return CanvasResponse(200, headers, json.dumps(self.pages[page]).encode())
+
+
+@pytest.fixture
+def env(v2_db: Database):
+    keychain = MemoryKeychain()
+    credentials = CanvasCredentials(v2_db.writer(), keychain=lambda: keychain,
+                                    verify=lambda *_: {"user_id": "42", "display_name": "Fixture"})
+    credentials.connect(ORIGIN, CanvasToken("7~fixture_a"))
+    provider = InboxStub()
+    moments = iter(f"2026-12-10T00:{i:02d}:00+00:00" for i in range(1, 12))
+    sync = CanvasSync(v2_db.writer(), credentials, verify=lambda *_: {"user_id": "42"},
+                      open_inbox=provider.open, now=lambda: next(moments))
+    return sync, provider, credentials
+
+
+def test_account_inbox_without_linked_courses_preserves_baseline_on_partial_and_retries(env, v2_db):
+    sync, stub, credentials = env
+    assert sync.due_for_auto()
+    assert sync.status()["inbox"]["state"] == "NOT_CHECKED"
+
+    # Use the real local session boundary; no external transport is involved.
+    store = SessionStore()
+    app = create_app(store, port=49152, allowed_origins=(APP,), canvas=CanvasApi(credentials, None, sync))
+    http = TestClient(app, base_url=BASE)
+    assert http.get("/api/canvas/status").status_code == 401
+    csrf = http.post("/api/session", json={"bootstrap": store.issue_bootstrap("main")},
+                     headers={"Origin": APP}).json()["csrf"]
+    assert http.post("/api/canvas/sync", headers={"Origin": APP, "X-Syllva-CSRF": csrf}).status_code == 202
+    sync.wait(5)
+    first = http.get("/api/canvas/status").json()["inbox"]
+    assert first["state"] == "COMPLETE" and first["last_complete"]["since"] is None
+    assert first["last_complete"]["changed_threads"] == 0
+
+    # A phone-read new thread and a muted page-2 thread with an unchanged clock
+    # both matter; changing only a row's read state is not new activity.
+    stub.pages[1] = [item(10, 1, state="unread"), item(30, 1, state="read")]
+    stub.pages[2] = [{**item(20, 3), "subscribed": False}]
+    stub.fail = True
+    old = v2_db.writer().query_one("SELECT snapshot_json FROM canvas_inbox_baselines")[0]
+    sync.run()
+    partial = sync.status()["inbox"]
+    assert partial["state"] == "INCOMPLETE" and partial["last_complete"] == first["last_complete"]
+    assert v2_db.writer().query_one("SELECT snapshot_json FROM canvas_inbox_baselines")[0] == old
+
+    stub.fail = False
+    assert sync.run() == []
+    changed = sync.status()["inbox"]
+    assert changed["last_complete"]["changed_threads"] == 2
+    assert changed["last_complete"]["since"] == first["last_complete"]["through"]
+
+    sync.run()
+    quiet = sync.status()["inbox"]
+    assert quiet["last_complete"]["changed_threads"] == 0
+    assert quiet["previous_changes"] == changed["last_complete"]
+    assert stub.calls == [1, 2] * 4
+    material = repr(sync.status()) + str(v2_db.writer().query_one("SELECT snapshot_json FROM canvas_inbox_baselines")[0])
+    assert "DO_NOT_RETAIN" not in material and "7~fixture" not in material
+
+
+def test_inflight_rotation_never_publishes_old_generation_then_forget_purges(env, v2_db):
+    sync, stub, credentials = env
+    sync.run()
+    assert sync.status()["inbox"]["state"] == "COMPLETE"
+    stub.on_second = lambda: credentials.connect(ORIGIN, CanvasToken("7~fixture_b"))
+    sync.run()
+    assert sync.status()["inbox"]["state"] == "NOT_CHECKED"
+    assert v2_db.writer().query("SELECT * FROM canvas_inbox_baselines") == []
+
+    stub.on_second = None
+    sync.run()
+    assert sync.status()["inbox"]["last_complete"]["since"] is None
+    credentials.forget()
+    assert "inbox" not in sync.status() and not sync.due_for_auto()
+    assert v2_db.writer().query("SELECT * FROM canvas_inbox_baselines") == []
+
+
+def test_principal_mismatch_does_not_reach_inbox(env):
+    sync, stub, _ = env
+    sync._verify = lambda *_: {"user_id": "43"}
+    sync.run()
+    assert not stub.calls
+    assert sync.status()["inbox"] == {"state": "INCOMPLETE", "last_complete": None, "previous_changes": None}
+
+
+def test_restart_recovers_interrupted_scan_without_advancing(env, v2_db):
+    sync, _, _ = env
+    sync.run()
+    first = sync.status()["inbox"]["last_complete"]
+    profile = v2_db.writer().query_one(
+        "SELECT profile_id, generation AS profile_generation, origin, user_id FROM canvas_profile")
+    assert sync._inbox.starting(profile)
+    assert sync.status()["inbox"]["state"] == "CHECKING"
+    sync.recover()
+    assert sync.status()["inbox"] == {"state": "INCOMPLETE", "last_complete": first, "previous_changes": None}
