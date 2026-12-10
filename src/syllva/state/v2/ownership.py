@@ -52,6 +52,9 @@ TABLE_OWNERS: dict[str, Owner] = {
     "canvas_courses": Owner.SETTINGS,
     "canvas_items": Owner.SOURCE,  # what Canvas showed (a mirror; no AI output or citation points at it)
     "canvas_collections": Owner.SYSTEM,
+    "canvas_files": Owner.SYSTEM,
+    "recording_calendar": Owner.SYSTEM,
+    "canvas_revision_acceptances": Owner.CATALOG,
 }
 
 # Tables whose rows may be deleted (through ``StateWriter.delete``): connection settings only.
@@ -76,7 +79,7 @@ IMMUTABLE_COLUMNS: dict[str, frozenset[str]] = {
     "source_files": frozenset({"source_id"}),
     "intake_candidates": frozenset({"candidate_id", "channel", "source_version_id", "size_bytes", "replaces_material"}),
     "canvas_profile": frozenset({"profile_id", "origin", "user_id", "generation"}),
-    "canvas_courses": frozenset({"canvas_course_id", "course_id", "generation"}),
+    "canvas_courses": frozenset({"canvas_course_id", "course_id", "generation", "term_starts_on", "term_ends_on"}),
     "canvas_items": frozenset({"canvas_profile_id", "canvas_course_id", "kind", "resource_id", "first_seen_at"}),
     "canvas_collections": frozenset({"canvas_course_id", "started_at", "profile_generation", "link_generation"}),
 }
@@ -111,12 +114,15 @@ ALLOWED: dict[Owner, frozenset[Actor]] = {
 # An actor limited to some tables (whatever the owner matrix allows).
 ACTOR_TABLES: dict[Actor, frozenset[str]] = {
     Actor.CANVAS_COLLECTOR: frozenset({"canvas_items", "canvas_collections", "activities",
-                                       "canvas_profile", "canvas_courses"}),
+                                       "canvas_profile", "canvas_courses", "canvas_files", "recording_calendar", "intake_candidates"}),
 }
 # A table only some actors may write (whatever the owner matrix allows).
 TABLE_WRITERS: dict[str, frozenset[Actor]] = {
     "canvas_items": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_collections": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
+    "canvas_files": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
+    "recording_calendar": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
+    "canvas_revision_acceptances": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
 }
 # Columns an actor may set on a table: (insert, update). The collector's activity updates
 # are further limited to origin='CANVAS' rows by StateWriter (R3 plan §6.2).
@@ -126,6 +132,18 @@ ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = 
                    "canvas_updated_at", "updated_at", "canvas_profile_id", "canvas_course_id"}),
         frozenset({"title", "due_at", "canvas_updated_at", "updated_at"}),
     ),
+    (Actor.CANVAS_COLLECTOR, "intake_candidates"): (
+        frozenset({"candidate_id", "channel", "display_name", "mime_type", "size_bytes", "source_version_id",
+                   "state", "replaces_material", "created_at", "updated_at"}),
+        frozenset({"state", "updated_at", "material_id"}),
+    ),
+    (Actor.CANVAS_COLLECTOR, "recording_calendar"): (
+        frozenset({"collection_id", "canvas_resource_id", "held_on", "week"}), frozenset(),
+    ),
+    (Actor.CANVAS_COLLECTOR, "canvas_files"): (frozenset({
+        "collection_id", "canvas_profile_id", "canvas_course_id", "course_id", "canvas_file_id", "status",
+        "reason", "display_name", "size", "mime_type", "canvas_updated_at", "source_version_id", "candidate_id", "created_at",
+    }), frozenset()),
     (Actor.CANVAS_COLLECTOR, "canvas_profile"): (frozenset(), frozenset({"token_state", "token_set_at"})),
 }
 
@@ -173,7 +191,7 @@ STATUS_TRANSITIONS: dict[str, frozenset[str]] = {
 # read-only intake_state_transitions table and rejects any other change; this copy
 # lets the writer refuse early with a clear error. A contract test keeps them equal.
 INTAKE_TRANSITIONS: dict[str, frozenset[str]] = {
-    "RECEIVED": frozenset({"CLASSIFYING", "CONFIRMED"}),  # -> CONFIRMED only for a replacement (003)
+    "RECEIVED": frozenset({"CLASSIFYING", "CONFIRMED", "AUTO_CONFIRMED"}),  # direct confirmation only for a replacement
     "CLASSIFYING": frozenset({"NEEDS_REVIEW", "AUTO_CONFIRMED", "RECEIVED"}),
     "NEEDS_REVIEW": frozenset({"CONFIRMED", "DISMISSED"}),
     "AUTO_CONFIRMED": frozenset({"PROCESSING", "QUEUED"}),

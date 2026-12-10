@@ -126,6 +126,10 @@ class StateWriter:
             raise PolicyViolation("new materials start as PENDING; use transition_material_status()")
         if actor is Actor.CANVAS_COLLECTOR and table == "activities" and values.get("origin") != "CANVAS":
             raise PolicyViolation("the Canvas sync creates only origin='CANVAS' activities")
+        if actor is Actor.CANVAS_COLLECTOR and table == "intake_candidates" and (
+            values.get("channel") != "CANVAS" or values.get("state") != "RECEIVED" or values.get("replaces_material") is None
+        ):
+            raise PolicyViolation("the collector only creates explicit Canvas replacement candidates")
         if table == "intake_candidates" and "state" in values and values["state"] not in INTAKE_INITIAL_STATES:
             raise PolicyViolation("a new intake candidate starts as RECEIVED, DUPLICATE or UNSUPPORTED")
         columns = list(values)
@@ -156,6 +160,8 @@ class StateWriter:
             )
         if table == "materials" and "processing_status" in values:
             raise PolicyViolation("use transition_material_status() for processing_status")
+        if table == "intake_candidates" and actor is Actor.CANVAS_COLLECTOR:
+            raise PolicyViolation("the collector must use the Canvas replacement transition")
         if table == "intake_candidates" and "state" in values:
             raise PolicyViolation("use transition_intake_state() for intake state")
         with self.transaction():
@@ -243,6 +249,9 @@ class StateWriter:
             if row is None:
                 raise PolicyViolation("unknown intake candidate", details={"candidate_id": candidate_id})
             old = str(row[0])
+            canvas_revision = old == "RECEIVED" and new_state == "AUTO_CONFIRMED"
+            if canvas_revision != (actor is Actor.CANVAS_COLLECTOR):
+                raise PolicyViolation("the collector alone may auto-confirm a Canvas replacement")
             if new_state not in INTAKE_TRANSITIONS.get(old, frozenset()):
                 raise PolicyViolation("intake transition not allowed", details={"from": old, "to": new_state})
             by_user = (old, new_state) in INTAKE_USER_TRANSITIONS

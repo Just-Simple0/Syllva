@@ -29,6 +29,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, NoReturn, Protocol
 
+from syllva.canvas.calendar import term_range
 from syllva.canvas.http import CanvasCheckError, validate_canvas_origin
 from syllva.core.logging import log_event
 from syllva.state.v2.ownership import Actor, Owner
@@ -215,6 +216,23 @@ class CanvasCredentials:
             _fail("KEYCHAIN_CREDENTIAL_MISSING")
         return CanvasToken(value)
 
+    def read_connection(self) -> tuple[str, str, str, CanvasToken]:
+        """Capture origin, profile and the matching token under the credential mutation lock."""
+        with self._lock:
+            row = self._profile()
+            if row is None or row["token_state"] != "SET":
+                _fail("TOKEN_NOT_SET")
+            token = self.token()
+            profile, generation = str(row["profile_id"]), str(row["generation"])
+            if not self.same_connection(profile, generation):
+                _fail("CONNECTION_CHANGED")
+            return str(row["origin"]), profile, generation, token
+
+    def same_connection(self, profile_id_: str, generation: str) -> bool:
+        row = self._profile()
+        return bool(row is not None and row["token_state"] == "SET"
+                    and row["profile_id"] == profile_id_ and row["generation"] == generation)
+
     def origin(self) -> str:
         row = self._profile()
         if row is None:
@@ -319,12 +337,15 @@ class CanvasCredentials:
                                 {"file_hosts": json.dumps(cleaned)})
         return cleaned
 
-    def link_course(self, canvas_course_id: str, course_key: str | None, meta: Mapping[str, str]) -> None:
+    def link_course(self, canvas_course_id: str, course_key: str | None, meta: Mapping[str, str], *,
+                    expected: tuple[str, str] | None = None) -> None:
         """Link a Canvas course to a local course (``course_key=None`` unlinks)."""
 
         if not re.fullmatch(r"[0-9]{1,64}", canvas_course_id):
             _fail("COURSE_UNKNOWN")
         with self._lock, self._writer.transaction():
+            if expected is not None and not self.same_connection(*expected):
+                _fail("CONNECTION_CHANGED")
             if self._profile() is None:
                 _fail("TOKEN_NOT_SET")
             self._writer.delete(Owner.SETTINGS, Actor.UI_USER, "canvas_courses", {"canvas_course_id": canvas_course_id})
@@ -335,10 +356,12 @@ class CanvasCredentials:
                 _fail("COURSE_UNKNOWN")
             if self._writer.query_one("SELECT 1 FROM canvas_courses WHERE course_id = ?", (course["id"],)):
                 _fail("COURSE_ALREADY_LINKED")
+            bounds = term_range(meta.get("term_starts_on"), meta.get("term_ends_on"))
             self._writer.insert(Owner.SETTINGS, Actor.UI_USER, "canvas_courses", {
                 "canvas_course_id": canvas_course_id, "course_id": int(course["id"]),
                 "name": str(meta.get("name", ""))[:200], "code": str(meta.get("code", ""))[:64],
-                "term_name": str(meta.get("term_name", ""))[:64], "linked_at": self._now()})
+                "term_name": str(meta.get("term_name", ""))[:64], "linked_at": self._now(),
+                **({"term_starts_on": bounds[0], "term_ends_on": bounds[1]} if bounds else {})})
 
 
 __all__ = [

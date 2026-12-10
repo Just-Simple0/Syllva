@@ -66,7 +66,17 @@ function renderReview(candidates) {
     if (Array.isArray(c.blockers) && c.blockers.length) {
       item.appendChild(el("small", " (" + c.blockers.join(", ") + ")"));
     }
-    if (c.state === "NEEDS_REVIEW") {
+    if (c.state === "NEEDS_REVIEW" && c.replaces_material_id) {
+      item.appendChild(el("p", "검증했던 자료 " + c.replaces_material_id + "의 새 원본입니다. 교체해도 이전 원본은 남습니다."));
+      const replace = el("button", "이 원본으로 교체", { type: "button" });
+      replace.addEventListener("click", async () => {
+        const result = await api("POST", "/api/library/" + encodeURIComponent(c.candidate_id) + "/canvas-replacement",
+          { material_id: c.replaces_material_id });
+        show(result.ok ? "새 원본으로 교체했습니다." : "교체하지 않았습니다: " + (result.data.message || result.data.error));
+        await refresh();
+      });
+      item.appendChild(replace);
+    } else if (c.state === "NEEDS_REVIEW") {
       const form = el("form");
       const course = el("input", null, { type: "text", placeholder: "과목 키" });
       course.value = c.suggested_course_key || "";
@@ -328,6 +338,14 @@ function renderBriefing(status) {
       const previous = course.previous_changes;
       card.appendChild(el("p", "이전에 확인된 변경 " + previous.count + "건: " + previous.since + " → " + previous.through));
       appendBriefingChanges(card, previous);
+    }
+    const archive = course.archive;
+    if (archive && archive.total) {
+      const pending = archive.total - archive.checked;
+      card.appendChild(el("p", "첨부 원본 보관 " + archive.saved + "/" + archive.total + "건"
+        + (archive.skipped ? " · 지원하지 않거나 제한됨 " + archive.skipped + "건" : "")
+        + (archive.failed ? " · 확인 실패 " + archive.failed + "건" : "")
+        + (pending > 0 ? " · 아직 확인하지 않음 " + pending + "건" : "")));
     }
     pane.appendChild(card);
   }

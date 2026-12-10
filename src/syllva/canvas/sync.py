@@ -1,8 +1,7 @@
 """The Canvas sync: collect each linked course and record it fail-closed (R3 plan §6.2, §6.3).
 
-Order per run: read the token (keychain) → the principal check (``users/self`` must still be
-the connected user) → per linked course: commit a ``canvas_collections`` row ``RUNNING``
-(the barrier; R3-3 also closes the recording calendar here) → collect → **only if the
+Order per run: commit RUNNING barriers for all linked courses → read the token (keychain) → the principal check (``users/self`` must still be
+the connected user) → collect → **only if the
 collection is COMPLETE**, one transaction writes ``canvas_items`` and the Canvas activities
 and finishes the row. INCOMPLETE/FAILED finish the row and write nothing else. A row still
 ``RUNNING`` at start-up is ``FAILED(INTERRUPTED)``.
@@ -24,6 +23,9 @@ from datetime import UTC, datetime, tzinfo
 from typing import Any, Protocol
 
 from syllva.canvas import http
+from syllva.canvas.archive import CanvasArchive
+from syllva.canvas.calendar import project
+from syllva.canvas.attachments import references
 from syllva.canvas.collect import KINDS, Fetch, Incomplete, collect_course
 from syllva.canvas.credential import CanvasToken, CredentialError
 from syllva.canvas.http import CanvasCheckError
@@ -61,7 +63,7 @@ def _now() -> str:
 class CanvasSync:
     def __init__(self, writer: StateWriter, credentials: Credentials, *, verify: Verify,
                  open_fetch: OpenFetch = live_fetch, now: Callable[[], str] = _now, tz: tzinfo | None = None,
-                 monotonic: Callable[[], float] = time.monotonic) -> None:
+                 monotonic: Callable[[], float] = time.monotonic, archive: CanvasArchive | None = None) -> None:
         self._writer = writer
         self._credentials = credentials
         self._verify = verify
@@ -69,6 +71,7 @@ class CanvasSync:
         self._now = now
         self._tz = tz
         self._monotonic = monotonic
+        self._archive = archive
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._last_error: str | None = None
@@ -125,7 +128,12 @@ class CanvasSync:
         for row in self._writer.query(
                 "SELECT k.canvas_course_id, k.name, c.course_key, "
                 "a.id AS attempt_id, a.status, a.reason, a.started_at, a.finished_at, a.items, "
-                "b.briefing_json, (SELECT briefing_json FROM canvas_collections "
+                "b.briefing_json, b.archive_expected, "
+                "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id) AS archive_checked, "
+                "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id AND status IN ('STORED','UNCHANGED')) AS archive_saved, "
+                "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id AND status = 'SKIPPED') AS archive_skipped, "
+                "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id AND status = 'FAILED') AS archive_failed, "
+                "(SELECT briefing_json FROM canvas_collections "
                 "WHERE canvas_course_id = k.canvas_course_id AND link_generation = k.generation "
                 "AND profile_generation = p.generation AND status = 'COMPLETE' AND id < b.id "
                 "AND json_extract(b.briefing_json, '$.count') = 0 AND json_extract(briefing_json, '$.count') > 0 "
@@ -139,7 +147,11 @@ class CanvasSync:
                 "WHERE canvas_course_id = k.canvas_course_id AND link_generation = k.generation "
                 "AND profile_generation = p.generation AND status = 'COMPLETE') ORDER BY k.canvas_course_id"):
             keys = ("status", "reason", "started_at", "finished_at", "items")
-            courses.append({"canvas_course_id": row["canvas_course_id"], "name": row["name"],
+            archive = None if row["archive_expected"] is None else {
+                "total": row["archive_expected"], "checked": row["archive_checked"], "saved": row["archive_saved"],
+                "skipped": row["archive_skipped"], "failed": row["archive_failed"],
+            }
+            courses.append({"canvas_course_id": row["canvas_course_id"], "name": row["name"], "archive": archive,
                             "course_key": row["course_key"],
                             "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None,
                             "briefing": json.loads(row["briefing_json"]) if row["briefing_json"] else None,
@@ -149,13 +161,16 @@ class CanvasSync:
     # -- one run -------------------------------------------------------------------------------
 
     def run(self) -> list[dict[str, Any]]:
-        links = [dict(r) for r in self._writer.query(
-            "SELECT k.canvas_course_id, k.course_id, c.course_key, c.code, "
-            "k.generation AS link_generation, p.generation AS profile_generation, "
-            "p.profile_id, p.user_id, p.origin FROM canvas_courses k "
-            "JOIN courses c ON c.id = k.course_id "
-            "JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' "
-            "ORDER BY k.canvas_course_id")]
+        # The committed RUNNING barrier closes every current calendar before token or provider I/O.
+        with self._writer.transaction():
+            links = [dict(r) for r in self._writer.query(
+                "SELECT k.canvas_course_id, k.course_id, c.course_key, c.code, "
+                "k.generation AS link_generation, p.generation AS profile_generation, "
+                "p.profile_id, p.user_id, p.origin, p.file_hosts FROM canvas_courses k "
+                "JOIN courses c ON c.id = k.course_id "
+                "JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' "
+                "ORDER BY k.canvas_course_id")]
+            barriers = [self._barrier(link) for link in links]
         self._last_error = None
         if not links:
             return []
@@ -163,8 +178,8 @@ class CanvasSync:
             token = self._credentials.token()
         except CredentialError as exc:
             self._last_error = exc.code
-            return [{"canvas_course_id": link["canvas_course_id"], "status": "FAILED", "reason": exc.code}
-                    for link in links]
+            return [self._finish_alone(row_id, "FAILED", exc.code, str(link["canvas_course_id"]))
+                    for link, row_id in zip(links, barriers, strict=True)]
         # The lookup could race with credential replacement; never send a token
         # obtained from a newer connection to the captured connection's origin.
         profile = links[0]
@@ -174,8 +189,7 @@ class CanvasSync:
         else:
             principal = self._principal(origin, token, str(profile["user_id"]))
         results = []
-        for link in links:
-            row_id = self._barrier(link)
+        for link, row_id in zip(links, barriers, strict=True):
             if principal is not None or not self._same_binding(link):
                 results.append(self._finish_alone(row_id, "FAILED", principal or "CONNECTION_CHANGED",
                                                   str(link["canvas_course_id"])))
@@ -243,21 +257,32 @@ class CanvasSync:
                 since = previous["finished_at"] if previous is not None else None
                 note, changes, total = self._apply(link, collected, compare=since is not None)
                 count = sum(len(rows) for rows in collected.values())
+                calendar_ready = project(self._writer, row_id, collected.get("MODULE_ITEM", []))
                 through = self._now()
                 self._finish(row_id, "COMPLETE", note, items=count, finished_at=through,
+                             archive_expected=len(references(collected)) if self._archive is not None else None,
+                             calendar_ready=calendar_ready,
                              briefing_json=json.dumps({"since": since, "through": through,
                                                         "count": total, "changes": changes},
                                                        ensure_ascii=False, separators=(",", ":")))
         except Exception as exc:  # noqa: BLE001 - the transaction rolled back: nothing of the run was written
             log_event("CANVAS_APPLY_ERROR", error=type(exc).__name__)
             return self._finish_alone(row_id, "FAILED", "APPLY_FAILED", cid)
+        if self._archive is not None:
+            try:
+                self._archive.archive(link, row_id, collected, token.reveal_token(),
+                                      current=lambda: self._same_binding(link), now=self._now)
+            except Exception as exc:  # noqa: BLE001 - metadata and its briefing have already committed
+                log_event("CANVAS_ARCHIVE_ERROR", error=type(exc).__name__)
         return {"canvas_course_id": cid, "status": "COMPLETE", "reason": note}
 
     def _finish(self, row_id: int, status: str, reason: str | None, *, items: int | None = None,
-                finished_at: str | None = None, briefing_json: str | None = None) -> None:
+                finished_at: str | None = None, briefing_json: str | None = None,
+                archive_expected: int | None = None, calendar_ready: bool = False) -> None:
         self._writer.update(Owner.SYSTEM, COLLECTOR, "canvas_collections", {"id": row_id},
                             {"status": status, "reason": reason, "finished_at": finished_at or self._now(),
-                             "items": items, "briefing_json": briefing_json})
+                             "items": items, "briefing_json": briefing_json, "archive_expected": archive_expected,
+                             "calendar_ready": int(calendar_ready)})
 
     def _finish_alone(self, row_id: int, status: str, reason: str, cid: str = "") -> dict[str, Any]:
         with self._writer.transaction():

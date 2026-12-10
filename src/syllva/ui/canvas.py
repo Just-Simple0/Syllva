@@ -111,9 +111,11 @@ class CanvasApi:
         return JSONResponse({"file_hosts": await run_in_threadpool(lambda: self.credentials.set_file_hosts(body["hosts"]))})
 
     def _discover(self) -> dict[str, Any]:
+        origin, profile, generation, token = self.credentials.read_connection()
+        found = self.client.discover(origin, token.reveal_token(), profile)
         status = self.credentials.status()
-        token = self.credentials.token()
-        found = self.client.discover(self.credentials.origin(), token.reveal_token(), str(status["profile_id"]))
+        if not self.credentials.same_connection(profile, generation):
+            raise CredentialError("CONNECTION_CHANGED")
         linked = {c["canvas_course_id"]: c["course_key"] for c in status.get("courses", [])}
         return {"courses": [
             {"canvas_course_id": c["course_id"], "name": c["name"], "code": c["code"], "term_name": c["term_name"],
@@ -134,10 +136,14 @@ class CanvasApi:
 
         def work() -> dict[str, Any]:
             meta: dict[str, str] = {}
-            if course_key is not None:  # the course must really be the user's (re-read from Canvas)
-                (meta,) = self.client.reread(self.credentials.origin(), self.credentials.token().reveal_token(),
-                                             [canvas_course_id])
-            self.credentials.link_course(canvas_course_id, course_key, meta)
+            expected = None
+            if course_key is not None:  # verify the same course on the captured Canvas connection
+                origin, profile, generation, token = self.credentials.read_connection()
+                found = self.client.reread(origin, token.reveal_token(), [canvas_course_id])
+                if len(found) != 1 or found[0].get("course_id") != canvas_course_id:
+                    raise CredentialError("COURSE_UNKNOWN")
+                meta, expected = found[0], (profile, generation)
+            self.credentials.link_course(canvas_course_id, course_key, meta, expected=expected)
             return self.credentials.status()
 
         return JSONResponse(await run_in_threadpool(work))
