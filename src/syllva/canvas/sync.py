@@ -31,7 +31,8 @@ from syllva.core.logging import log_event
 from syllva.state.v2.ownership import Actor, Owner
 from syllva.state.v2.writer import StateWriter
 
-AUTO_SYNC_AFTER_S = 6 * 3600
+MAX_BRIEFING_ITEMS = 30
+_BRIEFING_FIELDS = ("title", "module_name", "week", "item_type", "canvas_updated_at", "attachment_json")
 MAX_ACTIVITY_SEQUENCE = 99
 _CODE = re.compile(r"[A-Z][A-Z0-9]*")
 COLLECTOR = Actor.CANVAS_COLLECTOR
@@ -106,16 +107,11 @@ class CanvasSync:
             thread.join(timeout)
 
     def due_for_auto(self) -> bool:
-        """Linked courses exist and the last COMPLETE run is older than six hours (or missing)."""
+        """Opening the app triggers a single catch-up when a course is linked."""
 
-        rows = self._writer.query(
-            "SELECT (SELECT max(x.finished_at) FROM canvas_collections x "
-            "WHERE x.canvas_course_id = k.canvas_course_id AND x.status = 'COMPLETE' "
-            "AND x.profile_generation = p.generation AND x.link_generation = k.generation) AS last "
-            "FROM canvas_courses k JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET'")
-        now = datetime.fromisoformat(self._now())
-        return any(r["last"] is None or (now - datetime.fromisoformat(r["last"])).total_seconds() > AUTO_SYNC_AFTER_S
-                   for r in rows)
+        return bool(self._writer.query(
+            "SELECT 1 FROM canvas_courses k JOIN canvas_profile p "
+            "ON p.id = 1 AND p.token_state = 'SET' LIMIT 1"))
 
     def _background(self) -> None:
         try:
@@ -127,17 +123,27 @@ class CanvasSync:
         running = self.running
         courses = []
         for row in self._writer.query(
-                "SELECT k.canvas_course_id, k.name, c.course_key, x.id AS attempt_id, "
-                "x.status, x.reason, x.started_at, x.finished_at, x.items FROM canvas_courses k "
+                "SELECT k.canvas_course_id, k.name, c.course_key, "
+                "a.id AS attempt_id, a.status, a.reason, a.started_at, a.finished_at, a.items, "
+                "b.briefing_json, (SELECT briefing_json FROM canvas_collections "
+                "WHERE canvas_course_id = k.canvas_course_id AND link_generation = k.generation "
+                "AND profile_generation = p.generation AND status = 'COMPLETE' AND id < b.id "
+                "AND json_extract(b.briefing_json, '$.count') = 0 AND json_extract(briefing_json, '$.count') > 0 "
+                "ORDER BY id DESC LIMIT 1) AS previous_changes_json FROM canvas_courses k "
                 "JOIN courses c ON c.id = k.course_id "
                 "JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' "
-                "LEFT JOIN canvas_collections x ON x.id = (SELECT max(id) FROM canvas_collections "
+                "LEFT JOIN canvas_collections a ON a.id = (SELECT max(id) FROM canvas_collections "
                 "WHERE canvas_course_id = k.canvas_course_id AND link_generation = k.generation "
-                "AND profile_generation = p.generation) ORDER BY k.canvas_course_id"):
+                "AND profile_generation = p.generation) "
+                "LEFT JOIN canvas_collections b ON b.id = (SELECT max(id) FROM canvas_collections "
+                "WHERE canvas_course_id = k.canvas_course_id AND link_generation = k.generation "
+                "AND profile_generation = p.generation AND status = 'COMPLETE') ORDER BY k.canvas_course_id"):
             keys = ("status", "reason", "started_at", "finished_at", "items")
             courses.append({"canvas_course_id": row["canvas_course_id"], "name": row["name"],
                             "course_key": row["course_key"],
-                            "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None})
+                            "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None,
+                            "briefing": json.loads(row["briefing_json"]) if row["briefing_json"] else None,
+                            "previous_changes": json.loads(row["previous_changes_json"]) if row["previous_changes_json"] else None})
         return {"running": running, "error": self._last_error, "courses": courses}
 
     # -- one run -------------------------------------------------------------------------------
@@ -229,17 +235,29 @@ class CanvasSync:
             with self._writer.transaction():
                 if not self._same_binding(link):
                     return self._finish_alone(row_id, "FAILED", "CONNECTION_CHANGED", cid)
-                note = self._apply(link, collected)
+                previous = self._writer.query_one(
+                    "SELECT finished_at FROM canvas_collections WHERE canvas_course_id = ? "
+                    "AND profile_generation = ? AND link_generation = ? AND status = 'COMPLETE' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (cid, link["profile_generation"], link["link_generation"]))
+                since = previous["finished_at"] if previous is not None else None
+                note, changes, total = self._apply(link, collected, compare=since is not None)
                 count = sum(len(rows) for rows in collected.values())
-                self._finish(row_id, "COMPLETE", note, items=count)
+                through = self._now()
+                self._finish(row_id, "COMPLETE", note, items=count, finished_at=through,
+                             briefing_json=json.dumps({"since": since, "through": through,
+                                                        "count": total, "changes": changes},
+                                                       ensure_ascii=False, separators=(",", ":")))
         except Exception as exc:  # noqa: BLE001 - the transaction rolled back: nothing of the run was written
             log_event("CANVAS_APPLY_ERROR", error=type(exc).__name__)
             return self._finish_alone(row_id, "FAILED", "APPLY_FAILED", cid)
         return {"canvas_course_id": cid, "status": "COMPLETE", "reason": note}
 
-    def _finish(self, row_id: int, status: str, reason: str | None, *, items: int | None = None) -> None:
+    def _finish(self, row_id: int, status: str, reason: str | None, *, items: int | None = None,
+                finished_at: str | None = None, briefing_json: str | None = None) -> None:
         self._writer.update(Owner.SYSTEM, COLLECTOR, "canvas_collections", {"id": row_id},
-                            {"status": status, "reason": reason, "finished_at": self._now(), "items": items})
+                            {"status": status, "reason": reason, "finished_at": finished_at or self._now(),
+                             "items": items, "briefing_json": briefing_json})
 
     def _finish_alone(self, row_id: int, status: str, reason: str, cid: str = "") -> dict[str, Any]:
         with self._writer.transaction():
@@ -257,9 +275,23 @@ class CanvasSync:
             return value.isoformat(timespec="seconds")
         return value.astimezone(self._tz).isoformat(timespec="seconds")
 
-    def _apply(self, link: Mapping[str, Any], collected: Mapping[str, list[dict[str, Any]]]) -> str | None:
+    def _apply(self, link: Mapping[str, Any], collected: Mapping[str, list[dict[str, Any]]], *,
+               compare: bool) -> tuple[str | None, list[dict[str, Any]], int]:
         cid, now = str(link["canvas_course_id"]), self._now()
         profile_id = str(link["profile_id"])
+        changes: list[dict[str, Any]] = []
+        total = 0
+
+        def record(kind: str, mode: str, row: Mapping[str, Any], old: Mapping[str, Any] | None) -> None:
+            nonlocal total
+            if not compare:
+                return
+            total += 1
+            if len(changes) < MAX_BRIEFING_ITEMS:
+                changes.append({"kind": kind, "change": mode, "title": row["title"],
+                                "item_type": row["item_type"], "due_at": row["due_at"],
+                                "previous_due_at": old["due_at"] if old is not None else None})
+
         for kind in KINDS:
             existing = {r["resource_id"]: dict(r) for r in self._writer.query(
                 "SELECT * FROM canvas_items WHERE canvas_profile_id = ? AND canvas_course_id = ? AND kind = ?",
@@ -274,6 +306,14 @@ class CanvasSync:
                           "active": 1, "last_seen_at": now}
                 old = existing.get(row["resource_id"])
                 if old is None:
+                    record(kind, "NEW", values, None)
+                elif not old["active"]:
+                    record(kind, "RETURNED", values, old)
+                elif not self._same_due(old["due_at"], values["due_at"]):
+                    record(kind, "DUE_CHANGED", values, old)
+                elif any(old[key] != values[key] for key in _BRIEFING_FIELDS):
+                    record(kind, "UPDATED", values, old)
+                if old is None:
                     self._writer.insert(Owner.SOURCE, COLLECTOR, "canvas_items", {
                         "canvas_profile_id": profile_id, "canvas_course_id": cid, "kind": kind, "resource_id": row["resource_id"],
                         "first_seen_at": now, **values})
@@ -281,9 +321,17 @@ class CanvasSync:
                     self._writer.update(Owner.SOURCE, COLLECTOR, "canvas_items", {"id": old["id"]}, values)
             for resource_id, old in existing.items():
                 if resource_id not in seen and old["active"]:
+                    record(kind, "NO_LONGER_LISTED", old, old)
                     self._writer.update(Owner.SOURCE, COLLECTOR, "canvas_items", {"id": old["id"]},
                                         {"active": 0, "last_seen_at": now})
-        return self._activities(link, collected.get("ASSIGNMENT", []), now)
+        note = self._activities(link, collected.get("ASSIGNMENT", []), now)
+        return note, changes, total
+
+    @staticmethod
+    def _same_due(left: str | None, right: str | None) -> bool:
+        if left is None or right is None:
+            return left == right
+        return datetime.fromisoformat(left) == datetime.fromisoformat(right)
 
     def _activities(self, link: Mapping[str, Any], assignments: list[dict[str, Any]], now: str) -> str | None:
         note: str | None = None
@@ -321,4 +369,4 @@ class CanvasSync:
         return f"{prefix}{number:02d}" if number <= MAX_ACTIVITY_SEQUENCE else None
 
 
-__all__ = ["AUTO_SYNC_AFTER_S", "CanvasSync", "live_fetch"]
+__all__ = ["CanvasSync", "live_fetch"]

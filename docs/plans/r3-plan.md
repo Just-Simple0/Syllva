@@ -115,7 +115,7 @@ v2에서 비밀은 Canvas 토큰 하나뿐이다(설계 §8). 비밀이 아닌 C
   - 활동 마감을 바꾸지 않는다.
   - 녹음 달력을 닫는다(투영 전 상태 유지, 자동 확정 차단).
 - **실행**
-  - 사용자의 "지금 동기화" 버튼, 그리고 앱 시작 후 마지막 완결 수집이 6시간 넘었을 때 1회.
+  - 사용자의 "지금 동기화" 버튼, 앱 시작 시 1회, 그리고 열린 웹뷰가 온라인으로 복귀할 때 수집한다. 상세 범위는 [복귀 브리핑](canvas-return-briefing.md)을 참조한다.
   - 한 번에 하나만 돈다(`CanvasSync` 스레드 + 잠금). 쓰기는 기존 Writer로 한다.
 - **LTI 강의자료(KNU)는 수집하지 않는다.** UI에 "직접 업로드" 안내를 둔다(§12).
 
@@ -273,7 +273,8 @@ v2에서 비밀은 Canvas 토큰 하나뿐이다(설계 §8). 비밀이 아닌 C
 | `004_canvas_profile.sql` | R3-1 | `canvas_profile`, `canvas_courses` |
 | `005_canvas_collect.sql` | R3-2 | `canvas_collections`, `canvas_items`, `activities` 열 추가, `activities_no_delete` |
 | `006_canvas_collection_scope.sql` | R3-2 | 프로필·연결 세대와 수집·과제의 출처 범위 |
-| 다음 연속 번호의 `canvas_files_calendar.sql` | R3-3 | `canvas_files`, `recording_calendar` |
+| `007_canvas_return_briefing.sql` | R3-2 후속 | `canvas_collections` 요약 열 |
+| `008_canvas_files_calendar.sql` | R3-3 예정 | `canvas_files`, `recording_calendar` |
 
 **쓰기 권한**
 

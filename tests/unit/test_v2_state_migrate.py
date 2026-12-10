@@ -141,7 +141,7 @@ def test_canvas_scope_migration_preserves_but_does_not_attribute_005_history(
         )
     monkeypatch.setattr(migrate, "bundled_migrations", bundled)
     with open_database(data) as db:
-        assert db.applied_migrations == [6] and db.backup_path is not None
+        assert db.applied_migrations == [6, 7] and db.backup_path is not None
         conn = db.connection
         assert tuple(conn.execute("SELECT id,canvas_profile_id,title FROM canvas_items").fetchone()) == (
             7, "", "Legacy item",
@@ -152,8 +152,41 @@ def test_canvas_scope_migration_preserves_but_does_not_attribute_005_history(
         assert tuple(conn.execute("SELECT gate_id,used_by FROM human_gate_uses").fetchone()) == (
             9, "activities:NET-A01",
         )
-        assert tuple(conn.execute("SELECT id,profile_generation,link_generation FROM canvas_collections").fetchone()) == (
-            10, None, None,
+        assert tuple(conn.execute("SELECT id,profile_generation,link_generation,briefing_json FROM canvas_collections").fetchone()) == (
+            10, None, None, None,
         )
         assert len(conn.execute("SELECT generation FROM canvas_profile").fetchone()[0]) == 32
         assert len(conn.execute("SELECT generation FROM canvas_courses").fetchone()[0]) == 32
+
+
+def test_old_draft_006_briefing_database_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = layout(tmp_path / "old-draft")
+    bundled = migrate.bundled_migrations
+    # Exact historic Draft schema. Never reuse its version or relabel its checksum.
+    old_sql = """-- A bounded metadata summary, written atomically with a COMPLETE collection.
+-- NULL means no briefing (including collections from before this migration).
+-- Identifies the active Canvas profile and course mapping at attempt creation.
+ALTER TABLE canvas_collections ADD COLUMN briefing_scope TEXT;
+ALTER TABLE canvas_collections ADD COLUMN briefing_json TEXT
+  CHECK (briefing_json IS NULL OR
+    (status = 'COMPLETE' AND briefing_scope IS NOT NULL AND json_valid(briefing_json)
+     AND json_type(briefing_json) = 'object'));
+"""
+    old = migrate.Migration(6, "006_canvas_return_briefing.sql", old_sql)
+    assert old.checksum == "6061c27c80eb39f0b3b8f3f135298945d094c599f60883a5f929ae4c68c39439"
+    monkeypatch.setattr(migrate, "bundled_migrations", lambda: [*bundled()[:5], old])
+    with open_database(data) as db:
+        assert db.applied_migrations == [1, 2, 3, 4, 5, 6]
+        db.connection.execute(
+            "INSERT INTO canvas_collections(id,canvas_course_id,started_at,finished_at,status,items,briefing_scope,briefing_json) "
+            "VALUES (9,'1234','t','t','COMPLETE',0,'old','{}')",
+        )
+    monkeypatch.setattr(migrate, "bundled_migrations", bundled)
+    with pytest.raises(migrate.MigrationChecksumMismatch, match="006_canvas_collection_scope"):
+        open_database(data)
+    with sqlite3.connect(data.db_path) as conn:
+        assert conn.execute("SELECT version,checksum FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone() == (
+            6, old.checksum,
+        )
+        assert conn.execute("SELECT briefing_scope,briefing_json FROM canvas_collections WHERE id=9").fetchone() == ("old", "{}")
+        assert "profile_generation" not in {r[1] for r in conn.execute("PRAGMA table_info(canvas_collections)")}

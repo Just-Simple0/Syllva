@@ -298,7 +298,7 @@ def collect_course(fetch: Fetch, canvas_course_id: str, *, origin: str = "https:
         out["ASSIGNMENT"].append(row)
     for raw in listing(f"/api/v1/announcements?context_codes[]=course_{course}&per_page={PER_PAGE}"):
         row = _row(raw, "title")
-        row["canvas_updated_at"] = _stamp(raw.get("posted_at") or raw.get("updated_at"))
+        row["canvas_updated_at"] = _stamp(raw.get("updated_at") or raw.get("posted_at"))
         row["attachments"] = _attachments(raw.get("attachments"))
         out["ANNOUNCEMENT"].append(row)
     total = 0

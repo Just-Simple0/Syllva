@@ -34,13 +34,13 @@ ALLOWED_TAGS = {"html", "head", "body", "meta", "title", "link", "main", "p", "h
                 "button", "span", "div", "form", "label", "input", "select", "option", "pre", "small", "nav", "header"}
 
 
-def _run() -> dict[str, object]:
+def _run(*args: str) -> dict[str, object]:
     node = shutil.which("node")
     if node is None or not (ROOT / "tests" / "ui" / "node_modules" / "jsdom").is_dir():
         if os.environ.get("CI"):
             pytest.fail("C-18 must run in CI: node and tests/ui/node_modules (npm ci --prefix tests/ui) are required")
         pytest.skip("node + jsdom not installed (npm ci --prefix tests/ui)")
-    out = subprocess.run([node, str(HARNESS), str(STATIC), json.dumps(PAYLOADS)], capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
+    out = subprocess.run([node, str(HARNESS), str(STATIC), json.dumps(PAYLOADS), *args], capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert out.returncode == 0, out.stderr
     result: dict[str, object] = json.loads(out.stdout)
     return result
@@ -69,6 +69,33 @@ def test_hostile_strings_are_visible_as_text() -> None:
     assert PAYLOADS[0] + " · " + PAYLOADS[1] + " · " + PAYLOADS[2] in text  # discovered Canvas courses
     assert PAYLOADS[4] + " · " + PAYLOADS[0] in text  # activities (R3-2)
     assert "동기화할 수 없습니다: " + PAYLOADS[6] in text  # sync status
+
+
+def test_reconnect_refreshes_briefing_once_and_renders_titles_as_text() -> None:
+    result = _run()
+    requests = result["syncRequests"]
+    assert isinstance(requests, list) and len(requests) == 1 and requests[0]
+    assert "마감 변경 · 과제 · briefing: " + PAYLOADS[0] in str(result["briefing"])
+    assert "최근 확인 미완료" in str(result["briefing"])
+
+
+
+@pytest.mark.parametrize(("scenario", "count"), [("prior-complete", 1), ("prior-failed", 2), ("prior-mixed", 1)])
+def test_reconnect_retries_only_if_all_courses_lack_a_complete_sync(scenario: str, count: int) -> None:
+    result = _run(scenario)
+    requests = result["syncRequests"]
+    assert isinstance(requests, list) and len(requests) == count
+
+
+
+def test_sequential_successful_reconnect_keeps_the_last_changes_visible() -> None:
+    result = _run("success-empty")
+    assert result["syncRequests"] == ["c", "c"]
+    briefing = str(result["briefing"])
+    assert "확인한 Canvas 목록에 변경이 없습니다." in briefing
+    assert "이전에 확인된 변경 1건" in briefing
+    assert "마감 변경 · 과제 · briefing: " + PAYLOADS[0] in briefing
+    assert result["xss"] == []
 
 
 def test_the_bootstrap_token_is_removed_from_the_address() -> None:
