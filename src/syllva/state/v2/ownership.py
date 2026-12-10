@@ -144,7 +144,7 @@ ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = 
         frozenset({"draft_id", "gate_id", "question_json", "created_at"}), frozenset(),
     ),
     (Actor.UI_USER, "practice_attempts"): (
-        frozenset({"attempt_id", "set_id", "session_digest", "retry_of", "started_at"}),
+        frozenset({"attempt_id", "set_id", "window_digest", "session_digest", "retry_of", "started_at"}),
         frozenset({"submitted_at", "selected_choice", "outcome"}),
     ),
     (Actor.UI_USER, "exam_scope_drafts"): (
