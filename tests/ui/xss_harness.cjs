@@ -61,6 +61,9 @@ routes["GET /api/study/exams"] = { exams, courses: [{ course_key: "NET", name: p
 routes["GET /api/study/exams/materials"] = { materials: [{ material_id: "NET-M01", title: p(1), kind: "LECTURE", source_version: 1 }] };
 const syncRequests = [];
 const reconnectScenario = process.argv[4];
+if (process.argv[5]) {
+  routes["GET /api/canvas/status"].inbox = JSON.parse(process.argv[5]);
+}
 const nativeExam = [];
 const examBegins = [];
 if (reconnectScenario === "exam-native") {
@@ -205,5 +208,6 @@ setTimeout(async () => {
   process.stdout.write(JSON.stringify({
     tags: [...tags].sort(), attrs, text: doc.body.textContent, xss: window.__xss, hash: window.location.hash,
     briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study, preview, exam,
+    inbox: doc.querySelector('[aria-label="Canvas 받은편지함"]')?.textContent || null,
   }));
 }, 100);

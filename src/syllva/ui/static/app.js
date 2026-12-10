@@ -969,6 +969,37 @@ function renderBriefing(status) {
     }
     pane.appendChild(card);
   }
+  if (status.inbox) appendInboxBriefing(pane, status.inbox);
+}
+
+function appendInboxBriefing(pane, inbox) {
+  const card = el("section");
+  card.setAttribute("aria-label", "Canvas 받은편지함");
+  card.appendChild(el("h3", "Canvas 받은편지함"));
+  card.appendChild(el("p", "계정 전체의 보관되지 않은 Canvas 대화만 확인합니다. 새로 받은 메시지나 읽지 않은 메시지 수가 아니며 LearningX는 포함하지 않습니다."));
+  const line = (text) => card.appendChild(el("p", text));
+  const stamp = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(v);
+  const valid = (scan) => scan && stamp(scan.through) && (scan.since === null || stamp(scan.since))
+    && Number.isSafeInteger(scan.changed_threads) && scan.changed_threads >= 0;
+  const last = valid(inbox.last_complete) ? inbox.last_complete : null;
+  const prior = valid(inbox.previous_changes) && inbox.previous_changes.since
+    && inbox.previous_changes.changed_threads > 0 ? inbox.previous_changes : null;
+  if (inbox.state === "CHECKING") line("받은편지함을 확인하는 중입니다.");
+  else if (inbox.state === "INCOMPLETE") line("최근 받은편지함 확인을 완료하지 못했습니다.");
+  else if (inbox.state !== "COMPLETE") line("아직 받은편지함을 확인하지 않았습니다.");
+  if (!last && (inbox.state === "CHECKING" || inbox.state === "INCOMPLETE" || inbox.state === "COMPLETE")) {
+    line("비교할 수 있는 완료 기록이 없습니다.");
+  } else if (last) {
+    const interval = last.since ? last.since + " → " + last.through : last.through;
+    if (!last.since) line("받은편지함 첫 확인 기준을 저장했습니다: " + interval);
+    else if (last.changed_threads > 0) line("완료된 확인에서 변경된 대화 " + last.changed_threads + "건: " + interval);
+    else if (inbox.state === "COMPLETE") line("완료된 확인 범위에서 변경된 대화가 없습니다: " + interval);
+    else line("마지막 완료 확인: " + interval);
+  }
+  if (prior && (!last || last.changed_threads === 0)) {
+    line("이전에 확인된 변경 대화 " + prior.changed_threads + "건: " + prior.since + " → " + prior.through);
+  }
+  pane.appendChild(card);
 }
 
 function appendBriefingChanges(card, briefing) {

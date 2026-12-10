@@ -147,3 +147,26 @@ def test_exam_native_dialog_only_receives_a_nonce() -> None:
                                     "params": {"exam_id": "NET-E01", "material_ids": ["NET-M01"]}}]
     assert state["nativeExam"] == [{"command": "confirm_gate", "args": {"nonceId": "synthetic-native-exam"}}]
     assert "확정된 시험 범위" in state["confirmed"]
+
+
+@pytest.mark.parametrize("state", ["baseline", "incomplete", "quiet", "checking", "malformed"])
+def test_account_inbox_distinguishes_baseline_incomplete_and_quiet(state: str) -> None:
+    before, after = "2026-12-01T00:00:00Z", "2026-12-01T01:00:00Z"
+    quiet = {"since": before, "through": after, "changed_threads": 0}
+    prior = {**quiet, "changed_threads": 2}
+    fake = {
+        "baseline": ("COMPLETE", {**quiet, "since": None}, None),
+        "incomplete": ("INCOMPLETE", quiet, prior),
+        "quiet": ("COMPLETE", quiet, prior),
+        "checking": ("CHECKING", None, None),
+        "malformed": ("COMPLETE", {**quiet, "through": PAYLOADS[0]}, None),
+    }[state]
+    r = _run("", json.dumps({"state": fake[0], "last_complete": fake[1],
+                             "previous_changes": fake[2], "subject": "DO_NOT_RENDER_SUBJECT"}))
+    card = str(r["inbox"])
+    assert "Canvas 받은편지함" in card and "LearningX는 포함하지 않습니다" in card
+    assert "DO_NOT_RENDER_SUBJECT" not in card and PAYLOADS[0] not in card
+    assert ("첫 확인 기준" in card) is (state == "baseline")
+    assert ("변경된 대화가 없습니다" in card) is (state == "quiet")
+    assert ("이전에 확인된 변경 대화 2건" in card) is (state in {"quiet", "incomplete"})
+    assert ("완료하지 못했습니다" in card) is (state == "incomplete")

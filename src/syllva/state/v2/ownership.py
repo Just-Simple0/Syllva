@@ -56,6 +56,7 @@ TABLE_OWNERS: dict[str, Owner] = {
     "canvas_courses": Owner.SETTINGS,
     "canvas_items": Owner.SOURCE,  # what Canvas showed (a mirror; no AI output or citation points at it)
     "canvas_collections": Owner.SYSTEM,
+    "canvas_inbox_baselines": Owner.SYSTEM,
     "canvas_files": Owner.SYSTEM,
     "recording_calendar": Owner.SYSTEM,
     "canvas_revision_acceptances": Owner.CATALOG,
@@ -87,6 +88,7 @@ IMMUTABLE_COLUMNS: dict[str, frozenset[str]] = {
     "canvas_profile": frozenset({"profile_id", "origin", "user_id", "generation"}),
     "canvas_courses": frozenset({"canvas_course_id", "course_id", "generation", "term_starts_on", "term_ends_on"}),
     "canvas_items": frozenset({"canvas_profile_id", "canvas_course_id", "kind", "resource_id", "first_seen_at"}),
+    "canvas_inbox_baselines": frozenset({"profile_id", "generation"}),
     "canvas_collections": frozenset({"canvas_course_id", "started_at", "profile_generation", "link_generation"}),
 }
 
@@ -119,7 +121,7 @@ ALLOWED: dict[Owner, frozenset[Actor]] = {
 
 # An actor limited to some tables (whatever the owner matrix allows).
 ACTOR_TABLES: dict[Actor, frozenset[str]] = {
-    Actor.CANVAS_COLLECTOR: frozenset({"canvas_items", "canvas_collections", "activities",
+    Actor.CANVAS_COLLECTOR: frozenset({"canvas_items", "canvas_collections", "canvas_inbox_baselines", "activities",
                                        "canvas_profile", "canvas_courses", "canvas_files", "recording_calendar", "intake_candidates"}),
 }
 # A table only some actors may write (whatever the owner matrix allows).
@@ -130,6 +132,7 @@ TABLE_WRITERS: dict[str, frozenset[Actor]] = {
     "practice_attempts": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
     "canvas_items": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_collections": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
+    "canvas_inbox_baselines": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_files": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "recording_calendar": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_revision_acceptances": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
@@ -151,6 +154,10 @@ ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = 
     (Actor.UI_USER, "session_coverage"): (
         frozenset({"session_id", "material_id", "source_version_id", "unit", "first_at", "last_at", "created_at"}),
         frozenset({"revoked_at"}),
+    ),
+    (Actor.CANVAS_COLLECTOR, "canvas_inbox_baselines"): (
+        frozenset({"profile_id", "generation", "state"}),
+        frozenset({"state", "snapshot_json", "last_complete_json", "previous_changes_json"}),
     ),
     (Actor.CANVAS_COLLECTOR, "activities"): (
         frozenset({"activity_id", "course_id", "title", "due_at", "created_at", "origin", "canvas_assignment_id",
