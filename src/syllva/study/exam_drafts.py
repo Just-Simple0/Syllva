@@ -86,7 +86,8 @@ class ExamDrafts:
         )
         return [dict(r) for r in rows]
 
-    def _parts(self, blob: str, material_id: str, unit: str) -> set[tuple[int, int, int]]:
+    def verified_chunk_index(self, blob: str) -> list[dict[str, Any]]:
+        """Read only a bounded local index with the expected exact SHA."""
         try:
             with self.blobs.open(blob) as handle:
                 raw = handle.read(MAX_SOURCE_INDEX_BYTES + 1)
@@ -95,8 +96,17 @@ class ExamDrafts:
             index = json.loads(raw)
             if not isinstance(index, dict) or index.get("schema") != CHUNKS_SCHEMA or not isinstance(index.get("chunks"), list):
                 raise ValueError("invalid source index")
+            chunks = index["chunks"]
+            if not all(isinstance(chunk, dict) for chunk in chunks):
+                raise ValueError("invalid source index")
+            return chunks
+        except (BlobError, OSError, ValueError, TypeError, RecursionError, SyllvaError):
+            raise ExamDraftRefused("local source ranges are unavailable") from None
+
+    def _parts(self, blob: str, material_id: str, unit: str) -> set[tuple[int, int, int]]:
+        try:
             spans = set()
-            for chunk in index["chunks"]:
+            for chunk in self.verified_chunk_index(blob):
                 locator = parse_locator(chunk["locator"])
                 part = chunk.get("part", 1)
                 if locator.entity_id != material_id or type(part) is not int or part < 1:
@@ -105,11 +115,16 @@ class ExamDrafts:
                 if not isinstance(content, str) or not content.strip():
                     continue
                 if isinstance(locator, PageLocator) and unit == "PAGE":
-                    spans.add((locator.start_page, locator.end_page, part))
+                    span = (locator.start_page, locator.end_page, part)
                 elif isinstance(locator, TimeLocator) and unit == "SECOND":
-                    spans.add((locator.start_seconds, locator.end_seconds, part))
+                    span = (locator.start_seconds, locator.end_seconds, part)
+                else:
+                    continue
+                if span in spans:
+                    raise ValueError("duplicated chunk identity")
+                spans.add(span)
             return spans
-        except (BlobError, OSError, ValueError, KeyError, TypeError, RecursionError, SyllvaError):
+        except (ValueError, KeyError, TypeError, SyllvaError):
             raise ExamDraftRefused("local source ranges are unavailable") from None
 
     def _pin(self, course: str, ranges: Any, *, check_spans: bool = True) -> list[dict[str, Any]]:

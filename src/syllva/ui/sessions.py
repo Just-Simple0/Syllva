@@ -17,6 +17,8 @@ import hmac
 import secrets
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 BOOTSTRAP_TTL_S = 60.0
@@ -106,6 +108,14 @@ class SessionStore:
         with self._lock:
             session = self._sessions.get(_key(session_id))
             return session is not None and time.monotonic() - session.last_used <= IDLE_TTL_S
+
+    @contextmanager
+    def write_lease(self, session_id: str) -> Iterator[bool]:
+        """Serialize a short final write/commit with session replacement or revocation."""
+
+        with self._lock:
+            session = self._sessions.get(_key(session_id))
+            yield session is not None and time.monotonic() - session.last_used <= IDLE_TTL_S
 
     def end_window(self, window_label: str) -> bool:
         """The Shell closed this window (stdio ``session.end``): its session ends now, not after 8 h idle."""

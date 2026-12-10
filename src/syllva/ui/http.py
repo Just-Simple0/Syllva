@@ -264,7 +264,7 @@ def create_app(
             Route("/api/session", session_show, methods=["GET"]),
             Route("/api/session", session_delete, methods=["DELETE"]),
             Route("/api/gate/begin", gate_begin, methods=["POST"]),
-            *(library.routes(current, mutation_ok) if library is not None else []),
+            *(library.routes(current, mutation_ok, session_alive=sessions.alive, session_lease=sessions.write_lease) if library is not None else []),
             *(transcription.routes(current, mutation_ok) if transcription is not None else []),
             *(canvas.routes(current, mutation_ok) if canvas is not None else []),
             Mount("/static", StaticFiles(directory=STATIC), name="static"),

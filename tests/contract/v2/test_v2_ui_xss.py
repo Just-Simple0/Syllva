@@ -31,7 +31,7 @@ PAYLOADS = [
     chr(0x202E) + chr(0) + "<b>bold</b>",  # bidi override + NUL
 ]
 ALLOWED_TAGS = {"html", "head", "body", "meta", "title", "link", "main", "p", "h1", "h2", "h3", "section", "ul", "li",
-                "button", "span", "div", "form", "label", "input", "select", "option", "pre", "small", "nav", "header"}
+                "button", "span", "div", "form", "label", "input", "select", "option", "pre", "small", "nav", "header", "textarea", "fieldset", "legend"}
 
 
 def _run(*args: str) -> dict[str, object]:
