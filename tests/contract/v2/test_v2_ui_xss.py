@@ -113,3 +113,14 @@ def test_refreshing_study_sessions_keeps_selection_and_hides_old_evidence() -> N
     result = _run("study-refresh")
     assert result["study"] == {"opened": True, "afterId": "NET-S01", "hidden": True, "evidence": ""}
     assert result["xss"] == []
+
+
+def test_study_preview_exact_selection_and_late_result() -> None:
+    state = _run("study-preview")["preview"]
+    assert isinstance(state, dict)
+    assert state["noHtml"] and state["cleared"]
+    assert state["text"] == PAYLOADS[0]
+    assert state["requests"] == [
+        {"context_id": "synthetic-study", "selections": [{"locator": "NET-M01:p1", "part": 1}]},
+        {"context_id": "synthetic-study", "selections": [{"locator": "NET-M01:p1", "part": 1}]},
+    ]

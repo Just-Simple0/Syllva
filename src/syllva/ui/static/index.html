@@ -60,6 +60,15 @@
         <button type="submit">이 범위를 진도로 확정</button>
       </form>
       <button id="study-evidence-open" type="button">확정 범위 원문 보기</button>
+      <div id="study-pick" hidden>
+        <h3>학습에 사용할 원문 선택</h3>
+        <p>확정한 차시 범위 안에서 필요한 원문만 골라 미리 봅니다. 어디에도 전송하지 않습니다.</p>
+        <p id="study-preview-warning"></p>
+        <ul id="study-pick-list"></ul>
+        <button id="study-preview" type="button" disabled>선택한 원문 미리보기</button>
+        <p id="study-preview-status" role="status"></p>
+        <ul id="study-preview-list"></ul>
+      </div>
       <ul id="study-ranges" aria-live="polite"></ul>
     </section>
     <section id="material-section" hidden><h2 id="material-title"></h2><p id="material-meta"></p>

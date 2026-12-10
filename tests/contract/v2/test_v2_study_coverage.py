@@ -119,3 +119,80 @@ def test_transcript_coverage_selects_only_wholly_contained_time_chunks(study):
     evidence = retrieval.get_study_context("NET-S01", caller_scope="ui").sources
     assert len(evidence) == 1 and "Covered explanation." in evidence[0].content
     assert str(evidence[0].locator) == f"{picked.material_id}:t00:01:00-00:01:59"
+
+
+def test_selected_preview_never_expands_scope_or_uses_an_old_revision(study, v2_db):
+    from starlette.testclient import TestClient
+
+    from syllva.ui.http import create_app
+    from syllva.ui.library import LibraryApi
+    from syllva.ui.sessions import SessionStore
+
+    intake, writer, _, m, other = study
+    link = writer.record("NET-S01", m, 1, "PAGE", 1, 2)
+    writer.record("NET-S02", m, 1, "PAGE", 3, 3)
+    writer.record("NET-S02", other, 1, "PAGE", 1, 1)
+
+    port, origin = 49154, "syllva://localhost"
+    sessions = SessionStore()
+    library = LibraryApi(v2_db, intake.blobs, intake, kick=lambda: None, upload_limit=intake.config.max_bytes)
+    app = create_app(sessions, port=port, allowed_origins=(origin,), library=library)
+    base = "/api/study/sessions/NET-S01"
+    url = f"http://127.0.0.1:{port}"
+
+    def login(label):
+        client = TestClient(app, base_url=url, headers={"Origin": origin})
+        csrf = client.post("/api/session", json={"bootstrap": sessions.issue_bootstrap(label)}).json()["csrf"]
+        client.headers["X-Syllva-CSRF"] = csrf
+        return client
+
+    main = login("main")
+    picked = main.get(base + "/context").json()
+    path = base + "/evidence-preview"
+    choice = {"locator": f"{m}:p2", "part": 1}
+    body = {"context_id": picked["context_id"], "selections": [choice]}
+    assert TestClient(app, base_url=url, headers={"Origin": origin}).post(path, json=body).status_code == 401
+    assert main.post(path, json=body, headers={"X-Syllva-CSRF": "wrong"}).status_code == 403
+    assert main.post(path, json=body, headers={"Origin": "https://foreign.invalid"}).status_code == 403
+    clean = main.post(path, json=body)
+    assert clean.status_code == 200 and clean.headers["cache-control"] == "no-store"
+    assert clean.json() == {"evidence": [{**choice, "parts": 1, "source_version": 1, "text": "Chapter 2 opening"}]}
+    assert "Chapter 1" not in clean.text and "Chapter 3" not in clean.text
+    assert login("notes").post(path, json=body).status_code == 403
+    assert main.post("/api/study/sessions/NET-S02/evidence-preview", json=body).status_code == 403
+    wide = main.get(f"/api/library/{m}/context").json()
+    assert main.post(path, json={**body, "context_id": wide["context_id"]}).status_code == 403
+    assert main.post(path, json={**body, "selections": [choice, {"locator": f"{m}:p3", "part": 1}]}).status_code == 403
+    assert main.post(path, json={**body, "selections": [choice, choice]}).status_code == 400
+    assert main.post(path, json={**body, "selections": [{**choice, "part": True}]}).status_code == 400
+    assert main.post(path, json={**body, "selections": []}).status_code == 400
+    assert writer.revoke("NET-S01", link)
+    assert main.post(path, json=body).status_code == 403
+    writer.record("NET-S01", m, 1, "PAGE", 2, 2)
+    old_context = main.get(base + "/context").json()["context_id"]
+    revision = intake.replace(m, io.BytesIO(make_pdf_bytes(["New page 1", "New page 2"])),
+                              display_name="Lec.1 fixture.pdf", mime_type="application/pdf")
+    assert intake.process(revision.candidate_id).state == "READY"
+    writer.record("NET-S01", m, 2, "PAGE", 2, 2)
+    assert main.post(path, json={**body, "context_id": old_context}).status_code == 403
+    current = main.get(base + "/context").json()
+    valid = main.post(path, json={**body, "context_id": current["context_id"]})
+    assert valid.json()["evidence"] == [{**choice, "parts": 1, "source_version": 2, "text": "New page 2"}]
+
+
+def test_preview_rechecks_coverage_after_its_last_read(study, monkeypatch):
+    _, writer, retrieval, m, _ = study
+    link = writer.record("NET-S01", m, 1, "PAGE", 1, 2)
+    original = retrieval.get_study_context("NET-S01", caller_scope="ui")
+    pick = ((f"{m}:p1", 1), (f"{m}:p2", 1))
+    read = retrieval.get_source_chunk
+
+    def invalidate_after_read(context, locator, *, caller_scope, part=1):
+        piece = read(context, locator, caller_scope=caller_scope, part=part)
+        if locator == pick[-1][0]:
+            assert writer.revoke("NET-S01", link)
+        return piece
+
+    monkeypatch.setattr(retrieval, "get_source_chunk", invalidate_after_read)
+    with pytest.raises(LocatorNotAuthorized, match="no longer current"):
+        retrieval.selected_study_evidence("NET-S01", original.context_id, pick, caller_scope="ui")

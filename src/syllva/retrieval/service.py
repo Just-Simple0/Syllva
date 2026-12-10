@@ -271,6 +271,27 @@ class RetrievalService:
             self._coverage_contexts[package.context_id] = (session_id, basis)
         return package
 
+    def selected_study_evidence(self, session_id: str, context_id: str, selections: tuple[tuple[str, int], ...],
+                                *, caller_scope: str) -> tuple[EvidenceItem, ...]:
+        """Resolve an exact user-selected subset of a current study package, locally only."""
+        self._require_scope(caller_scope)
+        if not 1 <= len(selections) <= min(12, self.budget.max_evidence_items) or len(set(selections)) != len(selections):
+            raise LocatorNotAuthorized("invalid study evidence selection")
+        with self._lock:
+            study = self._coverage_contexts.get(context_id)
+        if study is None or study[0] != session_id:
+            raise LocatorNotAuthorized("context was not issued for this study session")
+
+        items = tuple(self.get_source_chunk(context_id, locator, caller_scope=caller_scope, part=part)
+                      for locator, part in selections)
+        # Recheck coverage after all reads. Revoke/replacement during a multi-chunk
+        # preview must not return the prefix that was read before the change.
+        basis = tuple(int(r["id"]) for r in self._study_coverage(session_id))
+        if (basis != study[1] or any(str(item.locator) != locator for item, (locator, _) in zip(items, selections, strict=True))
+                or sum(len(item.content) for item in items) > min(self.budget.max_total_chars, 48000)):
+            raise LocatorNotAuthorized("study evidence selection is no longer current")
+        return items
+
     def get_material_windows(
         self, material_id: str, *, caller_scope: str, window_chars: int | None = None, max_windows: int = DEFAULT_MAX_WINDOWS
     ) -> ContextWindows:
