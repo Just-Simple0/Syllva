@@ -90,6 +90,29 @@
       </form>
       <button id="exam-confirm" type="button" hidden>저장한 시험 범위 확정</button>
     </section>
+    <section id="practice"><h2>학습실 · 객관식 연습</h2>
+      <p>확정한 시험의 범위에서 문제 하나를 직접 만듭니다. 답을 제출하기 전에는 정답과 해설이 표시되지 않습니다.</p>
+      <button id="practice-load" type="button">시험 목록 불러오기</button>
+      <label>시험 <select id="practice-exam" disabled></select></label>
+      <p id="practice-status" role="status"></p>
+      <form id="practice-author" hidden>
+        <label>문제 <textarea id="practice-question" maxlength="2000" required></textarea></label>
+        <label>보기 (한 줄에 하나, 2~8개) <textarea id="practice-options" required></textarea></label>
+        <label>정답 보기 번호 (1부터) <input id="practice-correct" type="number" min="1" max="8" step="1" required></label>
+        <label>해설 <textarea id="practice-explanation" maxlength="3000" required></textarea></label>
+        <label>근거 구간 <select id="practice-locator" required></select></label>
+        <p id="practice-locator-limit" hidden>근거 구간은 처음 120개만 표시됩니다.</p>
+        <button type="submit">문제 저장</button>
+      </form>
+      <button id="practice-start" type="button" hidden>새 시도 시작</button>
+      <form id="practice-attempt" hidden>
+        <fieldset><legend id="practice-prompt"></legend><div id="practice-choices"></div></fieldset>
+        <button id="practice-submit" type="submit">제출</button>
+      </form>
+      <div id="practice-feedback" aria-live="polite" hidden></div>
+      <h3 id="practice-history-heading" hidden>시도 기록</h3>
+      <ul id="practice-history"></ul>
+    </section>
     <section id="material-section" hidden><h2 id="material-title"></h2><p id="material-meta"></p>
       <div id="material-actions"></div><ul id="evidence-list"></ul></section>
   </main>

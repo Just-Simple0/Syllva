@@ -1068,6 +1068,247 @@ function bindCanvas() {
   });
 }
 
+function bindPractice() {
+  const get = (id) => document.getElementById("practice-" + id);
+  const exam = get("exam"), status = get("status"), author = get("author"), locator = get("locator");
+  const startButton = get("start"), attemptForm = get("attempt"), choices = get("choices");
+  const feedback = get("feedback"), history = get("history");
+  let turn = 0, examListTurn = 0, activeExam = "", snapshot = null, attemptId = null, busy = false;
+
+  function show(text) { status.textContent = text; }
+  function base() { return "/api/study/practice/" + encodeURIComponent(activeExam); }
+  function attemptPath(id) { return base() + "/attempts/" + encodeURIComponent(id); }
+  function isCurrent(expected) { return expected === turn; }
+
+  function option(label, value) {
+    const node = el("option", label);
+    node.value = value;
+    return node;
+  }
+
+  function clearFeedback() {
+    clear(feedback);
+    feedback.hidden = true;
+  }
+
+  function clearAttempt() {
+    attemptId = null;
+    attemptForm.hidden = true;
+    get("prompt").textContent = "";
+    clear(choices);
+  }
+
+  function locatorLabel(item) {
+    return item.material_id + " · " + item.start + "–" + item.end
+      + (item.unit === "SECOND" ? "초" : "쪽") + " · 조각 " + item.part;
+  }
+
+  function outcomeLabel(outcome) {
+    return { CORRECT: "정답", WRONG: "오답", UNANSWERED: "미응답", PENDING: "제출 전" }[outcome] || "제출 전";
+  }
+
+  function renderFeedback(result) {
+    clearFeedback();
+    feedback.appendChild(el("p", outcomeLabel(result.outcome)));
+    if (result.feedback) {
+      const details = result.feedback;
+      feedback.appendChild(el("p", "정답: " + (details.correct_choice + 1) + "번"));
+      feedback.appendChild(el("p", details.explanation));
+      if (result.outcome === "WRONG" && typeof details.evidence === "string" && details.evidence) {
+        if (details.locator) feedback.appendChild(el("p", "근거: " + locatorLabel(details.locator)));
+        feedback.appendChild(el("pre", details.evidence));
+      }
+    }
+    feedback.hidden = false;
+  }
+
+  function renderSnapshot() {
+    author.hidden = !snapshot?.current || snapshot.authored || !snapshot.locators.length;
+    startButton.hidden = !snapshot?.current || !snapshot.authored;
+    get("history-heading").hidden = !snapshot?.attempts.length;
+    get("locator-limit").hidden = author.hidden || !snapshot.locators_truncated;
+    clear(locator);
+    locator.appendChild(option("근거 구간 선택", ""));
+    if (!author.hidden) {
+      for (const [index, item] of snapshot.locators.entries()) {
+        locator.appendChild(option(locatorLabel(item), String(index)));
+      }
+    } else {
+      author.reset();
+    }
+    clear(history);
+    for (const [index, row] of (snapshot?.attempts || []).entries()) {
+      const item = el("li", (index + 1) + ". " + outcomeLabel(row.outcome)
+        + (row.retry_of ? " · 재시도" : "") + " · 범위 " + row.revision + "차");
+      if (["WRONG", "CORRECT", "UNANSWERED"].includes(row.outcome)) {
+        const review = el("button", " 결과 보기", { type: "button" });
+        review.addEventListener("click", () => reviewAttempt(row.attempt_id));
+        item.appendChild(review);
+        if (snapshot.current && snapshot.authored && row.revision === snapshot.revision) {
+          const retry = el("button", " 재시도", { type: "button" });
+          retry.addEventListener("click", () => startAttempt(row.attempt_id));
+          item.appendChild(retry);
+        }
+      }
+      history.appendChild(item);
+    }
+  }
+
+  async function readSnapshot(expected) {
+    const result = await api("GET", base());
+    if (!isCurrent(expected)) return;
+    if (!result.ok) throw new Error("practice unavailable");
+    snapshot = result.data;
+    renderSnapshot();
+    if (!snapshot.current) show("현재 확정된 범위가 없습니다. 이전 시도 기록은 볼 수 있습니다.");
+    else if (!snapshot.authored && !snapshot.locators.length) show("선택할 수 있는 근거 구간이 없습니다.");
+  }
+
+  async function selectExam() {
+    const expected = ++turn;
+    activeExam = exam.value;
+    busy = false;
+    snapshot = null;
+    author.reset();
+    clearAttempt();
+    clearFeedback();
+    renderSnapshot();
+    show("");
+    if (!activeExam) return;
+    try {
+      await readSnapshot(expected);
+    } catch {
+      if (isCurrent(expected)) show("연습 정보를 불러올 수 없습니다.");
+    }
+  }
+
+  async function run(action) {
+    if (busy || !activeExam || !snapshot) return;
+    const expected = turn;
+    busy = true;
+    show("");
+    try {
+      await action(expected);
+    } catch {
+      if (isCurrent(expected)) show("요청을 완료하지 못했습니다. 확정 범위와 시도 기록을 다시 불러오세요.");
+    } finally {
+      if (isCurrent(expected)) busy = false;
+    }
+  }
+
+  get("load").addEventListener("click", async () => {
+    const expectedList = ++examListTurn;
+    const expectedSelection = turn;
+    try {
+      const result = await api("GET", "/api/study/exams");
+      if (expectedList !== examListTurn || expectedSelection !== turn) return;
+      if (!result.ok) throw new Error("exams unavailable");
+      const rows = result.data.exams;
+      const existing = exam.value;
+      clear(exam);
+      exam.appendChild(option("시험 선택", ""));
+      const states = { CONFIRMED: "범위 확정", PROVISIONAL: "범위 미확정", STALE: "이전 범위" };
+      for (const row of rows) {
+        exam.appendChild(option(row.title + " · " + row.exam_id + " · " + (states[row.state] || "확인 필요"),
+          row.exam_id));
+      }
+      exam.disabled = rows.length === 0;
+      if (rows.some((row) => row.exam_id === existing)) exam.value = existing;
+      await selectExam();
+      if (!rows.length) show("등록한 시험이 없습니다.");
+    } catch {
+      if (expectedList === examListTurn && expectedSelection === turn) show("시험 목록을 불러올 수 없습니다.");
+    }
+  });
+  exam.addEventListener("change", selectExam);
+
+  author.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!snapshot?.current || snapshot.authored || author.hidden || attemptId) return;
+    const options = get("options").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const correct = get("correct").valueAsNumber - 1;
+    const selected = locator.value === "" ? null : snapshot.locators[Number(locator.value)];
+    const question = get("question").value.trim(), explanation = get("explanation").value.trim();
+    if (!question || !explanation || options.length < 2 || options.length > 8
+      || options.some((s) => s.length > 500) || new Set(options).size !== options.length
+      || !Number.isInteger(correct) || correct < 0 || correct >= options.length || !selected) {
+      show("문제, 서로 다른 보기 2~8개, 정답 번호, 해설, 근거 구간을 확인하세요.");
+      return;
+    }
+    void run(async (expected) => {
+      const result = await api("POST", base() + "/author", {
+        revision: snapshot.revision, question, choices: options, correct_choice: correct, explanation,
+        locator: { material_id: selected.material_id, unit: selected.unit, start: selected.start,
+          end: selected.end, part: selected.part },
+      });
+      if (!isCurrent(expected)) return;
+      if (!result.ok) throw new Error("author refused");
+      author.reset();
+      author.hidden = true;
+      await readSnapshot(expected);
+      if (isCurrent(expected) && snapshot.current) show("문제를 저장했습니다.");
+    });
+  });
+
+  function startAttempt(retryOf) {
+    if (!snapshot?.current || !snapshot.authored || attemptId) return;
+    void run(async (expected) => {
+      clearFeedback();
+      const result = await api("POST", base() + "/start", { revision: snapshot.revision, retry_of: retryOf });
+      if (!isCurrent(expected)) return;
+      if (!result.ok) throw new Error("start refused");
+      author.reset();
+      attemptId = result.data.attempt_id;
+      get("prompt").textContent = result.data.prompt.text;
+      clear(choices);
+      for (const [index, text] of result.data.prompt.choices.entries()) {
+        const label = el("label");
+        const input = el("input", null, { type: "radio" });
+        input.name = "practice-answer";
+        input.value = String(index);
+        label.append(input, el("span", text));
+        choices.appendChild(label);
+      }
+      const skip = el("label"), empty = el("input", null, { type: "radio" });
+      empty.name = "practice-answer";
+      empty.value = "";
+      empty.checked = true;
+      skip.append(empty, el("span", "응답하지 않음"));
+      choices.appendChild(skip);
+      attemptForm.hidden = false;
+    });
+  }
+  startButton.addEventListener("click", () => startAttempt(null));
+
+  attemptForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!attemptId) return;
+    const pick = choices.querySelector("input:checked")?.value;
+    void run(async (expected) => {
+      const result = await api("POST", attemptPath(attemptId) + "/submit",
+        { selected_choice: pick ? Number(pick) : null });
+      if (!isCurrent(expected)) return;
+      if (!result.ok) throw new Error("submit refused");
+      clearAttempt();
+      await readSnapshot(expected);
+      if (isCurrent(expected)) renderFeedback(snapshot.current
+        && snapshot.revision === result.data.revision ? result.data : { ...result.data, feedback: null });
+    });
+  });
+
+  function reviewAttempt(id) {
+    if (attemptId) return;
+    void run(async (expected) => {
+      clearFeedback();
+      const result = await api("GET", attemptPath(id));
+      if (!isCurrent(expected)) return;
+      if (!result.ok) throw new Error("attempt unavailable");
+      renderFeedback(snapshot.current && snapshot.revision === result.data.revision
+        ? result.data : { ...result.data, feedback: null });
+    });
+  }
+}
+
 async function start() {
   const hash = location.hash;
   // Clear the one-time token from the address bar and history before anything else.
@@ -1091,6 +1332,7 @@ async function start() {
   bindCanvas();
   bindStudy();
   bindExamDrafts();
+  bindPractice();
   await Promise.all([refresh(), loadCanvas(), pollCanvas()]);
 }
 

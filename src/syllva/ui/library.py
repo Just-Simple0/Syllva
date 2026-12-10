@@ -31,6 +31,7 @@ from syllva.ingestion.local import IngestError
 from syllva.intake.v2 import Candidate, IntakeError, LocalIntake
 from syllva.study.coverage import SessionCoverage
 from syllva.study.exam_drafts import ExamDrafts
+from syllva.study.practice_store import PracticeStore
 from syllva.library.blobs import BlobError, BlobStore
 from syllva.retrieval.service import EntityUnknown, LocatorNotAuthorized, RetrievalService
 from syllva.state.v2.database import Database
@@ -80,6 +81,7 @@ class LibraryApi:
         self.upload_limit = upload_limit
         self.coverage = SessionCoverage(db.writer())
         self.exam_drafts = ExamDrafts(db.writer(), blobs)
+        self.practice_store = PracticeStore(db.writer(), self.exam_drafts)
         self._service = RetrievalService(db.reader(), blobs, MemoryEphemeralStore())
         self._service_lock = threading.Lock()
 
@@ -111,6 +113,11 @@ class LibraryApi:
 
         return [
             Route("/api/library/items", guarded(self.items, mutate=False), methods=["GET"]),
+            Route("/api/study/practice/{key}", guarded(self.practice_summary, mutate=False), methods=["GET"]),
+            Route("/api/study/practice/{key}/author", guarded(self.practice_author, mutate=True), methods=["POST"]),
+            Route("/api/study/practice/{key}/start", guarded(self.practice_start, mutate=True), methods=["POST"]),
+            Route("/api/study/practice/{key}/attempts/{attempt}", guarded(self.practice_result, mutate=False), methods=["GET"]),
+            Route("/api/study/practice/{key}/attempts/{attempt}/submit", guarded(self.practice_submit, mutate=True), methods=["POST"]),
             Route("/api/study/exams", guarded(self.exams, mutate=False), methods=["GET"]),
             Route("/api/study/exams", guarded(self.propose_exam, mutate=True), methods=["POST"]),
             Route("/api/study/exams/materials", guarded(self.exam_materials, mutate=False), methods=["GET"]),
@@ -175,6 +182,40 @@ class LibraryApi:
             "material_id": request.path_params["key"], "context_id": package.context_id, "warnings": list(package.warnings),
             "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts, "text": i.content} for i in package.sources],
         })
+
+    async def practice_summary(self, request: Request, session: Any) -> Response:
+        return JSONResponse(await run_in_threadpool(self.practice_store.summary, request.path_params["key"]))
+
+    async def practice_author(self, request: Request, session: Any) -> Response:
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            return _error(400, "BAD_REQUEST")
+        await run_in_threadpool(self.practice_store.author, request.path_params["key"], body)
+        return JSONResponse({"ok": True}, status_code=201)
+
+    async def practice_start(self, request: Request, session: Any) -> Response:
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            return _error(400, "BAD_REQUEST")
+        return JSONResponse(await run_in_threadpool(
+            self.practice_store.start, request.path_params["key"], session.session_id, body,
+        ), status_code=201)
+
+    async def practice_result(self, request: Request, session: Any) -> Response:
+        return JSONResponse(await run_in_threadpool(
+            self.practice_store.result, request.path_params["key"], request.path_params["attempt"],
+        ))
+
+    async def practice_submit(self, request: Request, session: Any) -> Response:
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            return _error(400, "BAD_REQUEST")
+        return JSONResponse(await run_in_threadpool(
+            self.practice_store.submit, request.path_params["key"], request.path_params["attempt"], session.session_id, body,
+        ))
 
     async def exams(self, request: Request, session: Any) -> Response:
         rows, courses = await run_in_threadpool(lambda: (self.exam_drafts.list(), self.exam_drafts.courses()))

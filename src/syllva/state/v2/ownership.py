@@ -44,6 +44,8 @@ TABLE_OWNERS: dict[str, Owner] = {
     "activities": Owner.CATALOG,
     "exams": Owner.CATALOG,
     "exam_scope_drafts": Owner.CATALOG,
+    "practice_sets": Owner.CATALOG,
+    "practice_attempts": Owner.CATALOG,
     "intake_candidates": Owner.CATALOG,  # intake review queue (spec §11): ingester + the user's confirmation
     "blob_refs": Owner.SYSTEM,
     "jobs": Owner.SYSTEM,
@@ -124,6 +126,8 @@ ACTOR_TABLES: dict[Actor, frozenset[str]] = {
 TABLE_WRITERS: dict[str, frozenset[Actor]] = {
     "session_coverage": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
     "exam_scope_drafts": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
+    "practice_sets": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
+    "practice_attempts": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
     "canvas_items": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_collections": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_files": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
@@ -133,6 +137,13 @@ TABLE_WRITERS: dict[str, frozenset[Actor]] = {
 # Columns an actor may set on a table: (insert, update). The collector's activity updates
 # are further limited to origin='CANVAS' rows by StateWriter (R3 plan §6.2).
 ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = {
+    (Actor.UI_USER, "practice_sets"): (
+        frozenset({"draft_id", "gate_id", "question_json", "created_at"}), frozenset(),
+    ),
+    (Actor.UI_USER, "practice_attempts"): (
+        frozenset({"attempt_id", "set_id", "session_digest", "retry_of", "started_at"}),
+        frozenset({"submitted_at", "selected_choice", "outcome"}),
+    ),
     (Actor.UI_USER, "exam_scope_drafts"): (
         frozenset({"exam_row_id", "revision", "title", "notice_revision", "ranges_json", "basis_hash", "created_at"}),
         frozenset(),
