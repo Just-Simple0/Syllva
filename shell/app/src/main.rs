@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive_http;
+mod archive_menu;
 mod core;
 mod gate;
 mod relay;
@@ -10,6 +12,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use syllva_shell_proto::relay::Jar;
 use syllva_shell_proto::secret::ShellSecret;
+use tauri::menu::{Menu, MenuItem, Submenu};
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 pub fn bootstrap_url(token: &str) -> String {
@@ -48,7 +51,19 @@ fn main() {
     let relay_core = Arc::clone(&core);
     let window_jar = Arc::clone(&jar);
     let window_core = Arc::clone(&core);
+    let menu_secret = Arc::clone(&secret);
     let app = tauri::Builder::default()
+        .menu(|handle| {
+            let menu = Menu::default(handle)?;
+            let save = MenuItem::with_id(handle, archive_menu::ID, "보관 PDF 저장", true, None::<&str>)?;
+            menu.append(&Submenu::with_items(handle, "자료", true, &[&save])?)?;
+            Ok(menu)
+        })
+        .on_menu_event(move |app, event| {
+            if event.id() == archive_menu::ID {
+                archive_menu::start(app, port, &menu_secret, &jar);
+            }
+        })
         .manage(Arc::clone(&core))
         .manage(Arc::clone(&secret))
         .register_asynchronous_uri_scheme_protocol("syllva", move |ctx, request, responder| {

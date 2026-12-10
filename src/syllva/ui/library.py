@@ -20,9 +20,10 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import unquote
 
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from syllva.core.logging import log_event
@@ -37,6 +38,7 @@ from syllva.state.v2.ownership import Actor, Owner
 from syllva.study.coverage import SessionCoverage
 from syllva.study.exam_drafts import ExamDrafts
 from syllva.study.practice_store import PracticeStore
+from syllva.ui.archive_export import ArchiveExport, chunks
 
 CLASSIFY_KEYS = {"course_key", "kind", "role", "session_id", "new_session_held_on"}
 ROLES = {"PRIMARY", "SUPPORTING", "REFERENCE"}
@@ -84,6 +86,7 @@ class LibraryApi:
         self.coverage = SessionCoverage(db.writer())
         self.exam_drafts = ExamDrafts(db.writer(), blobs)
         self.practice_store = PracticeStore(db.writer(), self.exam_drafts)
+        self.archive_export = ArchiveExport(db.reader(), blobs)
         self._service = RetrievalService(db.reader(), blobs, MemoryEphemeralStore())
         self._service_lock = threading.Lock()
 
@@ -115,6 +118,9 @@ class LibraryApi:
             return endpoint
 
         return [
+            Route("/api/library/{key}/archived-pdf", guarded(self.archived_pdf_info, mutate=False), methods=["GET"]),
+            Route("/api/library/{key}/archived-pdf", guarded(self.archived_pdf_select, mutate=True), methods=["POST"]),
+            Route("/api/desktop/archived-pdf", guarded(self.archived_pdf_native, mutate=False), methods=["GET"]),
             Route("/api/library/items", guarded(self.items, mutate=False), methods=["GET"]),
             Route("/api/study/practice/{key}", guarded(self.practice_summary, mutate=False), methods=["GET"]),
             Route("/api/study/practice/{key}/author", guarded(
@@ -146,6 +152,54 @@ class LibraryApi:
         ]
 
     # -- reads -----------------------------------------------------------------------------
+
+    @staticmethod
+    def _desktop_main(request: Request) -> bool:
+        # Only the verified stdio relay sets this scope value.
+        label = request.scope.get("state", {}).get("syllva_window")
+        return isinstance(label, str) and label == "main"
+
+    async def archived_pdf_info(self, request: Request, session: Any) -> Response:
+        if not self._desktop_main(request):
+            return _error(404, "ARCHIVE_UNAVAILABLE")
+        original = await run_in_threadpool(self.archive_export.available, request.path_params["key"])
+        return JSONResponse({"archive": original.public() if original else None})
+
+    async def archived_pdf_select(self, request: Request, session: Any) -> Response:
+        if not self._desktop_main(request):
+            return _error(404, "ARCHIVE_UNAVAILABLE")
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            return _error(400, "BAD_REQUEST")
+        if not isinstance(body, dict) or set(body) != {"version"} or type(body["version"]) is not int:
+            return _error(400, "BAD_REQUEST")
+        selected = await run_in_threadpool(
+            self.archive_export.select, session.session_id, request.path_params["key"], body["version"],
+        )
+        return JSONResponse({"ok": True}) if selected else _error(409, "ARCHIVE_UNAVAILABLE")
+
+    async def archived_pdf_native(self, request: Request, session: Any) -> Response:
+        # The ordinary WebView relay strips this header; only the native menu
+        # sends it on its fixed, authenticated loopback request.
+        if (request.method != "GET" or not self._desktop_main(request)
+                or request.headers.getlist("x-syllva-native-archive") != ["1"]):
+            return _error(404, "ARCHIVE_UNAVAILABLE")
+        tickets = request.query_params.getlist("ticket")
+        if len(tickets) > 1 or (tickets and not tickets[0]):
+            return _error(400, "BAD_REQUEST")
+        selected = await run_in_threadpool(
+            self.archive_export.current, session.session_id, tickets[0] if tickets else None,
+        )
+        if selected is None:
+            return _error(409, "ARCHIVE_UNAVAILABLE")
+        if not tickets:
+            return JSONResponse(selected.original.native(selected.ticket))
+        handle = await run_in_threadpool(self.archive_export.open, selected.original)
+        if handle is None:
+            return _error(409, "ARCHIVE_UNAVAILABLE")
+        return StreamingResponse(chunks(handle, selected.original.size), media_type="application/pdf",
+                                 background=BackgroundTask(handle.close))
 
     async def items(self, request: Request, session: Any) -> Response:
         rows = await run_in_threadpool(self._items)
