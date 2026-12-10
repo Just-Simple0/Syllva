@@ -1136,7 +1136,8 @@ function bindPractice() {
   const startButton = get("start"), attemptForm = get("attempt"), choices = get("choices");
   const feedback = get("feedback"), history = get("history");
   let turn = 0, examListTurn = 0, activeExam = "", snapshot = null, attemptId = null, busy = false;
-  let submissionUnknown = false;
+  let submissionUnknown = false, retainedInput = null;
+  const authorFields = ["question", "options", "correct", "explanation"];
 
   function show(text) { status.textContent = text; }
   function base() { return "/api/study/practice/" + encodeURIComponent(activeExam); }
@@ -1247,6 +1248,41 @@ function bindPractice() {
     attemptForm.hidden = false;
   }
 
+  function retainPracticeInput() {
+    if (!snapshot?.current) return;  // A second suspension must not overwrite a retained form.
+    retainedInput = {
+      exam: activeExam,
+      revision: snapshot.revision,
+      attempt: attemptId === null ? null : {
+        id: attemptId, choice: choices.querySelector("input:checked")?.value,
+      },
+      authoring: author.hidden ? null : {
+        fields: authorFields.map((key) => get(key).value),
+        locator: locator.value === "" ? null : snapshot.locators[Number(locator.value)],
+      },
+    };
+  }
+
+  function restorePracticeInput() {
+    const saved = retainedInput;
+    retainedInput = null;  // A completed scope read decides whether this local draft still applies.
+    if (!saved || saved.exam !== activeExam || !snapshot?.current || saved.revision !== snapshot.revision) return;
+    if (saved.attempt && saved.attempt.id === attemptId && snapshot.pending?.attempt_id === attemptId) {
+      for (const input of choices.querySelectorAll("input")) {
+        if (input.value === saved.attempt.choice) input.checked = true;
+      }
+    }
+    if (saved.authoring && !author.hidden) {
+      for (const [i, field] of authorFields.entries()) get(field).value = saved.authoring.fields[i];
+      const selected = saved.authoring.locator;
+      if (selected) {
+        const index = snapshot.locators.findIndex((item) => ["material_id", "unit", "start", "end", "part"]
+          .every((key) => item[key] === selected[key]));
+        if (index >= 0) locator.value = String(index);
+      }
+    }
+  }
+
   async function readSnapshot(expected, keepMissingPending = false) {
     if (practiceScopeMutations.has(activeExam)) {
       show("시험 범위를 저장하는 중입니다. 끝난 뒤 다시 확인하세요.");
@@ -1264,6 +1300,7 @@ function bindPractice() {
     if (snapshot.current && snapshot.pending) showAttempt(snapshot.pending);
     else if (!keepMissingPending) clearAttempt();
     renderSnapshot();
+    restorePracticeInput();
     if (!snapshot.current) show("현재 확정된 범위가 없습니다. 이전 시도 기록은 볼 수 있습니다.");
     else if (!snapshot.authored && !snapshot.locators.length) show("선택할 수 있는 근거 구간이 없습니다.");
   }
@@ -1288,6 +1325,7 @@ function bindPractice() {
 
   async function selectExam() {
     const expected = ++turn;
+    if (exam.value !== activeExam) retainedInput = null;
     activeExam = exam.value;
     busy = false;
     snapshot = null;
@@ -1310,6 +1348,7 @@ function bindPractice() {
       void selectExam();
       return;
     }
+    retainPracticeInput();
     ++turn;
     busy = false;
     snapshot = null;
