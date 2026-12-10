@@ -60,10 +60,10 @@ fn bad_lines_are_violations_not_skipped() {
 fn core_env_is_an_allowlist() {
     let vars = vec![
         ("PATH", "/bin"), ("Path", "C:\\"), ("HOME", "/h"), ("ANTHROPIC_API_KEY", "x"), ("SYLLVA_DATA_DIR", "/d"),
-        ("CANVAS_TOKEN", "t"), ("LANG", "ko_KR.UTF-8"),
+        ("CANVAS_TOKEN", "t"), ("LANG", "ko_KR.UTF-8"), ("SYLLVA_STT_MODEL_DIR", "/model"),
     ];
     let kept: Vec<String> = env::core_env(vars).into_iter().map(|(k, _)| k).collect();
-    assert_eq!(kept, vec!["PATH", "Path", "HOME", "SYLLVA_DATA_DIR", "LANG"]);
+    assert_eq!(kept, vec!["PATH", "Path", "HOME", "SYLLVA_DATA_DIR", "LANG", "SYLLVA_STT_MODEL_DIR"]);
 }
 
 #[test]

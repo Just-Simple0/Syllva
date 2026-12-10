@@ -1,0 +1,79 @@
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { JSDOM } = require("jsdom");
+const staticDir = process.argv[2];
+const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
+const dom = new JSDOM(html, { url: "http://syllva.localhost/", runScripts: "outside-only" });
+const w = dom.window;
+const originalTimeout = w.setTimeout.bind(w);
+w.setTimeout = (fn, delay) => originalTimeout(fn, delay === 1500 ? 8 : delay);
+const doc = w.document;
+const node = (id) => doc.getElementById("audio-" + id);
+const tick = () => new Promise((resolve) => setTimeout(resolve, 15));
+const preview = '[00:00:00] TCP <img src=x onerror="alert(1)">';
+const calls = [];
+let owned = false, deletes = 0, imports = 0, importReads = 0;
+const route = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+w.fetch = async (url, init) => {
+  calls.push([url, init]);
+  if (url === "/api/session") return route({ window_label: "main", csrf: "test-csrf" });
+  if (url === "/api/transcription") return route({ enabled: true, max_bytes: 4096, job_id: owned ? "synthetic" : null });
+  // Native relay reports HTTP 502, even when dispatch or reply delivery is uncertain.
+  if (url === "/api/transcription?language=ko") {
+    owned = true;
+    return route({ error: "CORE_UNREACHABLE" }, 502);
+  }
+  if (url === "/api/transcription/synthetic" && init.method === "DELETE") {
+    deletes += 1;
+    throw new Error("not dispatched");
+  }
+  if (url === "/api/transcription/synthetic" && imports) {
+    importReads += 1;
+    if (importReads === 1) return route({ state: "IMPORTING" });
+    owned = false;
+    return route({ error: "NOT_FOUND" }, 404);
+  }
+  if (url === "/api/transcription/synthetic") return route({ state: "READY", preview, truncated: true });
+  if (url === "/api/transcription/synthetic/import") {
+    imports += 1;
+    return route({ error: "CORE_UNREACHABLE" }, 502);
+  }
+  if (url === "/api/library/items") return route({ items: [] });
+  if (url === "/api/intake/candidates") return route({ candidates: [] });
+  return route({ error: "NOT_FOUND" }, 404);
+};
+w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
+(async () => {
+  try {
+    await tick();
+    assert.equal(node("form").hidden, false);
+    const file = new w.File([new w.Uint8Array([0, 1])], "synthetic.wav", { type: "audio/wav" });
+    Object.defineProperty(node("file"), "files", { value: [file] });
+    node("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    await tick();
+    assert.equal(node("preview").textContent, preview);
+    assert.equal(node("preview").querySelector("img"), null);
+    assert.match(node("preview-note").textContent, /앞부분/);
+    assert.equal(calls.filter(([url]) => url.endsWith("/import")).length, 0);
+    assert.equal(calls.find(([url]) => url === "/api/transcription?language=ko")[1].body, file);
+    node("discard").click();
+    await tick();
+    assert.equal(deletes, 1);
+    assert.equal(node("preview").textContent, preview);
+    assert.equal(node("preview-panel").hidden, false);
+    const readsBefore = calls.filter(([url]) => url === "/api/intake/candidates").length;
+    node("import").click();
+    await tick();
+    await tick();
+    assert.equal(imports, 1);
+    assert.equal(importReads, 2);
+    assert.ok(calls.filter(([url]) => url === "/api/intake/candidates").length > readsBefore);
+    assert.equal(node("preview-panel").hidden, true);
+    assert.equal(node("run").disabled, false);
+    assert.match(node("status").textContent, /확인 목록/);
+  } finally {
+    dom.window.close();
+  }
+})().catch((error) => { console.error(error); process.exitCode = 1; });

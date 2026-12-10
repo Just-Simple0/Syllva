@@ -13,6 +13,22 @@
     <section id="upload-section"><h2>자료 추가</h2>
       <form id="upload-form"><input id="upload-file" type="file"><input id="upload-course" type="text" placeholder="과목 키(선택)">
         <button type="submit">추가</button></form></section>
+    <section id="audio-section"><h2>녹음 파일 전사</h2>
+      <p>기존 WAV 파일만 사용합니다. 16 kHz, 16비트, 모노 PCM, 최대 90분. 새로 녹음하지 않습니다.</p>
+      <p id="audio-status" role="status">전사 설정을 확인하는 중…</p>
+      <form id="audio-form" hidden>
+        <label>WAV 파일 <input id="audio-file" type="file" accept=".wav,audio/wav" required></label>
+        <label>언어 <select id="audio-language"><option value="ko">한국어</option><option value="auto">자동 감지</option><option value="en">영어</option></select></label>
+        <button id="audio-run" type="submit">로컬 전사</button>
+      </form>
+      <div id="audio-preview-panel" hidden>
+        <h3>전사 초안 미리보기</h3>
+        <p id="audio-preview-note"></p>
+        <pre id="audio-preview"></pre>
+        <button id="audio-import" type="button">전사문 가져오기</button>
+      </div>
+      <button id="audio-discard" type="button" hidden>초안 버리기</button>
+    </section>
     <section id="review-section"><h2>확인 필요</h2><ul id="review-list"></ul></section>
     <section id="library-section"><h2>라이브러리</h2><ul id="library-list"></ul></section>
     <section id="canvas-section"><h2>Canvas 연결</h2><p id="canvas-status"></p>
