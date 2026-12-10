@@ -79,7 +79,7 @@ class LibraryApi:
         self.kick = kick
         self.upload_limit = upload_limit
         self.coverage = SessionCoverage(db.writer())
-        self.exam_drafts = ExamDrafts(db.writer())
+        self.exam_drafts = ExamDrafts(db.writer(), blobs)
         self._service = RetrievalService(db.reader(), blobs, MemoryEphemeralStore())
         self._service_lock = threading.Lock()
 

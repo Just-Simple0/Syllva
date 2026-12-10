@@ -593,7 +593,7 @@ def test_main_006_upgrade_reuses_scope_as_briefing_baseline(tmp_path: Path, monk
                   (gate_id,))
     monkeypatch.setattr(migrate, "bundled_migrations", bundled)
     with open_database(data) as db:
-        assert db.applied_migrations == [7, 8, 9, 10, 11, 12] and db.backup_path is not None
+        assert db.applied_migrations == [m.version for m in bundled()[6:]] and db.backup_path is not None
         sync = make_sync(db, Canvas({A: ([assignment(1, name="Revised"), assignment(2)], None)}))
         assert sync.status()["courses"][0]["briefing"] is None
         assert sync.run()[0]["status"] == "COMPLETE"

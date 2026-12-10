@@ -214,10 +214,12 @@ def test_exam_draft_revision_is_explicit_and_never_confirms_scope(study, v2_db):
     sessions = SessionStore()
     library = LibraryApi(v2_db, intake.blobs, intake, kick=lambda: None, upload_limit=intake.config.max_bytes)
     app = create_app(sessions, port=port, allowed_origins=(origin,), library=library)
+    # Repo supports distinct course keys and uppercase codes used for entity ids.
+    v2_db.connection.execute("UPDATE courses SET course_key='net-2026' WHERE course_key='NET'")
     base = "/api/study/exams"
     client = TestClient(app, base_url=f"http://127.0.0.1:{port}", headers={"Origin": origin})
     pick = {"material_id": chapter, "source_version": 1, "unit": "PAGE", "start": 2, "end": 3}
-    proposal = {"exam_id": None, "expected_revision": 0, "course_key": "NET", "title": "중간고사",
+    proposal = {"exam_id": None, "expected_revision": 0, "course_key": "net-2026", "title": "중간고사",
                 "notice_revision": "공지 1차", "ranges": [pick]}
     assert client.get(base).status_code == 401
     assert client.post(base, json=proposal).status_code == 401
@@ -225,11 +227,12 @@ def test_exam_draft_revision_is_explicit_and_never_confirms_scope(study, v2_db):
     assert client.post(base, json=proposal).status_code == 403
     client.headers["X-Syllva-CSRF"] = csrf
     assert client.get(base).json()["exams"] == []  # confirmed lectures are not exams
-    assert [x["material_id"] for x in client.get(base + "/materials", params={"course": "NET"}).json()["materials"]] == [chapter, chapter3]
+    assert [x["material_id"] for x in client.get(base + "/materials", params={"course": "net-2026"}).json()["materials"]] == [chapter, chapter3]
     assert client.post(base, json={**proposal, "scope_confirmed": True}).status_code == 409
     assert client.post(base, json={**proposal, "course_key": "ALG"}).status_code == 409
     assert client.post(base, json={**proposal, "ranges": [{**pick, "source_version": 2}]}).status_code == 409
     assert client.post(base, json={**proposal, "ranges": [pick, pick]}).status_code == 409
+    assert client.post(base, json={**proposal, "ranges": [{**pick, "end": 900000}]}).status_code == 409
     saved = client.post(base, json=proposal)
     assert saved.status_code == 201
     exam = saved.json()["exam_id"]
