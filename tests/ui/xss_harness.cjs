@@ -55,6 +55,10 @@ routes["GET /api/study/sessions/NET-S01/context"] = { context_id: "synthetic-stu
 const previewRequests = [];
 let resolveLate;
 
+const examRequests = [];
+const exams = [];
+routes["GET /api/study/exams"] = { exams, courses: [{ course_key: "NET", name: p(0) }] };
+routes["GET /api/study/exams/materials"] = { materials: [{ material_id: "NET-M01", title: p(1), kind: "LECTURE", source_version: 1 }] };
 const syncRequests = [];
 const reconnectScenario = process.argv[4];
 window.fetch = async (url, init) => {
@@ -71,6 +75,12 @@ window.fetch = async (url, init) => {
     return { ok: true, status: 200, json: async () => ({ evidence: [
       { locator: "NET-M01:p1", part: 1, parts: 1, source_version: 1, text: p(0) }
     ] }) };
+  }
+  if (key === "POST /api/study/exams") {
+    const request = JSON.parse(init.body);
+    examRequests.push(request);
+    exams.splice(0, 1, { ...request, exam_id: "NET-E01", revision: examRequests.length, state: "PROVISIONAL" });
+    return { ok: true, status: 201, json: async () => ({ exam_id: "NET-E01", revision: examRequests.length, state: "PROVISIONAL" }) };
   }
   let body = routes[key];
   if (key === "GET /api/canvas/status" && reconnectScenario === "success-empty") {
@@ -147,6 +157,27 @@ setTimeout(async () => {
     preview = { text, noHtml, requests: previewRequests,
       cleared: doc.getElementById("study-pick").hidden && list.textContent === "" };
   }
+  let exam = null;
+  if (reconnectScenario === "exam-draft") {
+    const examNode = (id) => doc.getElementById("exam-" + id);
+    const pause = () => new Promise((r) => setTimeout(r, 25));
+    examNode("load").click();
+    await pause();
+    const before = examNode("save").disabled;
+    examNode("title").value = p(0);
+    examNode("notice").value = "synthetic notice 1";
+    examNode("first").value = "2";
+    examNode("last").value = "3";
+    examNode("add").click();
+    examNode("form").dispatchEvent(new window.Event("submit", { cancelable: true }));
+    await pause();
+    const after = examNode("status").textContent;
+    examNode("notice").value = "synthetic notice 2";
+    examNode("form").dispatchEvent(new window.Event("submit", { cancelable: true }));
+    await pause();
+    exam = { before, after, examRequests, active: examNode("revise").value,
+      noHtml: examNode("form").querySelector("img, script") === null };
+  }
   const tags = new Set([...doc.querySelectorAll("*")].map((e) => e.tagName.toLowerCase()));
   const attrs = [];
   for (const el of doc.querySelectorAll("*")) {
@@ -154,6 +185,6 @@ setTimeout(async () => {
   }
   process.stdout.write(JSON.stringify({
     tags: [...tags].sort(), attrs, text: doc.body.textContent, xss: window.__xss, hash: window.location.hash,
-    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study, preview,
+    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study, preview, exam,
   }));
 }, 100);

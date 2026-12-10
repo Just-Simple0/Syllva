@@ -387,6 +387,139 @@ function bindStudy() {
   });
 }
 
+function bindExamDrafts() {
+  const get = (id) => document.getElementById("exam-" + id);
+  const form = get("form"), course = get("course"), material = get("material"), revise = get("revise");
+  const list = get("ranges"), save = get("save"), status = get("status");
+  const title = get("title"), notice = get("notice"), first = get("first"), last = get("last");
+  let drafts = [], selectedRanges = [], materials = [], materialTurn = 0, busy = false;
+
+  function renderRanges() {
+    clear(list);
+    for (const [index, range] of selectedRanges.entries()) {
+      const li = el("li", range.material_id + " v" + range.source_version + " · " + range.start + "–" + range.end
+        + (range.unit === "SECOND" ? "초" : "쪽"));
+      const remove = el("button", "빼기", { type: "button" });
+      remove.addEventListener("click", () => {
+        selectedRanges.splice(index, 1);
+        renderRanges();
+      });
+      li.appendChild(remove);
+      list.appendChild(li);
+    }
+    save.disabled = busy || !selectedRanges.length;
+  }
+  function units() {
+    const transcribed = materials[material.selectedIndex]?.kind === "TRANSCRIPT";
+    get("unit").textContent = transcribed ? "초 단위" : "페이지 번호";
+    first.min = last.min = transcribed ? "0" : "1";
+    return transcribed ? "SECOND" : "PAGE";
+  }
+  async function loadMaterials() {
+    const expected = course.value, turn = ++materialTurn;
+    materials = [];
+    clear(material);
+    get("add").disabled = true;
+    if (!expected) return;
+    try {
+      const result = await api("GET", "/api/study/exams/materials?course=" + encodeURIComponent(expected));
+      if (turn !== materialTurn || course.value !== expected) return;
+      if (!result.ok) throw new Error("materials unavailable");
+      materials = result.data.materials;
+      for (const m of materials) material.appendChild(el("option", m.title + " · " + m.material_id + " v" + m.source_version));
+      get("add").disabled = !materials.length;
+      units();
+      if (result.data.truncated) status.textContent = "자료는 첫 250건만 표시합니다.";
+    } catch {
+      if (turn === materialTurn) status.textContent = "과목 자료를 불러오지 못했습니다.";
+    }
+  }
+  async function changeExam() {
+    const selected = drafts.find((x) => x.exam_id === revise.value);
+    course.disabled = Boolean(selected);
+    title.value = selected?.title || "";
+    notice.value = selected?.notice_revision || "";
+    selectedRanges = selected ? [...selected.ranges] : [];
+    if (selected) course.value = selected.course_key;
+    status.textContent = selected?.state === "STALE" ? "이전 버전의 자료가 있습니다. 해당 범위를 빼고 현재 자료를 직접 선택하세요."
+      : "아직 확정하지 않은 시험 범위입니다.";
+    renderRanges();
+    await loadMaterials();
+  }
+  async function load(focus) {
+    try {
+      const result = await api("GET", "/api/study/exams");
+      if (!result.ok) throw new Error("exams unavailable");
+      drafts = result.data.exams;
+      clear(revise);
+      clear(course);
+      revise.appendChild(el("option", "새 시험 초안"));
+      revise.options[0].value = "";
+      for (const e of drafts) {
+        const option = el("option", e.title + " · " + e.exam_id + " · " + e.revision + "차" + (e.state === "STALE" ? " · 이전 자료" : ""));
+        option.value = e.exam_id;
+        revise.appendChild(option);
+      }
+      for (const c of result.data.courses) {
+        const option = el("option", c.name + " · " + c.course_key);
+        option.value = c.course_key;
+        course.appendChild(option);
+      }
+      if (typeof focus === "string" && drafts.some((e) => e.exam_id === focus)) revise.value = focus;
+      form.hidden = !course.options.length;
+      await changeExam();
+      if (result.data.truncated) status.textContent = "최근 초안 50건과 처음 250개 과목만 표시합니다.";
+    } catch {
+      status.textContent = "시험 초안을 불러오지 못했습니다.";
+    }
+  }
+  course.addEventListener("change", () => { selectedRanges = []; renderRanges(); return loadMaterials(); });
+  material.addEventListener("change", units);
+  revise.addEventListener("change", changeExam);
+  get("load").addEventListener("click", () => { if (!busy) void load(); });
+  get("add").addEventListener("click", () => {
+    const selected = materials[material.selectedIndex], unit = units();
+    const start = first.valueAsNumber, end = last.valueAsNumber;
+    if (!selected || !Number.isInteger(start) || !Number.isInteger(end) || start < Number(first.min) || start > end) {
+      status.textContent = "자료와 올바른 시작·끝 범위를 선택하세요.";
+      return;
+    }
+    if (selectedRanges.length >= 12 || selectedRanges.some((r) => (
+      r.material_id === selected.material_id && r.unit === unit && r.start === start && r.end === end
+    ))) {
+      status.textContent = "서로 다른 범위를 최대 12개까지 추가할 수 있습니다.";
+      return;
+    }
+    selectedRanges.push({ material_id: selected.material_id, source_version: selected.source_version, unit, start, end });
+    first.value = last.value = "";
+    renderRanges();
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (busy || !selectedRanges.length) return;
+    const selected = drafts.find((x) => x.exam_id === revise.value);
+    busy = true;
+    save.disabled = true;
+    try {
+      const result = await api("POST", "/api/study/exams", {
+        exam_id: selected?.exam_id || null, expected_revision: selected?.revision || 0,
+        course_key: course.value, title: title.value, notice_revision: notice.value, ranges: selectedRanges,
+      });
+      if (!result.ok) {
+        status.textContent = "초안을 저장하지 못했습니다. 자료 버전이나 초안을 다시 확인하세요.";
+        return;
+      }
+      await load(result.data.exam_id);
+      status.textContent = result.data.revision + "차 시험 범위 초안으로 저장했습니다. 아직 확정되지 않았습니다.";
+    } catch {
+      status.textContent = "초안 저장 결과를 받지 못했습니다. 목록을 다시 불러와 확인하세요.";
+    } finally {
+      busy = false;
+      renderRanges();
+    }
+  });
+}
+
 async function refresh() {
   const [library, review] = await Promise.all([api("GET", "/api/library/items"), api("GET", "/api/intake/candidates")]);
   if (library.ok) {
@@ -922,6 +1055,7 @@ async function start() {
   bindAudio();
   bindCanvas();
   bindStudy();
+  bindExamDrafts();
   await Promise.all([refresh(), loadCanvas(), pollCanvas()]);
 }
 
