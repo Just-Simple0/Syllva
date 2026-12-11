@@ -44,6 +44,8 @@ impl<'a> Destination<'a> {
             rustix::fs::Mode::empty(),
         )?
         .into();
+        #[cfg(unix)]
+        Self::require_private_directory(&dir)?;
         #[cfg(windows)]
         let dir = windows::open_directory(path)?;
         Ok(Self {
@@ -66,7 +68,7 @@ impl<'a> Destination<'a> {
             .into()
         };
         #[cfg(windows)]
-        let file = windows::create_stage(&self.path.join(&name))?;
+        let file = windows::create_stage(&self.dir, &name)?;
         #[cfg(not(any(unix, windows)))]
         let file = OpenOptions::new()
             .write(true)
@@ -80,6 +82,20 @@ impl<'a> Destination<'a> {
             #[cfg(windows)]
             published: false,
         })
+    }
+
+    #[cfg(unix)]
+    fn require_private_directory(dir: &File) -> io::Result<()> {
+        let meta = dir.metadata()?;
+        // Group-class write also covers writable entries granted by a POSIX ACL
+        // mask. A peer must not be able to move or replace a staging name.
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "choose a personal export folder",
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -99,6 +115,7 @@ impl<'a> Destination<'a> {
         #[cfg(unix)]
         {
             use rustix::fs::{linkat, AtFlags};
+            Self::require_private_directory(&self.dir)?;
             if !self.same_visible_directory()? {
                 return Err(invalid("archive destination directory changed"));
             }
@@ -335,34 +352,63 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn failed_publication_removes_the_staged_file_by_handle_after_rename() {
+    fn windows_stage_refuses_other_readers_writers_or_rename_and_cleans_up() {
         let folder = Sandbox::new();
         let destination = folder.0.join("lecture.pdf");
         let bytes = b"%PDF-test";
         let hash = hex(&Sha256::digest(bytes));
         let result = verify_and_save(&bytes[..], &destination, bytes.len() as u64, &hash, || {
-            let old = fs::read_dir(&folder.0)
+            let stage = fs::read_dir(&folder.0)
                 .unwrap()
                 .next()
                 .unwrap()
                 .unwrap()
                 .path();
-            fs::rename(&old, folder.0.join("moved-stage")).unwrap();
-            // Reuse the old path. Cleanup must leave this unrelated file alone.
-            fs::write(&old, b"unrelated").unwrap();
+            assert!(File::open(&stage).is_err());
+            assert!(fs::OpenOptions::new().write(true).open(&stage).is_err());
+            assert!(fs::rename(&stage, folder.0.join("moved-stage")).is_err());
             false
         });
         assert!(result.is_err());
-        assert!(!destination.exists());
-        assert!(!folder.0.join("moved-stage").exists());
-        let survivor = fs::read_dir(&folder.0)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        assert_eq!(fs::read(survivor).unwrap(), b"unrelated");
-        assert_eq!(folder.entries(), 1);
+        assert_eq!(folder.entries(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_parent_identity_refuses_a_different_directory() {
+        let root = Sandbox::new();
+        let first = root.0.join("first");
+        let other = root.0.join("other");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&other).unwrap();
+        let expected = windows::open_directory(&first).unwrap();
+        let actual = windows::open_directory(&other).unwrap();
+        let stage = windows::create_stage(&actual, ".syllva-test.partial").unwrap();
+        assert!(windows::stage_belongs_to(&stage, &actual).unwrap());
+        assert!(!windows::stage_belongs_to(&stage, &expected).unwrap());
+        assert_eq!(stage.metadata().unwrap().len(), 0);
+        windows::clean_stage(&stage);
+        drop(stage);
+        assert_eq!(fs::read_dir(other).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_writable_folder_never_receives_staged_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Sandbox::new();
+        fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o770)).unwrap();
+        let bytes = b"%PDF-test";
+        let hash = hex(&Sha256::digest(bytes));
+        let result = verify_and_save(
+            &bytes[..],
+            &folder.0.join("lecture.pdf"),
+            bytes.len() as u64,
+            &hash,
+            || panic!("must reject before transfer"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(folder.entries(), 0);
     }
 
     struct FailedRead;
