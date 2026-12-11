@@ -122,7 +122,7 @@ pub fn start(app: &AppHandle, port: u16, key: &Arc<ShellSecret>, jar: &Arc<Mutex
         let (text, level) = match result {
             Ok(Ok(SaveOutcome::Saved)) => ("보관 PDF를 저장했습니다.", MessageLevel::Info),
             Ok(Ok(SaveOutcome::DirectorySyncUnconfirmed)) => (
-                "PDF는 저장했지만 저장 위치의 디스크 동기화를 확인하지 못했습니다.",
+                "PDF 사본을 만들었지만 선택한 위치나 디스크 동기화를 확인하지 못했습니다.",
                 MessageLevel::Warning,
             ),
             Ok(Err(error)) => (error, MessageLevel::Warning),
