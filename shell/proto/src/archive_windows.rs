@@ -4,19 +4,15 @@ use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
     io,
-    mem::{offset_of, size_of_val, MaybeUninit},
+    mem::{offset_of, size_of, size_of_val, MaybeUninit},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
 };
-use windows_sys::Win32::{
-    Foundation::HANDLE,
-    Storage::FileSystem::{
-        FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
-        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE,
-        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TRAVERSE,
-    },
+use windows_sys::Win32::Storage::FileSystem::{
+    FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+    SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
 };
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -24,7 +20,7 @@ const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 pub(super) fn open_directory(path: &Path) -> io::Result<File> {
     let dir = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES | FILE_TRAVERSE | FILE_ADD_FILE)
-        .share_mode(SHARE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     if !dir.metadata()?.is_dir() {
@@ -59,43 +55,63 @@ pub(super) fn directory_id(dir: &File) -> io::Result<(u32, u32, u32)> {
     ))
 }
 
-#[repr(C)]
-struct Rename {
-    replace: u32, // FILE_RENAME_INFO's ReplaceIfExists/Flags union, all zeros.
-    root: HANDLE,
-    name_bytes: u32,
-    name: [u16; 256], // A single filename component, plus its terminator.
-}
-
-const _: () = assert!(offset_of!(Rename, name) == offset_of!(FILE_RENAME_INFO, FileName));
-
 pub(super) fn publish(file: &File, dir: &File, name: &OsStr) -> io::Result<()> {
-    let mut args = Rename {
-        replace: 0,
-        root: dir.as_raw_handle(),
-        name_bytes: 0,
-        name: [0; 256],
-    };
-    let mut count = 0;
-    for ch in name.encode_wide() {
-        if count == args.name.len() - 1 || [0, 58, 47, 92].contains(&ch) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid archive filename",
-            ));
-        }
-        args.name[count] = ch;
-        count += 1;
+    let mut path = vec![0u16; 32_768];
+    // SAFETY: dir is live and the buffer contains the declared number of u16s.
+    let written = unsafe {
+        GetFinalPathNameByHandleW(dir.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, 0)
+    } as usize;
+    if written == 0 {
+        return Err(io::Error::last_os_error());
     }
-    args.name_bytes = (count * 2) as u32;
-    // SAFETY: Rename has the verified Win32 C layout with an inline wide name;
-    // both handles are live and the initialized buffer outlives this sync call.
+    if written >= path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "archive destination path is too long",
+        ));
+    }
+    path.truncate(written);
+    if path.last() != Some(&92) {
+        path.push(92); // backslash
+    }
+    let leaf: Vec<u16> = name.encode_wide().collect();
+    if leaf.is_empty() || leaf.len() > 255 || leaf.iter().any(|c| [0, 58, 47, 92].contains(c)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid archive filename",
+        ));
+    }
+    path.extend(leaf);
+    if path.len() >= 32_768 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "archive destination path is too long",
+        ));
+    }
+
+    // The deployed Windows runner rejects a relative name with RootDirectory
+    // (ERROR_INVALID_PARAMETER). Use the absolute DOS path of the already-open
+    // directory, and keep RootDirectory and ReplaceIfExists zero.
+    let offset = offset_of!(FILE_RENAME_INFO, FileName);
+    let needed = size_of::<FILE_RENAME_INFO>().max(offset + (path.len() + 1) * 2);
+    let mut storage = vec![0usize; needed.div_ceil(size_of::<usize>())];
+    let lower = storage.as_mut_ptr();
+    // SAFETY: the initialized allocation is pointer-aligned for FILE_RENAME_INFO
+    // and large enough for its header plus the variable name and zero terminator.
+    // The live source handle and storage remain valid through the synchronous call.
     let ok = unsafe {
+        let args = lower.cast::<FILE_RENAME_INFO>();
+        (*args).FileNameLength = (path.len() * 2) as u32;
+        std::ptr::copy_nonoverlapping(
+            path.as_ptr(),
+            lower.cast::<u8>().add(offset).cast::<u16>(),
+            path.len(),
+        );
         SetFileInformationByHandle(
             file.as_raw_handle(),
             FileRenameInfo,
-            (&args as *const Rename).cast(),
-            size_of_val(&args) as u32,
+            lower.cast(),
+            needed as u32,
         )
     };
     if ok == 0 {
