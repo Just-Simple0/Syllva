@@ -74,14 +74,17 @@ impl<'a> Destination<'a> {
             .write(true)
             .create_new(true)
             .open(self.path.join(&name))?;
-        Ok(Pending {
+        let stage = Pending {
             destination: self,
             #[cfg(not(windows))]
             name,
             file,
             #[cfg(windows)]
             published: false,
-        })
+        };
+        #[cfg(target_os = "macos")]
+        require_no_extended_acl(&stage.file)?;
+        Ok(stage)
     }
 
     #[cfg(unix)]
@@ -95,6 +98,8 @@ impl<'a> Destination<'a> {
                 "choose a personal export folder",
             ));
         }
+        #[cfg(target_os = "macos")]
+        require_no_extended_acl(dir)?;
         Ok(())
     }
 
@@ -181,6 +186,47 @@ impl Drop for Pending<'_, '_> {
         #[cfg(not(any(unix, windows)))]
         let _ = fs::remove_file(self.destination.path.join(&self.name));
     }
+}
+
+/// Darwin's extended ACL entries do not participate in the POSIX mode mask.
+/// A peer-write allow or inherited read ACE therefore needs a separate check.
+#[cfg(target_os = "macos")]
+fn require_no_extended_acl(file: &File) -> io::Result<()> {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::AsRawFd;
+    use std::ptr;
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: c_int, acl_type: c_int) -> *mut c_void;
+        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+    // SAFETY: the fd is live; the returned opaque object is freed below.
+    let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let result = io::Error::last_os_error();
+        // APFS reports an absent extended ACL as ENOENT even for a live fd.
+        if result.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(result);
+    }
+    let mut first = ptr::null_mut();
+    // SAFETY: acl is a non-null ACL allocated above and first is a live out pointer.
+    let result = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut first) };
+    let error = (result == -1).then(io::Error::last_os_error);
+    // SAFETY: free only the owned ACL; its borrowed entry is not used.
+    unsafe { acl_free(acl) };
+    // With a valid, just-returned ACL and constant first-entry index, EINVAL
+    // means there is no first entry. Any extension entry or other error fails closed.
+    if error.is_some_and(|err| err.kind() == io::ErrorKind::InvalidInput) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "choose a folder without extended ACLs",
+    ))
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -406,6 +452,37 @@ mod tests {
             bytes.len() as u64,
             &hash,
             || panic!("must reject before transfer"),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(folder.entries(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_acl_cannot_bypass_owner_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let folder = Sandbox::new();
+        fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Command::new("/bin/chmod")
+            .args(["+a", "everyone allow add_file"])
+            .arg(&folder.0)
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            fs::metadata(&folder.0).unwrap().permissions().mode() & 0o022,
+            0
+        );
+        let bytes = b"%PDF-test";
+        let hash = hex(&Sha256::digest(bytes));
+        let result = verify_and_save(
+            &bytes[..],
+            &folder.0.join("lecture.pdf"),
+            bytes.len() as u64,
+            &hash,
+            || panic!("must reject ACL before transfer"),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(folder.entries(), 0);
