@@ -114,6 +114,7 @@ mod relay_tests {
         let incoming = vec![
             h("Cookie", "syllva_sid=forged"), h("X-Syllva-Window", "other"), h("X-Syllva-Relay", "forged"),
             h("Origin", "syllva://localhost"), h("X-Syllva-CSRF", "c"), h("Authorization", "x"), h("Host", "evil"),
+            h("X-Syllva-Native-Archive", "1"),
         ];
         let out = shape_request(&[7u8; 32], "main", &incoming, &Jar::default());
         let names: Vec<&str> = out.iter().map(|(n, _)| n.as_str()).collect();

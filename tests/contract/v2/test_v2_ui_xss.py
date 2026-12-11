@@ -170,3 +170,11 @@ def test_account_inbox_distinguishes_baseline_incomplete_and_quiet(state: str) -
     assert ("변경된 대화가 없습니다" in card) is (state == "quiet")
     assert ("이전에 확인된 변경 대화 2건" in card) is (state in {"quiet", "incomplete"})
     assert ("완료하지 못했습니다" in card) is (state == "incomplete")
+
+
+def test_archived_pdf_button_selects_only_the_version_and_recovers_after_error() -> None:
+    archive = _run("archived-pdf")["archive"]
+    assert isinstance(archive, dict)
+    assert archive["afterError"] == {"enabled": True, "text": "현재 원본을 선택할 수 없습니다. 자료를 다시 열어 주세요."}
+    assert "보관 PDF 저장" in archive["text"]
+    assert archive["archiveRequests"] == [{"data": {"version": 2}, "csrf": "c"}] * 2

@@ -5,6 +5,7 @@
 //! environment allowlist for spawning the Core, the `shell_secret`, and the relay log
 //! formatter (method, path without query/fragment, status, size — never headers or bodies).
 
+pub mod archive_copy;
 pub mod env;
 pub mod frame;
 pub mod mac;
