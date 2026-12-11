@@ -1,12 +1,16 @@
 //! Stage verified archive bytes in the destination directory. Never overwrite
 //! another file, including one that appears while the copy is running.
 
+#[cfg(windows)]
+#[path = "archive_windows.rs"]
+mod windows;
+
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
-#[cfg(any(test, not(unix)))]
+#[cfg(any(test, not(any(unix, windows))))]
 use std::fs;
 use std::fs::File;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -25,7 +29,7 @@ pub enum SaveOutcome {
 
 struct Destination<'a> {
     path: &'a Path,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     dir: File,
 }
 
@@ -40,14 +44,16 @@ impl<'a> Destination<'a> {
             rustix::fs::Mode::empty(),
         )?
         .into();
+        #[cfg(windows)]
+        let dir = windows::open_directory(path)?;
         Ok(Self {
             path,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             dir,
         })
     }
 
-    fn stage<'b>(&'b self, name: String) -> io::Result<(File, Pending<'a, 'b>)> {
+    fn stage<'b>(&'b self, name: String) -> io::Result<Pending<'a, 'b>> {
         #[cfg(unix)]
         let file = {
             use rustix::fs::{openat, Mode, OFlags};
@@ -59,18 +65,21 @@ impl<'a> Destination<'a> {
             )?
             .into()
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let file = windows::create_stage(&self.path.join(&name))?;
+        #[cfg(not(any(unix, windows)))]
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(self.path.join(&name))?;
-        Ok((
+        Ok(Pending {
+            destination: self,
+            #[cfg(not(windows))]
+            name,
             file,
-            Pending {
-                destination: self,
-                name,
-            },
-        ))
+            #[cfg(windows)]
+            published: false,
+        })
     }
 
     #[cfg(unix)]
@@ -80,7 +89,13 @@ impl<'a> Destination<'a> {
         Ok(pinned.dev() == visible.dev() && pinned.ino() == visible.ino())
     }
 
-    fn publish(&self, stage: &str, name: &OsStr) -> io::Result<()> {
+    #[cfg(windows)]
+    fn same_visible_directory(&self) -> io::Result<bool> {
+        Ok(windows::directory_id(&self.dir)?
+            == windows::directory_id(&windows::open_directory(self.path)?)?)
+    }
+
+    fn publish(&self, stage: &mut Pending<'_, '_>, name: &OsStr) -> io::Result<()> {
         #[cfg(unix)]
         {
             use rustix::fs::{linkat, AtFlags};
@@ -89,10 +104,24 @@ impl<'a> Destination<'a> {
             }
             // The verified staging file, its new name, and the later sync all
             // refer to the same directory handle even if its path is retargeted.
-            linkat(&self.dir, stage, &self.dir, name, AtFlags::empty())?;
+            linkat(
+                &self.dir,
+                stage.name.as_str(),
+                &self.dir,
+                name,
+                AtFlags::empty(),
+            )?;
         }
-        #[cfg(not(unix))]
-        fs::hard_link(self.path.join(stage), self.path.join(name))?;
+        #[cfg(windows)]
+        {
+            if !self.same_visible_directory()? {
+                return Err(invalid("archive destination directory changed"));
+            }
+            windows::publish(&stage.file, &stage.destination.dir, name)?;
+            stage.published = true;
+        }
+        #[cfg(not(any(unix, windows)))]
+        fs::hard_link(self.path.join(&stage.name), self.path.join(name))?;
         Ok(())
     }
 
@@ -103,13 +132,21 @@ impl<'a> Destination<'a> {
             // or retry it, but do not claim that the selected path is durable.
             return SaveOutcome::DirectorySyncUnconfirmed;
         }
+        #[cfg(windows)]
+        if !self.same_visible_directory().unwrap_or(false) {
+            return SaveOutcome::DirectorySyncUnconfirmed;
+        }
         SaveOutcome::Saved
     }
 }
 
 struct Pending<'a, 'b> {
     destination: &'b Destination<'a>,
+    #[cfg(not(windows))]
     name: String,
+    file: File,
+    #[cfg(windows)]
+    published: bool,
 }
 
 impl Drop for Pending<'_, '_> {
@@ -120,7 +157,11 @@ impl Drop for Pending<'_, '_> {
             self.name.as_str(),
             rustix::fs::AtFlags::empty(),
         );
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        if !self.published {
+            windows::clean_stage(&self.file);
+        }
+        #[cfg(not(any(unix, windows)))]
         let _ = fs::remove_file(self.destination.path.join(&self.name));
     }
 }
@@ -165,8 +206,8 @@ pub fn verify_and_save(
     let mut random = [0u8; 16];
     getrandom::getrandom(&mut random)
         .map_err(|_| io::Error::other("cannot generate staging name"))?;
-    let (opened, pending) = parent.stage(format!(".syllva-{}.partial", hex(&random)))?;
-    let mut file = opened; // Close before pending's cleanup, including on Windows errors.
+    let mut pending = parent.stage(format!(".syllva-{}.partial", hex(&random)))?;
+    let mut file = &pending.file;
     let mut digest = Sha256::new();
     let mut measured = 0;
     let mut buffer = [0u8; 64 * 1024];
@@ -187,13 +228,12 @@ pub fn verify_and_save(
         return Err(invalid("archive failed integrity verification"));
     }
     file.sync_all()?;
-    drop(file); // On Windows the staging file must be closed before publishing.
     if !still_selected() {
         return Err(invalid("archive selection changed"));
     }
     // Same-directory hard link is an atomic no-clobber publish on filesystems
     // that support it. Do not fall back to a non-atomic copy/overwrite.
-    parent.publish(&pending.name, name)?;
+    parent.publish(&mut pending, name)?;
     drop(pending);
     Ok(parent.sync_publication())
 }
@@ -291,6 +331,38 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read_dir(selected).unwrap().count(), 0);
         assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_publication_removes_the_staged_file_by_handle_after_rename() {
+        let folder = Sandbox::new();
+        let destination = folder.0.join("lecture.pdf");
+        let bytes = b"%PDF-test";
+        let hash = hex(&Sha256::digest(bytes));
+        let result = verify_and_save(&bytes[..], &destination, bytes.len() as u64, &hash, || {
+            let old = fs::read_dir(&folder.0)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            fs::rename(&old, folder.0.join("moved-stage")).unwrap();
+            // Reuse the old path. Cleanup must leave this unrelated file alone.
+            fs::write(&old, b"unrelated").unwrap();
+            false
+        });
+        assert!(result.is_err());
+        assert!(!destination.exists());
+        assert!(!folder.0.join("moved-stage").exists());
+        let survivor = fs::read_dir(&folder.0)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(survivor).unwrap(), b"unrelated");
+        assert_eq!(folder.entries(), 1);
     }
 
     struct FailedRead;

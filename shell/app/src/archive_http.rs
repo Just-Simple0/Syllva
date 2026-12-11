@@ -100,6 +100,8 @@ impl Exchange {
         .map_err(|err| {
             if err.kind() == std::io::ErrorKind::AlreadyExists {
                 "같은 이름의 파일이 있습니다. 기존 파일은 유지했습니다."
+            } else if err.kind() == std::io::ErrorKind::PermissionDenied {
+                "저장 폴더를 읽고 쓸 권한이 필요합니다. 권한을 확인하거나 다른 폴더를 선택해 주세요."
             } else {
                 "PDF를 저장하지 못했습니다. 원본이나 저장 위치를 확인해 주세요."
             }
