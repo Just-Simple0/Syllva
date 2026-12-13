@@ -1159,7 +1159,7 @@ function bindPractice() {
   const startButton = get("start"), attemptForm = get("attempt"), choices = get("choices");
   const feedback = get("feedback"), history = get("history");
   let turn = 0, examListTurn = 0, activeExam = "", snapshot = null, attemptId = null, busy = false;
-  let submissionUnknown = false, retainedInput = null;
+  let submissionUnknown = false, retainedInput = null, stagedQuestions = [], activePrompts = [];
   const authorFields = ["question", "options", "correct", "explanation"];
 
   function show(text) { status.textContent = text; }
@@ -1180,6 +1180,7 @@ function bindPractice() {
 
   function clearAttempt() {
     attemptId = null;
+    activePrompts = [];
     submissionUnknown = false;
     attemptForm.hidden = true;
     get("prompt").textContent = "";
@@ -1195,19 +1196,54 @@ function bindPractice() {
     return { CORRECT: "정답", WRONG: "오답", UNANSWERED: "미응답", PENDING: "제출 전" }[outcome] || "제출 전";
   }
 
+  function appendReview(parent, outcome, details) {
+    if (!details) return;
+    parent.appendChild(el("p", "정답: " + (details.correct_choice + 1) + "번"));
+    parent.appendChild(el("p", details.explanation));
+    if (outcome === "WRONG" && typeof details.evidence === "string" && details.evidence) {
+      if (details.locator) parent.appendChild(el("p", "근거: " + locatorLabel(details.locator)));
+      parent.appendChild(el("pre", details.evidence));
+    }
+  }
+
   function renderFeedback(result) {
     clearFeedback();
-    feedback.appendChild(el("p", outcomeLabel(result.outcome)));
-    if (result.feedback) {
-      const details = result.feedback;
-      feedback.appendChild(el("p", "정답: " + (details.correct_choice + 1) + "번"));
-      feedback.appendChild(el("p", details.explanation));
-      if (result.outcome === "WRONG" && typeof details.evidence === "string" && details.evidence) {
-        if (details.locator) feedback.appendChild(el("p", "근거: " + locatorLabel(details.locator)));
-        feedback.appendChild(el("pre", details.evidence));
+    if (result.score && Array.isArray(result.results)) {
+      feedback.appendChild(el("p", "점수: " + result.score.correct + " / " + result.score.total));
+      for (const [index, answer] of result.results.entries()) {
+        const section = el("section");
+        const details = Array.isArray(result.feedback) ? result.feedback[index] : null;
+        section.appendChild(el("h4", (index + 1) + "번 · " + outcomeLabel(answer.outcome)));
+        if (Number.isInteger(answer.selected_choice))
+          section.appendChild(el("p", "선택: " + (answer.selected_choice + 1) + "번"));
+        if (details?.question_id === answer.question_id) {
+          section.appendChild(el("p", details.question));
+          appendReview(section, answer.outcome, details);
+        }
+        feedback.appendChild(section);
       }
+    } else {
+      feedback.appendChild(el("p", outcomeLabel(result.outcome)));
+      appendReview(feedback, result.outcome, result.feedback);
     }
     feedback.hidden = false;
+  }
+
+  function renderStagedQuestions() {
+    const list = get("staged");
+    clear(list);
+    for (const [index, item] of stagedQuestions.entries()) {
+      const li = el("li", item.question);
+      const remove = el("button", "삭제", { type: "button" });
+      remove.addEventListener("click", () => {
+        if (busy) return;
+        stagedQuestions.splice(index, 1);
+        renderStagedQuestions();
+      });
+      li.appendChild(remove);
+      list.appendChild(li);
+    }
+    get("stage").disabled = stagedQuestions.length >= 10;
   }
 
   function renderSnapshot() {
@@ -1223,11 +1259,13 @@ function bindPractice() {
       }
     } else {
       author.reset();
+      stagedQuestions = [];
     }
+    renderStagedQuestions();
     clear(history);
     if (snapshot?.attempts_truncated) history.appendChild(el("li", "최근 제출한 결과 50건만 표시합니다."));
     for (const [index, row] of (snapshot?.attempts || []).entries()) {
-      const item = el("li", (index + 1) + ". " + outcomeLabel(row.outcome)
+      const item = el("li", (index + 1) + ". " + (row.score ? row.score.correct + " / " + row.score.total : outcomeLabel(row.outcome))
         + (row.retry_of ? " · 재시도" : "") + " · 범위 " + row.revision + "차");
       if (["WRONG", "CORRECT", "UNANSWERED"].includes(row.outcome)) {
         const review = el("button", " 결과 보기", { type: "button" });
@@ -1243,31 +1281,48 @@ function bindPractice() {
     }
   }
 
+  function answerGroup(prompt, container, name) {
+    for (const [index, text] of prompt.choices.entries()) {
+      const label = el("label");
+      const input = el("input", null, { type: "radio" });
+      input.name = name;
+      input.value = String(index);
+      label.append(input, el("span", text));
+      container.appendChild(label);
+    }
+    const skip = el("label"), empty = el("input", null, { type: "radio" });
+    empty.name = name;
+    empty.value = "";
+    empty.checked = true;
+    skip.append(empty, el("span", "응답하지 않음"));
+    container.appendChild(skip);
+  }
+
   function showAttempt(attempt) {
-    if (!attempt || typeof attempt.attempt_id !== "string" || !attempt.prompt
-      || typeof attempt.prompt.text !== "string" || !Array.isArray(attempt.prompt.choices)) return;
+    if (!attempt || typeof attempt.attempt_id !== "string") return;
+    const prompts = Array.isArray(attempt.prompts) ? attempt.prompts : [attempt.prompt];
+    if (!prompts.length || prompts.length > 10 || prompts.some((item, index) =>
+      (prompts.length > 1 && item?.question_id !== "Q" + (index + 1)) || typeof item?.text !== "string" || !Array.isArray(item.choices))) return;
     if (attemptId === attempt.attempt_id) {
       submissionUnknown = false;
-      return;  // Keep the answer currently selected in this form.
+      return;  // Keep the answers currently selected in this form.
     }
     clearAttempt();
     clearFeedback();
     attemptId = attempt.attempt_id;
-    get("prompt").textContent = attempt.prompt.text;
-    for (const [index, text] of attempt.prompt.choices.entries()) {
-      const label = el("label");
-      const input = el("input", null, { type: "radio" });
-      input.name = "practice-answer";
-      input.value = String(index);
-      label.append(input, el("span", text));
-      choices.appendChild(label);
+    activePrompts = prompts;
+    if (prompts.length === 1) {
+      get("prompt").textContent = prompts[0].text;
+      answerGroup(prompts[0], choices, "practice-answer");
+    } else {
+      get("prompt").textContent = "모의고사 · " + prompts.length + "문항";
+      for (const [index, prompt] of prompts.entries()) {
+        const group = el("fieldset");
+        group.appendChild(el("legend", (index + 1) + ". " + prompt.text));
+        answerGroup(prompt, group, "practice-answer-" + prompt.question_id);
+        choices.appendChild(group);
+      }
     }
-    const skip = el("label"), empty = el("input", null, { type: "radio" });
-    empty.name = "practice-answer";
-    empty.value = "";
-    empty.checked = true;
-    skip.append(empty, el("span", "응답하지 않음"));
-    choices.appendChild(skip);
     attemptForm.hidden = false;
   }
 
@@ -1277,10 +1332,10 @@ function bindPractice() {
       exam: activeExam,
       revision: snapshot.revision,
       attempt: attemptId === null ? null : {
-        id: attemptId, choice: choices.querySelector("input:checked")?.value,
+        id: attemptId, answers: new Map(Array.from(choices.querySelectorAll("input:checked"), (input) => [input.name, input.value])),
       },
       authoring: author.hidden ? null : {
-        fields: authorFields.map((key) => get(key).value),
+        fields: authorFields.map((key) => get(key).value), staged: stagedQuestions.slice(),
         locator: locator.value === "" ? null : snapshot.locators[Number(locator.value)],
       },
     };
@@ -1292,10 +1347,12 @@ function bindPractice() {
     if (!saved || saved.exam !== activeExam || !snapshot?.current || saved.revision !== snapshot.revision) return;
     if (saved.attempt && saved.attempt.id === attemptId && snapshot.pending?.attempt_id === attemptId) {
       for (const input of choices.querySelectorAll("input")) {
-        if (input.value === saved.attempt.choice) input.checked = true;
+        if (input.value === saved.attempt.answers.get(input.name)) input.checked = true;
       }
     }
     if (saved.authoring && !author.hidden) {
+      stagedQuestions = saved.authoring.staged;
+      renderStagedQuestions();
       for (const [i, field] of authorFields.entries()) get(field).value = saved.authoring.fields[i];
       const selected = saved.authoring.locator;
       if (selected) {
@@ -1316,6 +1373,7 @@ function bindPractice() {
     if (!result.ok) throw new Error("practice unavailable");
     const next = result.data;
     if (!next.current || snapshot?.revision !== next.revision) {
+      stagedQuestions = [];
       clearAttempt();
       clearFeedback();
     }
@@ -1427,9 +1485,7 @@ function bindPractice() {
   });
   exam.addEventListener("change", selectExam);
 
-  author.addEventListener("submit", (event) => {
-    event.preventDefault();
-    if (!snapshot?.current || snapshot.authored || author.hidden || attemptId) return;
+  function authorQuestion() {
     const options = get("options").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     const correct = get("correct").valueAsNumber - 1;
     const selected = locator.value === "" ? null : snapshot.locators[Number(locator.value)];
@@ -1438,16 +1494,47 @@ function bindPractice() {
       || options.some((s) => Array.from(s).length > 500) || new Set(options).size !== options.length
       || !Number.isInteger(correct) || correct < 0 || correct >= options.length || !selected) {
       show("문제, 서로 다른 보기 2~8개, 정답 번호, 해설, 근거 구간을 확인하세요.");
+      return null;
+    }
+    return { question, choices: options, correct_choice: correct, explanation: explanation,
+      locator: { material_id: selected.material_id, unit: selected.unit, start: selected.start,
+        end: selected.end, part: selected.part } };
+  }
+
+  function canAuthor() {
+    return !busy && snapshot?.current && !snapshot.authored && !author.hidden && !attemptId;
+  }
+
+  get("stage").addEventListener("click", () => {
+    if (!canAuthor() || stagedQuestions.length >= 10) return;
+    const question = authorQuestion();
+    if (!question) return;
+    stagedQuestions.push(question);
+    author.reset();
+    renderStagedQuestions();
+    show(stagedQuestions.length + "문항을 추가했습니다. 아직 저장하지 않았습니다.");
+  });
+
+  author.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!canAuthor()) return;
+    const questions = stagedQuestions.slice();
+    if (authorFields.some((key) => get(key).value.trim()) || locator.value !== "" || !questions.length) {
+      const entered = authorQuestion();
+      if (!entered) return;
+      questions.push(entered);
+    }
+    if (questions.length > 10) {
+      show("문제 세트는 최대 10문항까지 저장할 수 있습니다.");
       return;
     }
     void run(async (expected) => {
       const result = await api("POST", base() + "/author", {
-        revision: snapshot.revision, question, choices: options, correct_choice: correct, explanation,
-        locator: { material_id: selected.material_id, unit: selected.unit, start: selected.start,
-          end: selected.end, part: selected.part },
+        revision: snapshot.revision, ...(questions.length === 1 ? questions[0] : { questions }),
       });
       if (!isCurrent(expected)) return;
       if (!result.ok) throw new Error("author refused");
+      stagedQuestions = [];
       author.reset();
       author.hidden = true;
       snapshot = { ...snapshot, authored: true };
@@ -1514,11 +1601,16 @@ function bindPractice() {
     event.preventDefault();
     if (!attemptId || submissionUnknown) return;
     const id = attemptId;
-    const pick = choices.querySelector("input:checked")?.value;
+    const picked = Array.from(choices.querySelectorAll("input:checked"));
+    const pick = picked[0]?.value;
+    const submitted = activePrompts.length > 1
+      ? { choices: Object.fromEntries(picked.map((input) =>
+        [input.name.slice("practice-answer-".length), input.value ? Number(input.value) : null])) }
+      : { selected_choice: pick ? Number(pick) : null };
     void run(async (expected) => {
       let result;
       try {
-        result = await api("POST", attemptPath(id) + "/submit", { selected_choice: pick ? Number(pick) : null });
+        result = await api("POST", attemptPath(id) + "/submit", submitted);
       } catch {
         // Reconcile uncertain writes read-only, never automatically replaying the POST.
       }

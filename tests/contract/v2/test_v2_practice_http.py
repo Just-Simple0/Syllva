@@ -197,7 +197,7 @@ def test_local_attempt_has_no_spoilers_and_survives_stale_scope(study, v2_db, mo
     assert {x["outcome"] for x in latest["attempts"]} == {"WRONG", "UNANSWERED"}
 
 
-@pytest.mark.parametrize("scenario", ["acknowledged", "lose-draft-response"])
+@pytest.mark.parametrize("scenario", ["acknowledged", "lose-draft-response", "mock"])
 def test_practice_desktop_flow_omits_answers_and_fences_delayed_feedback(scenario: str) -> None:
     import os
     import shutil
@@ -206,9 +206,101 @@ def test_practice_desktop_flow_omits_answers_and_fences_delayed_feedback(scenari
 
     root = Path(__file__).resolve().parents[3]
     node = shutil.which("node")
-    harness = root / "tests/ui/practice_harness.cjs"
+    harness = root / "tests/ui" / ("mock_exam_harness.cjs" if scenario == "mock" else "practice_harness.cjs")
     if node is None or not (harness.parent / "node_modules/jsdom").is_dir():
         if os.environ.get("CI"):
             pytest.fail("practice desktop regression requires node and jsdom")
         pytest.skip("node and jsdom not installed")
     subprocess.run([node, str(harness), str(root / "src/syllva/ui/static"), scenario], check=True, timeout=10)
+
+
+def test_mock_exam_grades_three_questions_and_fences_stale_feedback(study, v2_db, monkeypatch):  # noqa: F811 - fixture injection
+    intake, coverage, _, chapter, other = study
+    coverage.record("NET-S01", chapter, 1, "PAGE", 1, 2)
+    coverage.record("NET-S02", chapter, 1, "PAGE", 3, 3)
+    coverage.record("NET-S02", other, 1, "PAGE", 1, 1)
+    drafts = ExamDrafts(v2_db.writer(), intake.blobs)
+    draft = {"exam_id": None, "expected_revision": 0, "course_key": "NET", "title": "Synthetic mock",
+             "notice_revision": "First notice", "ranges": [
+                 {"material_id": chapter, "source_version": 1, "unit": "PAGE", "start": 1, "end": 3},
+             ]}
+    exam, revision = drafts.save(draft)
+    secret = bytes(range(32))
+    gate = GateService(v2_db.writer(), lambda _: True, secret=Secret(secret), shell_version="test",
+                       exam_target=lambda writer, key: ExamDrafts(writer, intake.blobs).confirmation_target(key))
+    nonce = gate.begin("synthetic", "main", "CONFIRM_EXAM_SCOPE", exam, {"exam_id": exam, "material_ids": [chapter]})
+    signature = base64.urlsafe_b64encode(mac.compute(
+        secret, nonce, str(gate.view(nonce, "main")["request_hash"]))).decode().rstrip("=")
+    assert gate.confirm(nonce, "main", signature)["status"] == "COMMITTED"
+
+    def fresh(label="main"):
+        sessions = SessionStore()
+        library = LibraryApi(v2_db, intake.blobs, intake, kick=lambda: None, upload_limit=intake.config.max_bytes)
+        app = create_app(sessions, port=49154, allowed_origins=(ORIGIN,), library=library)
+        client = TestClient(app, base_url=URL, headers={"Origin": ORIGIN})
+        client.headers["X-Syllva-CSRF"] = client.post(
+            "/api/session", json={"bootstrap": sessions.issue_bootstrap(label)}).json()["csrf"]
+        return client
+
+    main = fresh()
+    path = "/api/study/practice/" + exam
+    locators = sorted(main.get(path).json()["locators"], key=lambda loc: loc["start"])
+    questions = [{"question": f"Prompt {i}", "choices": ["A", "B"], "correct_choice": 1,
+                  "explanation": f"Private explanation {i}", "locator": loc}
+                 for i, loc in enumerate(locators, 1)]
+    assert len(questions) == 3
+    denied = {**questions[-1], "locator": {**questions[-1]["locator"], "material_id": other}}
+    assert main.post(path + "/author", json={"revision": revision, "questions": [*questions[:-1], denied]}).status_code == 409
+    assert main.post(path + "/author", json={"revision": revision, "questions": questions}).status_code == 201
+    payload = {"revision": revision, "retry_of": None}
+    started = main.post(path + "/start", json=payload)
+    assert started.status_code == 201
+    warm = started.json()
+    assert set(warm) == {"attempt_id", "prompts"}
+    assert [q["question_id"] for q in warm["prompts"]] == ["Q1", "Q2", "Q3"]
+    assert all(set(q) == {"question_id", "text", "choices"} for q in warm["prompts"])
+    assert "Private explanation" not in started.text and "Chapter 2 opening" not in started.text
+    assert main.get(path).json()["pending"] == warm
+    row = path + "/attempts/" + warm["attempt_id"]
+    assert main.get(row).status_code == 409
+    choices = {"Q1": 1, "Q2": 0, "Q3": None}
+    for invalid in ({"Q1": True}, {"Q5": 1}, {"Q2": 2}):
+        assert main.post(row + "/submit", json={"choices": invalid}).status_code == 409
+    assert fresh("secondary").post(row + "/submit", json={"choices": choices}).status_code == 409
+    assert v2_db.connection.execute("SELECT count(*) FROM practice_question_results").fetchone()[0] == 0
+    # A failure after writing the header must not leave a submitted mock
+    # without its per-question results or make the retry slot disappear.
+    writer = v2_db.writer()
+    insert = writer.insert
+
+    def fail_result_insert(owner, actor, table, values):
+        if table == "practice_question_results":
+            raise sqlite3.IntegrityError("SYNTHETIC_RESULT_FAILURE")
+        return insert(owner, actor, table, values)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer, "insert", fail_result_insert)
+        with pytest.raises(sqlite3.IntegrityError, match="SYNTHETIC_RESULT_FAILURE"):
+            main.post(row + "/submit", json={"choices": choices})
+    assert main.get(row).status_code == 409
+    assert main.get(path).json()["pending"] == warm
+
+    sent = main.post(row + "/submit", json={"choices": choices})
+    assert sent.status_code == 200, sent.text
+    result = sent.json()
+    assert result["score"] == {"correct": 1, "total": 3}
+    assert [answer["outcome"] for answer in result["results"]] == ["CORRECT", "WRONG", "UNANSWERED"]
+    assert [note["evidence"] for note in result["feedback"]] == [None, "Chapter 2 opening", None]
+    assert result["feedback"][1]["question"] == "Prompt 2"
+    assert main.post(row + "/submit", json={"choices": {}}).status_code == 409
+    with pytest.raises(sqlite3.IntegrityError, match="PRACTICE_ATTEMPT_IMMUTABLE"):
+        v2_db.connection.execute("UPDATE practice_question_results SET results_json='[]'")
+    reread = fresh()
+    assert reread.get(row).json() == result
+    assert reread.get(path).json()["attempts"][0]["score"] == result["score"]
+    retry = reread.post(path + "/start", json={**payload, "retry_of": warm["attempt_id"]}).json()
+    assert retry["attempt_id"] != warm["attempt_id"] and retry["prompts"] == warm["prompts"]
+    drafts.save({**draft, "exam_id": exam, "expected_revision": revision, "notice_revision": "New notice"})
+    assert reread.post(path + "/attempts/" + retry["attempt_id"] + "/submit", json={"choices": choices}).status_code == 409
+    stale = reread.get(row).json()
+    assert stale["feedback"] is None and stale["results"] == result["results"] and stale["score"] == result["score"]

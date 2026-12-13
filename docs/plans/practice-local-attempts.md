@@ -30,3 +30,22 @@ installation, State v2 takes a pre-migration backup. Returning to the old build
 requires a **separate restored copy** of that backup; it will not contain any
 writes made after the backup, including unrelated semester changes. Keep the
 newer database intact rather than treating the old build as a lossless rollback.
+
+## Multi-question mock exams
+
+On a confirmed exam without a saved practice set, use **문항 추가** to stage
+questions and **문제 세트 저장** to save them together. The local pilot
+accepts up to ten manually authored questions within the existing set
+storage limit. Every question needs its own exact source selection from
+the confirmed exam. One saved set per revision is still the rule;
+existing one-question sets and submissions are not replaced or rewritten.
+
+Choices can be left blank. A submission grades the whole set atomically
+and records question outcomes separately. The desktop shows the score,
+each selection and outcome, and, while proof stays current, answer
+explanations and exact excerpts for wrong answers. An obsolete scope
+leaves the score and selections available but not the answer key,
+explanations, or excerpts. Retrying creates a different attempt.
+
+This does not introduce model-generated exams, PDF export, or changes
+to how exam scope is confirmed.

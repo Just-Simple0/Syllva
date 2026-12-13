@@ -91,18 +91,21 @@
       <button id="exam-confirm" type="button" hidden>저장한 시험 범위 확정</button>
     </section>
     <section id="practice"><h2>학습실 · 객관식 연습</h2>
-      <p>확정한 시험의 범위에서 문제 하나를 직접 만듭니다. 답을 제출하기 전에는 정답과 해설이 표시되지 않습니다.</p>
+      <p>확정된 시험 범위에서 직접 만든 문제를 풀 수 있습니다. 제출 전에는 정답, 해설, 근거를 표시하지 않습니다.</p>
       <button id="practice-load" type="button">시험 목록 불러오기</button>
       <label>시험 <select id="practice-exam" disabled></select></label>
       <p id="practice-status" role="status"></p>
-      <form id="practice-author" hidden>
+      <form id="practice-author" novalidate hidden>
         <label>문제 <textarea id="practice-question" maxlength="2000" required></textarea></label>
         <label>보기 (한 줄에 하나, 2~8개) <textarea id="practice-options" required></textarea></label>
         <label>정답 보기 번호 (1부터) <input id="practice-correct" type="number" min="1" max="8" step="1" required></label>
         <label>해설 <textarea id="practice-explanation" maxlength="3000" required></textarea></label>
         <label>근거 구간 <select id="practice-locator" required></select></label>
         <p id="practice-locator-limit" hidden>근거 구간은 처음 120개만 표시됩니다.</p>
-        <button type="submit">문제 저장</button>
+        <p>최대 10문항을 묶을 수 있습니다. 같은 시험 범위에서 저장한 세트는 편집할 수 없습니다.</p>
+        <ul id="practice-staged" aria-label="추가할 문항"></ul>
+        <button id="practice-stage" type="button">문항 추가</button>
+        <button type="submit">문제 세트 저장</button>
       </form>
       <button id="practice-start" type="button" hidden>새 시도 시작</button>
       <form id="practice-attempt" hidden>
