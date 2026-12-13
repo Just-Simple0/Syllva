@@ -31,12 +31,13 @@ class SyntheticEngine:
         self.active = threading.Event()
         self.allow = threading.Event()
         self.calls = 0
+        self.expected_frames = 16000
 
     def segments(self, recording: Recording, *, language: str) -> Iterator[Segment]:
         self.calls += 1
         self.active.set()
         assert self.allow.wait(4)
-        assert language == "ko" and recording.frames == 16000
+        assert language == "ko" and recording.frames == self.expected_frames
         yield Segment(0, .5, "TCP 연결 [00:30] <img src=x onerror=alert(1)>")
 
 

@@ -1,4 +1,4 @@
-"""Session-bound local WAV drafts; only an explicit import reaches intake."""
+"""Session-bound local audio drafts; only an explicit import reaches intake."""
 
 from __future__ import annotations
 
@@ -18,11 +18,12 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from syllva.stt_local import (
+    AUDIO_SUFFIXES,
     LANGUAGES,
     MAX_AUDIO_BYTES,
     Engine,
     TranscriptionRefused,
-    read_wav_stream,
+    read_audio_stream,
     render,
 )
 from syllva.ui.library import LibraryApi, _candidate, _error, clean_filename
@@ -67,7 +68,7 @@ class TranscriptionApi:
         draft, error = "", None
         try:
             with spool:
-                recording = read_wav_stream(spool)
+                recording = read_audio_stream(spool, Path(job.name).suffix.lower())
             if self._alive(job.owner):
                 draft = render(recording, engine, language=job.language)
         except TranscriptionRefused as exc:
@@ -95,13 +96,13 @@ class TranscriptionApi:
         if engine is None:
             return _error(503, "STT_UNAVAILABLE")
         name = clean_filename(request.headers.get("x-syllva-filename"))
-        if name is None or Path(name).suffix.lower() != ".wav":
-            return _error(400, "WAV_REQUIRED")
+        if name is None or Path(name).suffix.lower() not in AUDIO_SUFFIXES:
+            return _error(400, "AUDIO_FORMAT_UNSUPPORTED")
         language = request.query_params.get("language", "ko")
         if language not in LANGUAGES:
             return _error(400, "STT_LANGUAGE_UNSUPPORTED")
         if request.headers.get("content-type") != "application/octet-stream":
-            return _error(415, "WAV_REQUIRED")
+            return _error(415, "AUDIO_FORMAT_UNSUPPORTED")
         with self._lock:
             self._prune()
             if self._job is not None:
