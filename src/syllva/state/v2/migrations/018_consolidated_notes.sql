@@ -13,7 +13,7 @@ CREATE TABLE consolidated_note_sections (
 
 CREATE TRIGGER consolidated_note_proof BEFORE INSERT ON consolidated_note_sections
 BEGIN
-    SELECT RAISE(ABORT, 'NOTE_PROOF_REQUIRED') WHERE NOT EXISTS (
+    SELECT RAISE(ABORT, 'GATE_NOTE_PROOF_REQUIRED') WHERE NOT EXISTS (
         SELECT 1 FROM exam_scope_confirmations c
         JOIN exams e ON e.id=c.exam_row_id
         JOIN exam_scope_drafts d ON d.id=c.draft_id AND d.exam_row_id=e.id
