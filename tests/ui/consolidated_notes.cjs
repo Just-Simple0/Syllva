@@ -218,7 +218,7 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
     get("reason").value = "";
     get("load").click();
     await tick();
-    assert.equal(get("recovery").hidden, true, "explicitly reverted text must not be resurrected");
+    assert.doesNotMatch(get("recovery").textContent, /Submitted section two/, "explicitly reverted text must not be resurrected");
     assert.doesNotMatch(get("body").value, /Submitted section two/);
 
     assert.match(get("document").textContent, /NET-M01/);
@@ -259,6 +259,43 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
       assert.equal(get("body").value, "Newer saved text from a second window");
       assert.match(get("recovery").textContent, /Rejected local text after a concurrent change/);
     }
+
+    get("body").value = "Separate new text on the newer revision";
+    get("reason").value = "Second draft";
+    const settleOther = w.testMutations.beginNoteSourceMutation();
+    settleOther(true);
+    await tick();
+    assert.match(get("recovery").textContent, /Rejected local text after a concurrent change/);
+    assert.equal(get("body").value, "Separate new text on the newer revision");
+
+    get("section").value = "1";
+    get("section").dispatchEvent(new w.Event("change"));
+    get("body").value = "Unsaved section one in first exam";
+    get("reason").value = "First draft";
+    get("section").value = "2";
+    get("section").dispatchEvent(new w.Event("change"));
+    assert.equal(get("body").value, "Separate new text on the newer revision");
+    get("section").value = "1";
+    get("section").dispatchEvent(new w.Event("change"));
+    assert.equal(get("body").value, "Unsaved section one in first exam");
+
+    get("older").click();
+    await tick();
+    get("exam").value = "E2";
+    get("exam").dispatchEvent(new w.Event("change"));
+    await tick();
+    assert.doesNotMatch(get("recovery").textContent, /Unsaved section one in first exam/);
+    get("body").value = "Independent second exam draft";
+    get("reason").value = "Exam two";
+    get("exam").value = "E1";
+    get("exam").dispatchEvent(new w.Event("change"));
+    await tick();
+    assert.equal(get("body").value, "Unsaved section one in first exam");
+    assert.match(get("recovery").textContent, /Rejected local text after a concurrent change/);
+    get("exam").value = "E2";
+    get("exam").dispatchEvent(new w.Event("change"));
+    await tick();
+    assert.equal(get("body").value, "Independent second exam draft");
   } finally {
     w.close();
   }

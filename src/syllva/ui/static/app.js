@@ -1718,9 +1718,9 @@ function bindNotes() {
   const message = get("status"), doc = get("document"), citation = get("citation"), review = get("review");
   const title = get("title"), body = get("body"), reason = get("reason"), save = get("save");
   const older = get("older"), prev = get("prev-source"), nextSource = get("next-source"), recovery = get("recovery");
-  const held = new Map(), uncertainExams = new Set();
+  const drafts = new Map(), conflicts = new Map(), selectedSections = new Map(), uncertainExams = new Set();
   let generation = 0, snapshot = null, pending = null, busy = false, sourceUncertain = false;
-  let examBefore = null, locOffset = 0, listing = false, shownDraft = null;
+  let examBefore = null, locOffset = 0, listing = false, editor = null;
   const option = (value, label) => {
     const node = el("option", label);
     node.value = value;
@@ -1734,14 +1734,45 @@ function bindNotes() {
   const status = (text) => { message.textContent = text; };
   const close = () => { pending = null; review.hidden = true; get("diff").replaceChildren(); };
 
+  const matchingText = (a, b) => a.title === b.title && a.body === b.body && a.change_reason === b.change_reason;
+  const draftAt = (key, number) => drafts.get(key)?.get(number);
+  const preferredSection = (key) => selectedSections.get(key);
+
+  function retain(key, draft) {
+    const bySection = drafts.get(key) || new Map();
+    const old = bySection.get(draft.section);
+    if (old && old.expected_revision === draft.expected_revision && matchingText(old, draft)) return old;
+    if (old && (old.submitted || old.expected_revision !== draft.expected_revision)) {
+      if (!conflicts.has(key)) conflicts.set(key, new Set());
+      conflicts.get(key).add(old);
+    }
+    bySection.set(draft.section, draft);
+    drafts.set(key, bySection);
+    return draft;
+  }
+
+  function discardDraft(key, draft) {
+    if (draftAt(key, draft.section) === draft) {
+      drafts.get(key).delete(draft.section);
+      if (!drafts.get(key).size) drafts.delete(key);
+    }
+    conflicts.get(key)?.delete(draft);
+    if (!conflicts.get(key)?.size) conflicts.delete(key);
+  }
+
+  function recoveryEntries(key) {
+    return new Set([...(drafts.get(key)?.values() || []), ...(conflicts.get(key) || [])]);
+  }
+
   function currentSection() {
     return snapshot?.sections.find((entry) => entry.section === Number(section.value));
   }
 
   function selectSection() {
     close();
-    const entry = currentSection();
-    shownDraft = null;
+    const entry = currentSection(), key = exam.value, number = Number(section.value);
+    selectedSections.set(key, number);
+    editor = { key, number, entry, shown: null };
     title.value = entry?.title || "";
     body.value = entry?.body || "";
     reason.value = "";
@@ -1750,10 +1781,9 @@ function bindNotes() {
       const idx = snapshot.locators.findIndex((loc) => Object.keys(loc).every((k) => loc[k] === entry.citation[k]));
       if (idx >= 0) citation.value = String(idx);
     }
-    const retained = held.get(exam.value);
-    if (retained && retained.section === Number(section.value)
-        && retained.expected_revision === (entry?.revision || 0)) {
-      shownDraft = retained;
+    const retained = draftAt(key, number);
+    if (retained && retained.expected_revision === (entry?.revision || 0)) {
+      editor.shown = retained;
       title.value = retained.title;
       body.value = retained.body;
       reason.value = retained.change_reason;
@@ -1776,33 +1806,38 @@ function bindNotes() {
   const uncertain = (key) => sourceUncertain || uncertainExams.has(key);
 
   function captureDraft() {
-    if (!snapshot || edit.hidden || edit.inert || !exam.value) return;
-    const entry = currentSection();
+    if (!snapshot || edit.hidden || edit.inert || !editor) return;
+    // A change event fires after the select value changes; the fields still belong to the previous editor.
+    const { key, number, entry, shown } = editor;
+    const expected = entry?.revision || 0;
+    const current = draftAt(key, number);
     if (title.value === (entry?.title || "") && body.value === (entry?.body || "") && !reason.value) {
-      const draft = held.get(exam.value);
-      // Clean fields mean a revert only when this exact draft was restored into this editor.
-      // A revision mismatch leaves the newer saved fields clean and the conflict draft recoverable.
-      if (draft && draft === shownDraft && draft.section === Number(section.value) && !draft.awaiting
-          && draft.expected_revision === (entry?.revision || 0)) held.delete(exam.value);
+      if (current && current === shown && !current.awaiting && current.expected_revision === expected) {
+        discardDraft(key, current);
+      }
       return;
     }
-    held.set(exam.value, { section: Number(section.value), expected_revision: entry?.revision || 0,
+    retain(key, { section: number, expected_revision: expected,
       title: title.value, body: body.value, change_reason: reason.value });
   }
 
   function showRecovery(key) {
     recovery.replaceChildren();
-    const draft = held.get(key);
-    recovery.hidden = !draft;
-    if (!draft) return;
-    recovery.append(el("h3", draft.section + "번 단원 임시 입력"), el("pre", draft.title + "\n" + draft.body),
-      el("p", draft.change_reason));
-    const discard = el("button", "임시 입력 닫기", { type: "button" });
-    discard.addEventListener("click", () => {
-      held.delete(key);
-      showRecovery(key);
-    });
-    recovery.append(discard);
+    const entries = recoveryEntries(key);
+    recovery.hidden = entries.size === 0;
+    for (const draft of entries) {
+      const block = el("div");
+      block.append(el("h3", draft.section + "번 단원 임시 입력"), el("pre", draft.title + "\n" + draft.body),
+        el("p", draft.change_reason));
+      const discard = el("button", "이 임시 입력 버리기", { type: "button" });
+      discard.addEventListener("click", () => {
+        discardDraft(key, draft);
+        if (editor?.shown === draft && !edit.hidden && !edit.inert) selectSection();
+        showRecovery(key);
+      });
+      block.append(discard);
+      recovery.append(block);
+    }
   }
 
   notifyNotes = (key, known = true) => {
@@ -1814,7 +1849,7 @@ function bindNotes() {
     if (!active || (key !== null && key !== active)) return;
     if (exam.disabled) return;
     if (!changing(active) && !uncertain(active)) {
-      void refresh(held.get(active)?.section);
+      void refresh(preferredSection(active));
       return;
     }
     captureDraft();
@@ -1848,10 +1883,11 @@ function bindNotes() {
       if (!result.ok) throw new Error("unavailable");
       snapshot = result.data;
       locOffset = snapshot.locator_offset || 0;
-      const draft = held.get(key);
-      if (draft && snapshot.sections.some((entry) => entry.section === draft.section
-          && entry.revision > draft.expected_revision && entry.title === draft.title && entry.body === draft.body
-          && entry.change_reason === draft.change_reason)) held.delete(key);
+      for (const draft of recoveryEntries(key)) {
+        // Reconcile only a submitted edit with a later exact saved body; never drop an unsent draft.
+        if (draft.submitted && snapshot.sections.some((entry) => entry.section === draft.section
+            && entry.revision > draft.expected_revision && matchingText(entry, draft))) discardDraft(key, draft);
+      }
       showRecovery(key);
       renderDocument(snapshot.sections);
       if (!snapshot.scope_revision || !snapshot.locators.length) {
@@ -1936,7 +1972,7 @@ function bindNotes() {
       older.hidden = examBefore === null;
       exam.disabled = false;
       if (!append && [...exam.options].some((o) => o.value === old)) exam.value = old;
-      if (!append && exam.value) await refresh(held.get(exam.value)?.section);
+      if (!append && exam.value) await refresh(preferredSection(exam.value));
       else if (!exam.value) status("시험을 선택하세요.");
     } catch {
       exam.disabled = exam.options.length === 0;
@@ -1949,10 +1985,16 @@ function bindNotes() {
   load.addEventListener("click", () => listExams(false));
   older.addEventListener("click", () => listExams(true));
   exam.addEventListener("change", () => {
+    captureDraft();
     doc.replaceChildren();
-    void refresh(held.get(exam.value)?.section);
+    void refresh(preferredSection(exam.value));
   });
-  section.addEventListener("change", selectSection);
+  section.addEventListener("change", () => {
+    captureDraft();
+    generation++;
+    selectSection();
+    showRecovery(exam.value);
+  });
   edit.addEventListener("input", close);
   get("cancel").addEventListener("click", close);
   edit.addEventListener("submit", async (event) => {
@@ -1991,9 +2033,10 @@ function bindNotes() {
   save.addEventListener("click", async () => {
     if (busy || !pending) return;
     const turn = ++generation, change = pending, key = exam.value;
-    const submitted = { section: change.section, expected_revision: change.expected_revision,
-      title: change.title, body: change.body, change_reason: change.change_reason, awaiting: true };
-    held.set(key, submitted);
+    const submitted = retain(key, { section: change.section, expected_revision: change.expected_revision,
+      title: change.title, body: change.body, change_reason: change.change_reason });
+    submitted.awaiting = true;
+    submitted.submitted = true;
     showRecovery(key);
     close();
     busy = true;
@@ -2001,8 +2044,8 @@ function bindNotes() {
     try {
       const result = await api("POST", path() + "/save", change);
       if (!result.ok && result.status < 500) submitted.awaiting = false;
-      if (result.ok && held.get(key) === submitted) {
-        held.delete(key);
+      if (result.ok) {
+        discardDraft(key, submitted);
         if (exam.value === key) showRecovery(key);
       }
       if (turn !== generation) return;
