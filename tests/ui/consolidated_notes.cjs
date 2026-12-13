@@ -296,6 +296,20 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
     get("exam").dispatchEvent(new w.Event("change"));
     await tick();
     assert.equal(get("body").value, "Independent second exam draft");
+
+    get("load").click();
+    await tick();
+    assert.equal(get("body").value, "Independent second exam draft");
+    get("body").value = "Newer typing survives discarding the old recovery";
+    get("reason").value = "New typing";
+    const oldRecovery = [...get("recovery").querySelectorAll("div")]
+      .find((item) => item.textContent.includes("Independent second exam draft"));
+    oldRecovery.querySelector("button").click();
+    assert.equal(get("body").value, "Newer typing survives discarding the old recovery");
+    assert.doesNotMatch(get("recovery").textContent, /Independent second exam draft/);
+    get("load").click();
+    await tick();
+    assert.equal(get("body").value, "Newer typing survives discarding the old recovery");
   } finally {
     w.close();
   }

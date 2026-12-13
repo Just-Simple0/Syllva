@@ -755,13 +755,13 @@ function bindAudio() {
     event.preventDefault();
     const file = input.files && input.files[0];
     if (!file || job || busy) return;
-    if (!/\.wav$/i.test(file.name) || file.size > max) {
-      setStatus("지원하는 크기의 WAV 파일을 선택하세요.");
+    if (!/\.(?:wav|m4a)$/i.test(file.name) || file.size > max) {
+      setStatus("지원하는 크기의 WAV 또는 M4A 파일을 선택하세요.");
       return;
     }
     busy = true;
     run.disabled = true;
-    setStatus("WAV 파일을 불러오는 중입니다…");
+    setStatus("녹음 파일을 불러오는 중입니다…");
     try {
       const result = await api("POST", path + "?language=" + encodeURIComponent(get("language").value), file,
         { "X-Syllva-Filename": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" });
@@ -1831,8 +1831,15 @@ function bindNotes() {
         el("p", draft.change_reason));
       const discard = el("button", "이 임시 입력 버리기", { type: "button" });
       discard.addEventListener("click", () => {
+        const displaying = editor?.shown === draft && !edit.hidden && !edit.inert;
+        const unchanged = displaying && matchingText(draft, {
+          title: title.value, body: body.value, change_reason: reason.value,
+        });
+        // The button discards this recovery entry only, not later typing in the editor.
+        if (displaying && !unchanged) captureDraft();
         discardDraft(key, draft);
-        if (editor?.shown === draft && !edit.hidden && !edit.inert) selectSection();
+        if (unchanged) selectSection();
+        else if (displaying) editor.shown = null;
         showRecovery(key);
       });
       block.append(discard);
