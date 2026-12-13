@@ -39,6 +39,20 @@ Edit absolute paths and validate manual `syllva run` behavior before registering
 
 Do not enable the optional LMS schedule until its separate gates pass.
 
+## Consolidated study notes
+
+Under **Study room · Consolidated notes**, choose a confirmed exam, then enter
+the section title, body, reason and a source page or transcript timestamp.
+Preview the before and after text, then explicitly save that section.
+Other sections and previous revisions are preserved.
+
+If the exam scope or source changes, the old text stays available and the
+citation is marked for review. Reconfirm the scope and select current
+evidence before saving that section again. The first version supports up to
+24 sections per exam and one citation per section. The exam picker and citation
+choices can show older exams and later source pages. It does not generate notes
+or export PDFs.
+
 ## Desktop v2 library backup and recovery
 
 The desktop library stores both `state.sqlite3` and `blobs/` under the

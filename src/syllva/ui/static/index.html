@@ -90,6 +90,31 @@
       </form>
       <button id="exam-confirm" type="button" hidden>저장한 시험 범위 확정</button>
     </section>
+    <section aria-label="학습실 단권화">
+      <h2>학습실 · 단권화</h2>
+      <p>확정된 시험 범위에서 직접 작성합니다. 저장하면 해당 단원만 바뀝니다.</p>
+      <button id="notes-load" type="button">시험 목록 불러오기</button>
+      <label>시험 <select id="notes-exam" disabled></select></label>
+      <button id="notes-older" type="button" hidden>이전 시험 더 보기</button>
+      <p id="notes-status" role="status"></p>
+      <div id="notes-recovery" hidden></div>
+      <div id="notes-document"></div>
+      <form id="notes-edit" hidden>
+        <label>단원 <select id="notes-section"></select></label>
+        <label>제목 <input id="notes-title" maxlength="120" required></label>
+        <label>본문 <textarea id="notes-body" maxlength="4000" required></textarea></label>
+        <label>수정 이유 <input id="notes-reason" maxlength="300" required></label>
+        <label>근거 <select id="notes-citation" required></select></label>
+        <button id="notes-prev-source" type="button" hidden>이전 근거 구간</button>
+        <button id="notes-next-source" type="button" hidden>다음 근거 구간</button>
+        <button type="submit">변경 미리보기</button>
+      </form>
+      <div id="notes-review" hidden>
+        <div id="notes-diff"></div>
+        <button id="notes-save" type="button">이 단원에 저장</button>
+        <button id="notes-cancel" type="button">미리보기 닫기</button>
+      </div>
+    </section>
     <section id="practice"><h2>학습실 · 객관식 연습</h2>
       <p>확정된 시험 범위에서 직접 만든 문제를 풀 수 있습니다. 제출 전에는 정답, 해설, 근거를 표시하지 않습니다.</p>
       <button id="practice-load" type="button">시험 목록 불러오기</button>
