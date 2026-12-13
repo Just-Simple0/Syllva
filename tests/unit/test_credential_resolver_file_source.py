@@ -8,6 +8,8 @@ syllva.config.credentials.secret_file_path to resolve inside tmp_path.
 """
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from syllva.config import credentials as credentials_module
@@ -37,7 +39,12 @@ def test_file_source_ready_reads_the_written_value(tmp_path, monkeypatch):
 
 
 def test_file_source_missing_is_configuration_error_not_absent(tmp_path, monkeypatch):
-    _point_file_bindings_at(monkeypatch, tmp_path)
+    directory = tmp_path / "secrets"
+    # Windows validates the parent before checking whether the target exists.
+    write_secure_file(directory / "fixture.secret", b"synthetic")
+    filename = credentials_module.FILE_BINDINGS["NOTION_WORKER_TOKEN"]
+    assert not (directory / filename).exists()
+    _point_file_bindings_at(monkeypatch, directory)
     resolver = CredentialResolver({"NOTION_WORKER_TOKEN": "file"}, environ={})
 
     diagnostic = resolver.diagnose(frozenset({"NOTION_WORKER_TOKEN"}))
@@ -60,6 +67,7 @@ def test_file_source_never_falls_back_to_environment_even_when_optional(tmp_path
         resolver.resolve(required=frozenset(), optional={"REMOTE_MCP_SECRET": "default"})
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits; Windows DACLs are exercised in test_secure_file.py")
 def test_file_source_rejects_group_or_world_readable_file(tmp_path, monkeypatch):
     _point_file_bindings_at(monkeypatch, tmp_path)
     filename = credentials_module.FILE_BINDINGS["REMOTE_MCP_SECRET"]
