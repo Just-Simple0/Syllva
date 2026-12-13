@@ -184,7 +184,8 @@ ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = 
     ),
     (Actor.CANVAS_COLLECTOR, "canvas_files"): (frozenset({
         "collection_id", "canvas_profile_id", "canvas_course_id", "course_id", "canvas_file_id", "status",
-        "reason", "display_name", "size", "mime_type", "canvas_updated_at", "source_version_id", "candidate_id", "created_at",
+        "reason", "display_name", "size", "mime_type", "canvas_updated_at", "source_version_id", "candidate_id",
+        "created_at", "change_kind",
     }), frozenset()),
     (Actor.CANVAS_COLLECTOR, "canvas_profile"): (frozenset(), frozenset({"token_state", "token_set_at"})),
 }

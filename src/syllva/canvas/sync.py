@@ -143,6 +143,7 @@ class CanvasSync:
                 "SELECT k.canvas_course_id, k.name, c.course_key, "
                 "a.id AS attempt_id, a.status, a.reason, a.started_at, a.finished_at, a.items, "
                 "b.briefing_json, b.archive_expected, "
+                "d.id AS archive_change_id, d.finished_at AS archive_change_checked, "
                 "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id) AS archive_checked, "
                 "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id AND status IN ('STORED','UNCHANGED')) AS archive_saved, "
                 "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id AND status = 'SKIPPED') AS archive_skipped, "
@@ -159,13 +160,28 @@ class CanvasSync:
                 "AND profile_generation = p.generation) "
                 "LEFT JOIN canvas_collections b ON b.id = (SELECT max(id) FROM canvas_collections "
                 "WHERE canvas_course_id = k.canvas_course_id AND link_generation = k.generation "
-                "AND profile_generation = p.generation AND status = 'COMPLETE') ORDER BY k.canvas_course_id"):
+                "AND profile_generation = p.generation AND status = 'COMPLETE') "
+                "LEFT JOIN canvas_collections d ON d.id = (SELECT max(h.id) FROM canvas_collections h "
+                "WHERE h.canvas_course_id = k.canvas_course_id AND h.link_generation = k.generation "
+                "AND h.profile_generation = p.generation AND h.status = 'COMPLETE' AND EXISTS "
+                "(SELECT 1 FROM canvas_files f WHERE f.collection_id = h.id AND f.change_kind IS NOT NULL)) "
+                "ORDER BY k.canvas_course_id"):
             keys = ("status", "reason", "started_at", "finished_at", "items")
             archive = None if row["archive_expected"] is None else {
                 "total": row["archive_expected"], "checked": row["archive_checked"], "saved": row["archive_saved"],
                 "skipped": row["archive_skipped"], "failed": row["archive_failed"],
             }
+            archive_changes = None
+            if row["archive_change_id"] is not None:
+                changes = self._writer.query(
+                    "SELECT display_name AS title, change_kind AS change FROM canvas_files "
+                    "WHERE collection_id=? AND change_kind IS NOT NULL ORDER BY id", (row["archive_change_id"],),
+                )
+                archive_changes = {"checked_at": row["archive_change_checked"],
+                                   "previous": row["archive_change_id"] != row["attempt_id"],
+                                   "changes": [dict(item) for item in changes]}
             courses.append({"canvas_course_id": row["canvas_course_id"], "name": row["name"], "archive": archive,
+                            "archive_changes": archive_changes,
                             "course_key": row["course_key"],
                             "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None,
                             "briefing": json.loads(row["briefing_json"]) if row["briefing_json"] else None,

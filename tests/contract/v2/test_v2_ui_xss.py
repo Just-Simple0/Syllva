@@ -79,6 +79,17 @@ def test_reconnect_refreshes_briefing_once_and_renders_titles_as_text() -> None:
     assert "최근 확인 미완료" in str(result["briefing"])
 
 
+def test_pdf_archive_changes_are_distinct_from_lms_metadata_and_inert() -> None:
+    result = _run()
+    briefing = str(result["briefing"])
+    assert "이전 확인에서 보관된 PDF 변경" in briefing
+    assert "실제 업로드 시각은 아닙니다" in briefing
+    assert "처음 로컬에 보관 · " + PAYLOADS[1] in briefing
+    assert "변경 원본 확인 · " + PAYLOADS[2] in briefing
+    assert result["xss"] == []
+
+
+
 
 @pytest.mark.parametrize(("scenario", "count"), [("prior-complete", 1), ("prior-failed", 2), ("prior-mixed", 1)])
 def test_reconnect_retries_only_if_all_courses_lack_a_complete_sync(scenario: str, count: int) -> None:

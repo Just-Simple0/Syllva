@@ -1017,6 +1017,17 @@ function renderBriefing(status) {
         + (archive.failed ? " · 확인 실패 " + archive.failed + "건" : "")
         + (pending > 0 ? " · 아직 확인하지 않음 " + pending + "건" : "")));
     }
+    const files = course.archive_changes;
+    if (files?.changes?.length) {
+      card.appendChild(el("p", files.previous ? "이전 확인에서 보관된 PDF 변경" : "보관된 PDF 변경"));
+      card.appendChild(el("p", "확인 기준: " + files.checked_at + " · 실제 업로드 시각은 아닙니다."));
+      const list = el("ul");
+      for (const file of files.changes) {
+        if (file.change !== "NEW_LOCAL_PDF" && file.change !== "REVISED_PDF") continue;
+        list.appendChild(el("li", (file.change === "NEW_LOCAL_PDF" ? "처음 로컬에 보관 · " : "변경 원본 확인 · ") + file.title));
+      }
+      card.appendChild(list);
+    }
     pane.appendChild(card);
   }
   if (status.inbox) appendInboxBriefing(pane, status.inbox);
