@@ -53,8 +53,10 @@ also does not back up the library or study history.
    place the snapshot as `state.sqlite3` and the matching tree as
    `blobs/` in a separate, empty data directory. Run the test Core under
    a separate OS user with its own credential store, or in a VM that
-   does not share the live credential store. Point it at the restored
-   directory with `SYLLVA_DATA_DIR`. The data directory alone does not
+   does not share the live credential store. Create the restore directory
+   and place the copied files under that test user's ownership with
+   private permissions; do not change ownership of the original library.
+   Point the test Core at that copy with `SYLLVA_DATA_DIR`. The data directory alone does not
    isolate credentials: startup can clean up a pending Canvas profile
    in the OS credential store, even while offline.
 3. With external providers disconnected, verify an actual archived PDF,
