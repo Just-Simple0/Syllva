@@ -5,10 +5,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import ipaddress
 import shutil
 import socket
 import sqlite3
-from contextlib import closing
+from contextlib import ExitStack, closing
 
 import pytest
 from starlette.testclient import TestClient
@@ -36,13 +37,58 @@ pytestmark = pytest.mark.contract
 ORIGIN, URL = "syllva://localhost", "http://127.0.0.1:49154"
 
 
-def test_offline_restore(study, v2_db, monkeypatch, tmp_path):  # noqa: F811 - fixture injection
-    def forbid_network(*args, **kwargs):
-        raise AssertionError("restore must not make external network requests")
+@pytest.fixture
+def handles():
+    with ExitStack() as stack:
+        yield stack
 
-    monkeypatch.setattr(socket, "getaddrinfo", forbid_network)
-    monkeypatch.setattr(socket.socket, "connect", forbid_network)
-    monkeypatch.setattr(socket.socket, "connect_ex", forbid_network)
+
+def client_for(db, intake, stack):
+    library = LibraryApi(db, intake.blobs, intake, kick=lambda: None, upload_limit=intake.config.max_bytes)
+    # LibraryApi owns two independent, read-only SQLite connections. Windows
+    # will not move a directory if either remains open after closing the writer.
+    stack.callback(library.archive_export.reader.close)
+    stack.callback(library._service.reader.close)
+    sessions = SessionStore()
+    app = create_app(sessions, port=49154, allowed_origins=(ORIGIN,), library=library)
+    client = stack.enter_context(TestClient(app, base_url=URL, headers={"Origin": ORIGIN}))
+    token = client.post("/api/session", json={"bootstrap": sessions.issue_bootstrap("main")})
+    assert token.status_code == 200
+    client.headers["X-Syllva-CSRF"] = token.json()["csrf"]
+    return client
+
+
+def test_offline_restore(study, v2_db, monkeypatch, tmp_path, handles):  # noqa: F811 - fixture injection
+    # TestClient runs in-process, but Windows asyncio can use a numeric
+    # loopback TCP connection for its internal socketpair.
+    def require_loopback(host):
+        try:
+            local = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            local = False
+        if not local:
+            raise AssertionError("restore attempted to contact an external address")
+
+    getaddrinfo = socket.getaddrinfo
+    connect = socket.socket.connect
+    connect_ex = socket.socket.connect_ex
+
+    def resolve(host, *args, **kwargs):
+        require_loopback(host)
+        return getaddrinfo(host, *args, **kwargs)
+
+    def local_only(operation):
+        def guarded(sock, address):
+            if sock.family in (socket.AF_INET, socket.AF_INET6):
+                require_loopback(address[0])
+            return operation(sock, address)
+        return guarded
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(socket.socket, "connect", local_only(connect))
+    monkeypatch.setattr(socket.socket, "connect_ex", local_only(connect_ex))
+    with pytest.raises(AssertionError, match="external address"):
+        socket.getaddrinfo("example.invalid", 443)
     intake, coverage, original_retrieval, chapter, _ = study
     original_retrieval.reader.close()
     coverage.record("NET-S01", chapter, 1, "PAGE", 1, 2)
@@ -52,21 +98,7 @@ def test_offline_restore(study, v2_db, monkeypatch, tmp_path):  # noqa: F811 - f
                 {"material_id": chapter, "source_version": 1, "unit": "PAGE", "start": 2, "end": 3}
             ]}
     exam, revision = drafts.save(body)
-    sessions = SessionStore()
-
-    def make_app():
-        library = LibraryApi(v2_db, intake.blobs, intake, kick=lambda: None, upload_limit=intake.config.max_bytes)
-        return create_app(sessions, port=49154, allowed_origins=(ORIGIN,), library=library)
-
-    def login(app, label):
-        client = TestClient(app, base_url=URL, headers={"Origin": ORIGIN})
-        client.headers["X-Syllva-CSRF"] = client.post("/api/session", json={
-            "bootstrap": sessions.issue_bootstrap(label)
-        }).json()["csrf"]
-        return client
-
-    app = make_app()
-    main = login(app, "main")
+    main = client_for(v2_db, intake, handles)
     path = "/api/study/practice/" + exam
     assert main.get(path).json()["current"] is False  # a lecture or saved exam draft does not authorize practice
     proof_key = bytes(range(32))
@@ -110,7 +142,7 @@ def test_offline_restore(study, v2_db, monkeypatch, tmp_path):  # noqa: F811 - f
 
     original = v2_db.layout
     backup = layout(tmp_path / "backup").ensure()
-    main.close()
+    handles.close()
     v2_db.close()
     with (
         closing(sqlite3.connect(original.db_path.as_uri() + "?mode=ro", uri=True)) as source,
@@ -132,13 +164,8 @@ def test_offline_restore(study, v2_db, monkeypatch, tmp_path):  # noqa: F811 - f
         with open_database(restored) as connection:
             blobs = BlobStore(restored.blobs_dir, restored.tmp_dir)
             restored_intake = LocalIntake(connection.writer(), blobs)
-            lib = LibraryApi(connection, blobs, restored_intake, kick=lambda: None, upload_limit=restored_intake.config.max_bytes)
-            fresh = SessionStore()
-            app = create_app(fresh, port=49154, allowed_origins=(ORIGIN,), library=lib)
-            with TestClient(app, base_url=URL, headers={"Origin": ORIGIN}) as client:
-                token = client.post("/api/session", json={"bootstrap": fresh.issue_bootstrap("main")})
-                assert token.status_code == 200
-                client.headers["X-Syllva-CSRF"] = token.json()["csrf"]
+            with ExitStack() as restored_handles:
+                client = client_for(connection, restored_intake, restored_handles)
                 history = client.get(path1)
                 assert history.status_code == 200, history.text
                 assert history.json()["outcome"] == "WRONG"
