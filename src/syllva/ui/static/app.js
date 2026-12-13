@@ -1720,7 +1720,7 @@ function bindNotes() {
   const older = get("older"), prev = get("prev-source"), nextSource = get("next-source"), recovery = get("recovery");
   const held = new Map(), uncertainExams = new Set();
   let generation = 0, snapshot = null, pending = null, busy = false, sourceUncertain = false;
-  let examBefore = null, locOffset = 0, listing = false;
+  let examBefore = null, locOffset = 0, listing = false, shownDraft = null;
   const option = (value, label) => {
     const node = el("option", label);
     node.value = value;
@@ -1741,6 +1741,7 @@ function bindNotes() {
   function selectSection() {
     close();
     const entry = currentSection();
+    shownDraft = null;
     title.value = entry?.title || "";
     body.value = entry?.body || "";
     reason.value = "";
@@ -1748,6 +1749,15 @@ function bindNotes() {
     if (entry?.citation) {
       const idx = snapshot.locators.findIndex((loc) => Object.keys(loc).every((k) => loc[k] === entry.citation[k]));
       if (idx >= 0) citation.value = String(idx);
+    }
+    const retained = held.get(exam.value);
+    if (retained && retained.section === Number(section.value)
+        && retained.expected_revision === (entry?.revision || 0)) {
+      shownDraft = retained;
+      title.value = retained.title;
+      body.value = retained.body;
+      reason.value = retained.change_reason;
+      citation.value = "";
     }
   }
 
@@ -1770,7 +1780,10 @@ function bindNotes() {
     const entry = currentSection();
     if (title.value === (entry?.title || "") && body.value === (entry?.body || "") && !reason.value) {
       const draft = held.get(exam.value);
-      if (draft && draft.section === Number(section.value) && !draft.awaiting) held.delete(exam.value);
+      // Clean fields mean a revert only when this exact draft was restored into this editor.
+      // A revision mismatch leaves the newer saved fields clean and the conflict draft recoverable.
+      if (draft && draft === shownDraft && draft.section === Number(section.value) && !draft.awaiting
+          && draft.expected_revision === (entry?.revision || 0)) held.delete(exam.value);
       return;
     }
     held.set(exam.value, { section: Number(section.value), expected_revision: entry?.revision || 0,
@@ -1855,14 +1868,6 @@ function bindNotes() {
       prev.hidden = !locOffset;
       nextSource.hidden = !snapshot.locators_truncated;
       selectSection();
-      const recover = held.get(key);
-      if (recover && recover.section === Number(section.value)
-          && recover.expected_revision === (currentSection()?.revision || 0)) {
-        title.value = recover.title;
-        body.value = recover.body;
-        reason.value = recover.change_reason;
-        citation.value = "";
-      }
       edit.hidden = false;
       status("확정된 시험 범위 " + snapshot.scope_revision + "차 기준입니다.");
     } catch {

@@ -32,10 +32,10 @@ w.fetch = async (url, init) => {
   }
   if (url === "/api/study/notes-index?before=8") return api({ exams: [{ exam_id: "E2", course_key: "NET", title: "Older" }] });
   if (url === "/api/study/notes/E1?offset=120") {
-    return api({ scope_revision: 1, sections: saved, locators: [extraLoc], locator_offset: 120, locators_truncated: false });
+    return api({ scope_revision: 1, sections: saved.map((entry) => ({ ...entry })), locators: [extraLoc], locator_offset: 120, locators_truncated: false });
   }
   if (url === "/api/study/notes/E1" || url === "/api/study/notes/E2" || url === "/api/study/notes/E1?offset=0") {
-    const data = scopeCurrent ? { scope_revision: 1, sections: saved, locators: [loc], locator_offset: 0, locators_truncated: true } :
+    const data = scopeCurrent ? { scope_revision: 1, sections: saved.map((entry) => ({ ...entry })), locators: [loc], locator_offset: 0, locators_truncated: true } :
       { scope_revision: null, sections: saved.map((entry) => ({ ...entry, citation: null })), locators: [] };
     if (deferSnapshot) await deferSnapshot;
     return api(data);
@@ -234,6 +234,31 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
     await tick();
     assert.equal(get("edit").hidden, true);
     assert.doesNotMatch(get("document").textContent, /NET-M01/);
+
+    // A conflicting newer revision is clean but does not represent a user revert.
+    get("load").click();
+    await tick();
+    get("section").value = "2";
+    get("section").dispatchEvent(new w.Event("change"));
+    get("citation").value = "0";
+    get("body").value = "Rejected local text after a concurrent change";
+    get("reason").value = "Keep it for recovery";
+    submit();
+    await tick();
+    let finishConflict;
+    deferSave = new Promise((resolve) => { finishConflict = resolve; });
+    get("save").click();
+    await tick();
+    saved[1] = { ...saved[1], revision: 2, body: "Newer saved text from a second window" };
+    finishConflict();
+    await tick();
+    for (let i = 0; i < 2; i++) {
+      get("load").click();
+      await tick();
+      assert.equal(get("section").value, "2");
+      assert.equal(get("body").value, "Newer saved text from a second window");
+      assert.match(get("recovery").textContent, /Rejected local text after a concurrent change/);
+    }
   } finally {
     w.close();
   }
