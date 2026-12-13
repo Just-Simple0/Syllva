@@ -119,15 +119,32 @@ def _read_m4a(source: BinaryIO) -> Recording:
             raise TranscriptionRefused("M4A_FORMAT_UNSUPPORTED")
         source.seek(0)
         pcm = bytearray()
+        first_pts = None
         converter = av.AudioResampler(format="s16", layout="mono", rate=RATE)
 
         def add(frame: av.AudioFrame) -> None:
+            nonlocal first_pts
+            if frame.pts is None or frame.time_base is None or frame.time_base <= 0:
+                raise TranscriptionRefused("M4A_TIMELINE_UNSUPPORTED")
+            timestamp = round(frame.pts * frame.time_base * RATE)
+            if first_pts is None:
+                first_pts = timestamp
             count = frame.samples
-            if len(pcm) + count * 2 > MAX_SECONDS * RATE * 2:
+            gap = timestamp - first_pts - len(pcm) // 2
+            if gap < -1:
+                raise TranscriptionRefused("M4A_TIMELINE_UNSUPPORTED")
+            # AAC/resampler PTS rounding can differ by one sample. Preserve real
+            # presentation gaps so later transcript timestamps do not move earlier.
+            silence = gap if gap > 1 else 0
+            if len(pcm) // 2 + silence + count > MAX_SECONDS * RATE:
                 raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
             raw = memoryview(frame.planes[0])[:count * 2]
             if len(raw) != count * 2:
                 raise TranscriptionRefused("AUDIO_UNREADABLE")
+            while silence:
+                chunk = min(silence, 32_768)
+                pcm.extend(b"\0" * (chunk * 2))
+                silence -= chunk
             pcm.extend(raw)
 
         # Always pass the existing bounded file object, never its pathname or any URL.

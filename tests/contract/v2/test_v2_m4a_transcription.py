@@ -24,7 +24,7 @@ def _av():
     return av
 
 
-def _make_aac() -> bytes:
+def _make_aac(*, gap_seconds: int = 0) -> bytes:
     av = _av()
     target = io.BytesIO()
     with av.open(target, mode="w", format="ipod") as container:
@@ -32,7 +32,7 @@ def _make_aac() -> bytes:
         stream.codec_context.layout = "stereo"
         for offset in range(0, 48000, 960):
             frame = av.AudioFrame(format="s16", layout="stereo", samples=960)
-            frame.sample_rate, frame.pts = 48000, offset
+            frame.sample_rate, frame.pts = 48000, offset + (gap_seconds * 48000 if offset >= 24000 else 0)
             frame.planes[0].update(b"\x10\x00" * (960 * 2))
             container.mux(stream.encode(frame))
         container.mux(stream.encode(None))
@@ -56,6 +56,18 @@ def test_read_m4a_and_refuse_other_format_and_duration(tmp_path, monkeypatch):
     monkeypatch.setattr(stt_local, "MAX_AUDIO_BYTES", len(raw) - 1)
     with pytest.raises(stt_local.TranscriptionRefused, match="AUDIO_TOO_LARGE"):
         stt_local.read_audio(source)
+
+
+def test_m4a_preserves_a_bounded_gap_in_presentation_time(monkeypatch):
+    continuous = stt_local.read_audio_stream(io.BytesIO(_make_aac()), ".m4a")
+    spaced_data = _make_aac(gap_seconds=5)
+    spaced = stt_local.read_audio_stream(io.BytesIO(spaced_data), ".m4a")
+    assert abs(spaced.frames - continuous.frames - 5 * stt_local.RATE) <= 2
+    assert spaced.pcm[2 * stt_local.RATE:10 * stt_local.RATE] == bytes(8 * stt_local.RATE)
+    assert any(spaced.pcm[11 * stt_local.RATE:])
+    monkeypatch.setattr(stt_local, "MAX_SECONDS", 4)
+    with pytest.raises(stt_local.TranscriptionRefused, match="AUDIO_DURATION_UNSUPPORTED"):
+        stt_local.read_audio_stream(io.BytesIO(spaced_data), ".m4a")
 
 
 def test_m4a_http_preview_requires_explicit_import(audio):  # noqa: F811 - fixture injection
