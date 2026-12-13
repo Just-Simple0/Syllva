@@ -94,6 +94,7 @@ class CanvasArchive:
                     "AND cf.canvas_file_id = ? ORDER BY cf.id DESC LIMIT 1", (pid, cid, local, fid),
                 )
                 if previous is not None and previous["blob_sha256"] == content.sha256:
+                    # Renaming or relabeling previously archived bytes is not a new PDF archive.
                     try:
                         healthy = self._intake.blobs.verify(content.sha256)
                     except BlobError:

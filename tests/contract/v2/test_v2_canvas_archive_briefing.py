@@ -69,3 +69,14 @@ def test_first_pdf_is_not_a_revision_of_a_text_attachment(linked):  # noqa: F811
     assert same_pdf["archive_changes"]["changes"] == added["archive_changes"]["changes"]
     newer = collect(pdf + b" changed", "first.pdf", "application/pdf", "2026-11-05T00:00:00Z")
     assert newer["archive_changes"]["changes"] == [{"title": "first.pdf", "change": "REVISED_PDF"}]
+
+
+
+def test_relabeling_the_same_text_bytes_as_pdf_is_not_a_content_change(linked):  # noqa: F811 - fixture injection
+    raw = b"%PDF-1.4\nASCII fixture that Canvas first describes as text"
+    as_text, _, _ = setup(linked, listing(), Reader(raw, display_name="fixture.txt", **{"content-type": "text/plain"}))
+    assert as_text.run()[0]["status"] == "COMPLETE"
+    as_pdf, _, _ = setup(linked, listing(), Reader(raw, display_name="fixture.pdf", updated_at="2026-11-02T00:00:00Z"))
+    assert as_pdf.run()[0]["status"] == "COMPLETE"
+    assert as_pdf.status()["courses"][0]["archive_changes"] is None
+    assert rows(linked, "SELECT status,change_kind FROM canvas_files ORDER BY id DESC LIMIT 1") == [("UNCHANGED", None)]

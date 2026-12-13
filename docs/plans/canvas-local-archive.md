@@ -10,8 +10,9 @@
 
 ## PDF changes in the return briefing
 
-A first verified local PDF archive and a subsequent verified content revision
-appear separately from Canvas module-list changes. The displayed time describes
+Newly stored PDF bytes and subsequent PDF content revisions appear separately
+from Canvas module-list changes. Changing the filename or MIME label on the
+same previously archived bytes is metadata-only and does not produce an alert. The displayed time describes
 the collection, not the provider’s upload time. Restoring missing bytes that match
 a prior receipt is not a new revision. A later unchanged check can still display
 the last verified changes, marked as previous and scoped to the current link.
