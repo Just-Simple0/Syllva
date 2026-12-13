@@ -14,10 +14,10 @@
       <form id="upload-form"><input id="upload-file" type="file"><input id="upload-course" type="text" placeholder="과목 키(선택)">
         <button type="submit">추가</button></form></section>
     <section id="audio-section"><h2>녹음 파일 전사</h2>
-      <p>기존 WAV 파일만 사용합니다. 16 kHz, 16비트, 모노 PCM, 최대 90분. 새로 녹음하지 않습니다.</p>
+      <p>기존 AAC M4A 또는 WAV(16 kHz, 16비트, 모노 PCM)를 최대 90분까지 전사합니다. 새로 녹음하지 않습니다.</p>
       <p id="audio-status" role="status">전사 설정을 확인하는 중…</p>
       <form id="audio-form" hidden>
-        <label>WAV 파일 <input id="audio-file" type="file" accept=".wav,audio/wav" required></label>
+        <label>녹음 파일 <input id="audio-file" type="file" accept=".wav,.m4a,audio/wav,audio/mp4" required></label>
         <label>언어 <select id="audio-language"><option value="ko">한국어</option><option value="auto">자동 감지</option><option value="en">영어</option></select></label>
         <button id="audio-run" type="submit">로컬 전사</button>
       </form>
@@ -95,7 +95,9 @@
       <p>확정된 시험 범위에서 직접 작성합니다. 저장하면 해당 단원만 바뀝니다.</p>
       <button id="notes-load" type="button">시험 목록 불러오기</button>
       <label>시험 <select id="notes-exam" disabled></select></label>
+      <button id="notes-older" type="button" hidden>이전 시험 더 보기</button>
       <p id="notes-status" role="status"></p>
+      <div id="notes-recovery" hidden></div>
       <div id="notes-document"></div>
       <form id="notes-edit" hidden>
         <label>단원 <select id="notes-section"></select></label>
@@ -103,7 +105,8 @@
         <label>본문 <textarea id="notes-body" maxlength="4000" required></textarea></label>
         <label>수정 이유 <input id="notes-reason" maxlength="300" required></label>
         <label>근거 <select id="notes-citation" required></select></label>
-        <p id="notes-limit" hidden>근거 구간은 처음 120개만 표시됩니다.</p>
+        <button id="notes-prev-source" type="button" hidden>이전 근거 구간</button>
+        <button id="notes-next-source" type="button" hidden>다음 근거 구간</button>
         <button type="submit">변경 미리보기</button>
       </form>
       <div id="notes-review" hidden>

@@ -66,7 +66,17 @@ class ConsolidatedNotes:
             raise NoteRefused("unknown exam")
         return int(row["id"])
 
-    def snapshot(self, exam: str) -> dict[str, Any]:
+    def index(self, before: int | None = None) -> dict[str, Any]:
+        rows = self.writer.query(
+            "SELECT e.id,e.exam_id,c.course_key,d.title FROM exams e JOIN courses c ON c.id=e.course_id "
+            "JOIN exam_scope_drafts d ON d.exam_row_id=e.id AND d.revision=("
+            "SELECT MAX(n.revision) FROM exam_scope_drafts n WHERE n.exam_row_id=e.id) "
+            "WHERE (? IS NULL OR e.id<?) ORDER BY e.id DESC LIMIT 51", (before, before),
+        )
+        return {"exams": [{k: row[k] for k in ("exam_id", "course_key", "title")} for row in rows[:50]],
+                "next_before": rows[49]["id"] if len(rows) > 50 else None}
+
+    def snapshot(self, exam: str, offset: int = 0) -> dict[str, Any]:
         with self.writer.transaction():
             exam_row = self._exam(exam)
             scope = self.exams.practice_scope(exam)
@@ -88,8 +98,9 @@ class ConsolidatedNotes:
                 item["evidence_status"] = "CURRENT" if item["citation"] is not None else "STALE"
                 sections.append(item)
             return {"scope_revision": scope.proof.revision if scope else None, "sections": sections,
-                    "locators": [_wire(loc) for loc in locators[:MAX_LOCATORS]],
-                    "locators_truncated": len(locators) > MAX_LOCATORS}
+                    "locators": [_wire(loc) for loc in locators[offset:offset + MAX_LOCATORS]],
+                    "locators_truncated": len(locators) > offset + MAX_LOCATORS,
+                    "locator_offset": offset}
 
     def edit(self, exam: str, supplied: Any, *, save: bool, session: str,
              alive: Callable[[str], bool], lease: Callable[[str], AbstractContextManager[bool]]) -> dict[str, Any]:
@@ -113,8 +124,7 @@ class ConsolidatedNotes:
             scope = self.exams.practice_scope(exam)
             if scope is None or scope.proof.revision != body["scope_revision"]:
                 raise NoteRefused("exam scope is no longer current")
-            allowed = _ordered(scope.indexed_locators)[:MAX_LOCATORS]
-            match = next((loc for loc in allowed if _wire(loc) == citation), None)
+            match = next((loc for loc in scope.indexed_locators if _wire(loc) == citation), None)
             if match is None:
                 raise NoteRefused("citation not in current scope")
             before = self.writer.query_one(

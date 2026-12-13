@@ -71,7 +71,8 @@ def test_notes_preview_conflicts_stale_and_persistence(study, v2_db):  # noqa: F
     main, second = login(app, sessions, "main"), login(app, sessions, "notes")
     path = "/api/study/notes/" + exam
     assert TestClient(app, base_url=URL).get(path).status_code == 401
-    assert main.get(path).json() == {"scope_revision": None, "sections": [], "locators": [], "locators_truncated": False}
+    assert main.get(path).json() == {"scope_revision": None, "sections": [], "locators": [], "locators_truncated": False,
+                                      "locator_offset": 0}
     confirm()
     locators = main.get(path).json()["locators"]
     a = next(x for x in locators if x["material_id"] == chapter and x["start"] == 2)
@@ -145,6 +146,54 @@ def test_notes_preview_conflicts_stale_and_persistence(study, v2_db):  # noqa: F
     assert save(fresh, {**next_edit, "scope_revision": new_rev}).status_code == 201
     now = fresh.get(path).json()["sections"]
     assert now[0]["evidence_status"] == "CURRENT" and now[1] == stale["sections"][1]
+
+
+def test_notes_show_old_exam_and_cite_a_later_source_page(study, v2_db):  # noqa: F811 - fixture injection
+    intake, _, _, _, _ = study
+    candidate = intake.receive(io.BytesIO(make_pdf_bytes([f"Synthetic page {n}" for n in range(1, 122)])),
+                               display_name="Lec.3 fixture.pdf", mime_type="application/pdf", course_hint="NET")
+    assert intake.classify(candidate.candidate_id).state == "AUTO_CONFIRMED"
+    material = intake.process(candidate.candidate_id).material_id
+    drafts = ExamDrafts(v2_db.writer(), intake.blobs)
+    request = {"exam_id": None, "expected_revision": 0, "course_key": "NET", "title": "Older",
+               "notice_revision": "synthetic", "ranges": [
+                   {"material_id": material, "source_version": 1, "unit": "PAGE", "start": 1, "end": 121},
+               ]}
+    exam, rev = drafts.save(request)
+    for n in range(51):
+        drafts.save({**request, "title": f"Later {n}"})
+    key = bytes(range(32))
+    gate = GateService(v2_db.writer(), lambda _: True, secret=Secret(key), shell_version="test",
+                       exam_target=lambda writer, e: ExamDrafts(writer, intake.blobs).confirmation_target(e))
+    nonce = gate.begin("synthetic", "main", "CONFIRM_EXAM_SCOPE", exam, {"exam_id": exam, "material_ids": [material]})
+    sig = base64.urlsafe_b64encode(mac.compute(key, nonce, str(gate.view(nonce, "main")["request_hash"])))
+    assert gate.confirm(nonce, "main", sig.decode().rstrip("="))["status"] == "COMMITTED"
+    sessions = SessionStore()
+    app = create_app(sessions, port=49154, allowed_origins=(ORIGIN,), library=LibraryApi(
+        v2_db, intake.blobs, intake, kick=lambda: None, upload_limit=intake.config.max_bytes,
+    ))
+    c = TestClient(app, base_url=URL, headers={"Origin": ORIGIN})
+    c.headers["X-Syllva-CSRF"] = c.post("/api/session", json={"bootstrap": sessions.issue_bootstrap("main")}).json()["csrf"]
+    index = "/api/study/notes-index"
+    first = c.get(index).json()
+    assert len(first["exams"]) == 50 and not any(e["exam_id"] == exam for e in first["exams"])
+    older = c.get(index, params={"before": first["next_before"]}).json()
+    assert len(older["exams"]) == 2 and older["exams"][-1]["exam_id"] == exam and older["next_before"] is None
+    assert c.get(index, params={"before": "NaN"}).status_code == 400
+    path = "/api/study/notes/" + exam
+    assert c.get(path, params={"offset": -1}).status_code == 400
+    top = c.get(path).json()
+    assert len(top["locators"]) == 120 and top["locators_truncated"]
+    later = c.get(path, params={"offset": 120}).json()
+    assert later["locator_offset"] == 120 and not later["locators_truncated"]
+    [citation] = later["locators"]
+    assert citation["start"] == citation["end"] == 121
+    edit = {"scope_revision": rev, "section": 1, "expected_revision": 0, "title": "Final page",
+            "body": "This is sourced from the last page.", "change_reason": "Initial note", "citation": citation}
+    preview = c.post(path + "/preview", json=edit)
+    assert preview.status_code == 200
+    assert c.post(path + "/save", json={**edit, "preview_token": preview.json()["preview_token"]}).status_code == 201
+    assert c.get(path).json()["sections"][0]["citation"] == citation
 
 
 def test_notes_webview_preview_save() -> None:

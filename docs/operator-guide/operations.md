@@ -49,7 +49,8 @@ Other sections and previous revisions are preserved.
 If the exam scope or source changes, the old text stays available and the
 citation is marked for review. Reconfirm the scope and select current
 evidence before saving that section again. The first version supports up to
-24 sections per exam and one citation per section. It does not generate notes
+24 sections per exam and one citation per section. The exam picker and citation
+choices can show older exams and later source pages. It does not generate notes
 or export PDFs.
 
 ## Desktop v2 library backup and recovery
