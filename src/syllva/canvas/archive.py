@@ -111,6 +111,18 @@ class CanvasArchive:
                     save(fid, status="STORED", source_version_id=previous["source_version_id"],
                          candidate_id=previous["candidate_id"], **fields)
                     return
+                pdf_change = None
+                if meta.mime_type == "application/pdf":
+                    previous_pdf = self._writer.query_one(
+                        "SELECT v.blob_sha256 FROM canvas_files cf JOIN source_versions v ON v.id=cf.source_version_id "
+                        "WHERE cf.canvas_profile_id=? AND cf.canvas_course_id=? AND cf.course_id=? AND cf.canvas_file_id=? "
+                        "AND cf.mime_type='application/pdf' AND cf.status IN ('STORED','UNCHANGED') "
+                        "ORDER BY cf.id DESC LIMIT 1", (pid, cid, local, fid),
+                    )
+                    if previous_pdf is None:
+                        pdf_change = "NEW_LOCAL_PDF"
+                    elif previous_pdf["blob_sha256"] != content.sha256:
+                        pdf_change = "REVISED_PDF"
             review = "CANVAS_REVISION_REVIEW" if previous is not None else None
             prior_stamp = previous["canvas_updated_at"] if previous is not None else None
             revision_proven = bool(prior_stamp and meta.updated_at and meta.updated_at > prior_stamp)
@@ -119,8 +131,7 @@ class CanvasArchive:
                 if version is None:
                     save(fid, status="FAILED", reason="INTAKE_REJECTED", **fields)
                 else:
-                    change = ("NEW_LOCAL_PDF" if previous is None else "REVISED_PDF") if meta.mime_type == "application/pdf" else None
-                    save(fid, status="STORED", source_version_id=version, candidate_id=candidate_id, change_kind=change, **fields)
+                    save(fid, status="STORED", source_version_id=version, candidate_id=candidate_id, change_kind=pdf_change, **fields)
 
             if self._intake.store_canvas_receipt(
                 scope=scope, course_hint=str(link["course_key"]), current=live, write_receipt=receipt,

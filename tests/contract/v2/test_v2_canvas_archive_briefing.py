@@ -48,3 +48,24 @@ def test_pdf_archive_briefing_detects_changed_bytes_not_metadata_or_repair(linke
     # The old period may remain on disk, but it must not show under a new link generation.
     linked.connection.execute("UPDATE canvas_courses SET generation='new-fixture-generation' WHERE canvas_course_id=?", (CID,))
     assert locked.status()["courses"][0]["archive_changes"] is None
+
+
+
+def test_first_pdf_is_not_a_revision_of_a_text_attachment(linked):  # noqa: F811 - fixture injection
+    def collect(payload, name, mime, date):
+        fixture = Reader(payload, display_name=name, updated_at=date, **{"content-type": mime})
+        sync, _, _ = setup(linked, listing(), fixture)
+        assert sync.run()[0]["status"] == "COMPLETE"
+        return sync.status()["courses"][0]
+
+    text = b"previous text attachment"
+    pdf = b"%PDF-1.4\nsynthetic PDF"
+    assert collect(text, "first.txt", "text/plain", "2026-11-01T00:00:00Z")["archive_changes"] is None
+    added = collect(pdf, "first.pdf", "application/pdf", "2026-11-02T00:00:00Z")
+    assert added["archive_changes"]["changes"] == [{"title": "first.pdf", "change": "NEW_LOCAL_PDF"}]
+    collect(text, "first.txt", "text/plain", "2026-11-03T00:00:00Z")
+    same_pdf = collect(pdf, "first.pdf", "application/pdf", "2026-11-04T00:00:00Z")
+    assert same_pdf["archive_changes"]["previous"]
+    assert same_pdf["archive_changes"]["changes"] == added["archive_changes"]["changes"]
+    newer = collect(pdf + b" changed", "first.pdf", "application/pdf", "2026-11-05T00:00:00Z")
+    assert newer["archive_changes"]["changes"] == [{"title": "first.pdf", "change": "REVISED_PDF"}]
