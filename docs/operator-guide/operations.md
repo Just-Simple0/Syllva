@@ -39,6 +39,35 @@ Edit absolute paths and validate manual `syllva run` behavior before registering
 
 Do not enable the optional LMS schedule until its separate gates pass.
 
+## Desktop v2 library backup and recovery
+
+The desktop library stores both `state.sqlite3` and `blobs/` under the
+same data directory. The original materials and derived evidence in
+`blobs/` are not included in a SQLite snapshot. Saving one archived PDF
+also does not back up the library or study history.
+
+1. Quit Syllva and stop any other Core processes writing to this data
+   directory. Make a SQLite backup and copy the matching `blobs/` tree
+   before allowing writers to resume.
+2. Preserve the current data directory. With the same Syllva version,
+   place the snapshot as `state.sqlite3` and the matching tree as
+   `blobs/` in a separate, empty data directory. Run the test Core under
+   a separate OS user with its own credential store, or in a VM that
+   does not share the live credential store. Create the restore directory
+   and place the copied files under that test user's ownership with
+   private permissions; do not change ownership of the original library.
+   Point the test Core at that copy with `SYLLVA_DATA_DIR`. The data directory alone does not
+   isolate credentials: startup can clean up a pending Canvas profile
+   in the OS credential store, even while offline.
+3. With external providers disconnected, verify an actual archived PDF,
+   a transcript excerpt, and a submitted practice record with its
+   evidence. A database-only restore can retain history without the
+   files needed to display its evidence.
+
+Keep backup copies private. This procedure does not restore OS
+credentials, items that were never archived, or remote provider state.
+The following sections cover the older worker-based workflow.
+
 ## Backups
 
 Back up together:
