@@ -1,4 +1,4 @@
-"""Opt-in offline speech-to-text for a user-selected PCM WAV, not a recorder."""
+"""Opt-in offline speech-to-text for an existing PCM WAV or AAC M4A."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import math
 import os
 import stat
+import sys
 import tempfile
 import unicodedata
 import wave
@@ -25,6 +26,7 @@ MAX_METADATA_BYTES = 16 * 1024 * 1024
 MAX_SEGMENTS = 20_000
 MAX_RESULT_CHARS = 2_000_000
 LANGUAGES = ("ko", "en", "auto")
+AUDIO_SUFFIXES = frozenset({".wav", ".m4a"})
 
 
 class TranscriptionRefused(Exception):
@@ -98,6 +100,106 @@ def read_wav_stream(source: BinaryIO) -> Recording:
     except (OSError, EOFError, wave.Error):
         raise TranscriptionRefused("AUDIO_UNREADABLE") from None
     return Recording(raw, count)
+
+
+def _reject_additional_media(_url: str, _flags: int, _options: dict[str, str]) -> BinaryIO:
+    raise OSError("external input is not allowed")
+
+
+def _read_m4a(source: BinaryIO) -> Recording:
+    try:
+        import av
+    except (ImportError, OSError):
+        raise TranscriptionRefused("M4A_DECODER_UNAVAILABLE") from None
+    if sys.byteorder != "little":  # the speech engine consumes little-endian s16
+        raise TranscriptionRefused("M4A_DECODER_UNAVAILABLE")
+    try:
+        header = source.read(12)
+        if len(header) != 12 or header[4:8] != b"ftyp":
+            raise TranscriptionRefused("M4A_FORMAT_UNSUPPORTED")
+        source.seek(0)
+        pcm = bytearray()
+        converter = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+
+        def add(frame: av.AudioFrame) -> None:
+            count = frame.samples
+            if len(pcm) + count * 2 > MAX_SECONDS * RATE * 2:
+                raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
+            raw = memoryview(frame.planes[0])[:count * 2]
+            if len(raw) != count * 2:
+                raise TranscriptionRefused("AUDIO_UNREADABLE")
+            pcm.extend(raw)
+
+        # Always pass the existing bounded file object, never its pathname or any URL.
+        with av.open(source, format="mov", io_open=_reject_additional_media,
+                     options={"enable_drefs": "0", "use_absolute_path": "0", "codec_whitelist": "aac",
+                              "probesize": "1048576", "analyzeduration": "1000000"}, timeout=(10.0, 10.0)) as container:
+            streams = container.streams
+            if len(streams) != 1 or not streams.audio or streams.audio[0].codec_context.name != "aac":
+                raise TranscriptionRefused("M4A_FORMAT_UNSUPPORTED")
+            stream = streams.audio[0]
+            if (stream.duration is not None and stream.time_base is not None
+                    and stream.duration * stream.time_base > MAX_SECONDS):
+                raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
+            channels, rate = stream.codec_context.channels, stream.codec_context.sample_rate
+            if channels not in (1, 2) or not 8_000 <= rate <= 96_000:
+                raise TranscriptionRefused("M4A_FORMAT_UNSUPPORTED")
+            decoded = 0
+            for frame in container.decode(stream):
+                if frame.sample_rate != rate or len(frame.layout.channels) != channels:
+                    raise TranscriptionRefused("M4A_FORMAT_UNSUPPORTED")
+                decoded += frame.samples
+                # Honor the real decoded limit even when metadata is missing or inaccurate.
+                if decoded > rate * MAX_SECONDS:
+                    raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
+                for result in converter.resample(frame):
+                    add(result)
+            for result in converter.resample(None):
+                add(result)
+        if not pcm:
+            raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
+        return Recording(bytes(pcm), len(pcm) // 2)
+    except TranscriptionRefused:
+        raise
+    except Exception:  # noqa: BLE001 - decoder diagnostics may include local paths or media metadata
+        raise TranscriptionRefused("AUDIO_UNREADABLE") from None
+
+
+def read_audio_stream(source: BinaryIO, suffix: str) -> Recording:
+    """Decode one bounded, seekable local recording from an admitted stream."""
+    if suffix == ".wav":
+        return read_wav_stream(source)
+    if suffix == ".m4a":
+        return _read_m4a(source)
+    raise TranscriptionRefused("AUDIO_FORMAT_UNSUPPORTED")
+
+
+def read_audio(path: Path) -> Recording:
+    suffix = path.suffix.lower()
+    if suffix == ".wav":
+        return read_wav(path)
+    if suffix not in AUDIO_SUFFIXES:
+        raise TranscriptionRefused("AUDIO_FORMAT_UNSUPPORTED")
+    try:
+        with _open_local(path, "AUDIO_NOT_REGULAR") as source:
+            before = os.fstat(source.fileno())
+            if before.st_size > MAX_AUDIO_BYTES:
+                raise TranscriptionRefused("AUDIO_TOO_LARGE")
+            # Snapshot before decoding so a concurrently extended file cannot escape admission.
+            with tempfile.TemporaryFile(mode="w+b") as captured:
+                copied = 0
+                while chunk := source.read(64 * 1024):
+                    copied += len(chunk)
+                    if copied > before.st_size:
+                        raise TranscriptionRefused("AUDIO_UNREADABLE")
+                    captured.write(chunk)
+                after = os.fstat(source.fileno())
+                if copied != before.st_size or before.st_mtime_ns != after.st_mtime_ns or before.st_size != after.st_size:
+                    raise TranscriptionRefused("AUDIO_UNREADABLE")
+                captured.seek(0)
+                return read_audio_stream(captured, suffix)
+    except OSError:
+        raise TranscriptionRefused("AUDIO_UNREADABLE") from None
 
 
 def _asset(path: Path, cap: int, *, required: bool = True) -> bytes | None:
@@ -233,7 +335,7 @@ def transcribe_file(input_path: Path, output: Path, engine: Engine, *, language:
         raise TranscriptionRefused("MARKDOWN_OUTPUT_REQUIRED")
     if os.path.lexists(output):
         raise TranscriptionRefused("OUTPUT_EXISTS")
-    draft = render(read_wav(input_path), engine, language=language)
+    draft = render(read_audio(input_path), engine, language=language)
     temp: str | None = None
     try:
         # No overwrite even if another process created the target after preflight.
