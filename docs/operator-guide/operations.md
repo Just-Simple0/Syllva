@@ -51,8 +51,12 @@ also does not back up the library or study history.
    before allowing writers to resume.
 2. Preserve the current data directory. With the same Syllva version,
    place the snapshot as `state.sqlite3` and the matching tree as
-   `blobs/` in a separate, empty data directory. Point a test Core at that
-   directory with `SYLLVA_DATA_DIR`.
+   `blobs/` in a separate, empty data directory. Run the test Core under
+   a separate OS user with its own credential store, or in a VM that
+   does not share the live credential store. Point it at the restored
+   directory with `SYLLVA_DATA_DIR`. The data directory alone does not
+   isolate credentials: startup can clean up a pending Canvas profile
+   in the OS credential store, even while offline.
 3. With external providers disconnected, verify an actual archived PDF,
    a transcript excerpt, and a submitted practice record with its
    evidence. A database-only restore can retain history without the
