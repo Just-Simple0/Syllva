@@ -46,6 +46,7 @@ TABLE_OWNERS: dict[str, Owner] = {
     "exam_scope_drafts": Owner.CATALOG,
     "practice_sets": Owner.CATALOG,
     "practice_attempts": Owner.CATALOG,
+    "practice_question_results": Owner.CATALOG,
     "intake_candidates": Owner.CATALOG,  # intake review queue (spec §11): ingester + the user's confirmation
     "blob_refs": Owner.SYSTEM,
     "jobs": Owner.SYSTEM,
@@ -130,6 +131,7 @@ TABLE_WRITERS: dict[str, frozenset[Actor]] = {
     "exam_scope_drafts": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
     "practice_sets": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
     "practice_attempts": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
+    "practice_question_results": frozenset({Actor.UI_USER, Actor.SYSTEM_MIGRATION}),
     "canvas_items": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_collections": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
     "canvas_inbox_baselines": frozenset({Actor.CANVAS_COLLECTOR, Actor.SYSTEM_MIGRATION}),
@@ -142,6 +144,9 @@ TABLE_WRITERS: dict[str, frozenset[Actor]] = {
 ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = {
     (Actor.UI_USER, "practice_sets"): (
         frozenset({"draft_id", "gate_id", "question_json", "created_at"}), frozenset(),
+    ),
+    (Actor.UI_USER, "practice_question_results"): (
+        frozenset({"attempt_id", "results_json"}), frozenset(),
     ),
     (Actor.UI_USER, "practice_attempts"): (
         frozenset({"attempt_id", "set_id", "window_digest", "session_digest", "retry_of", "started_at"}),

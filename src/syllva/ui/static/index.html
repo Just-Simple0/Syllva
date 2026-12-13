@@ -95,14 +95,17 @@
       <button id="practice-load" type="button">시험 목록 불러오기</button>
       <label>시험 <select id="practice-exam" disabled></select></label>
       <p id="practice-status" role="status"></p>
-      <form id="practice-author" hidden>
+      <form id="practice-author" novalidate hidden>
         <label>문제 <textarea id="practice-question" maxlength="2000" required></textarea></label>
         <label>보기 (한 줄에 하나, 2~8개) <textarea id="practice-options" required></textarea></label>
         <label>정답 보기 번호 (1부터) <input id="practice-correct" type="number" min="1" max="8" step="1" required></label>
         <label>해설 <textarea id="practice-explanation" maxlength="3000" required></textarea></label>
         <label>근거 구간 <select id="practice-locator" required></select></label>
         <p id="practice-locator-limit" hidden>근거 구간은 처음 120개만 표시됩니다.</p>
-        <button type="submit">문제 저장</button>
+        <p>최대 10문항을 묶을 수 있습니다. 같은 시험 범위에서 저장한 세트는 편집할 수 없습니다.</p>
+        <ol id="practice-staged" aria-label="추가할 문항"></ol>
+        <button id="practice-stage" type="button">문항 추가</button>
+        <button type="submit">문제 세트 저장</button>
       </form>
       <button id="practice-start" type="button" hidden>새 시도 시작</button>
       <form id="practice-attempt" hidden>

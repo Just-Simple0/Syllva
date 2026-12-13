@@ -1,4 +1,4 @@
-"""Durable, single-question practice with explicit safe wire projections."""
+"""Durable, local objective practice with explicit safe wire projections."""
 
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ from syllva.study.practice import (
 _ATTEMPT = re.compile(r"[a-f0-9]{32}")
 _LOCATOR_KEYS = {"material_id", "unit", "start", "end", "part"}
 MAX_LOCATORS = 120
+MAX_MOCK_QUESTIONS = 10
+LOCATOR_ORDER = ('material_id', 'unit', 'start', 'end', 'part')
 EXCERPT_LIMIT = 4_000
 
 
@@ -46,9 +48,21 @@ def _window_digest(window: str) -> str:
     return hashlib.sha256(b"practice-window\0" + window.encode("utf-8")).hexdigest()
 
 
-def _prompt(wire_id: str, prompt: Prompt) -> dict[str, Any]:
-    return {"attempt_id": wire_id, "prompt": {"question_id": prompt.question_id,
-                                              "text": prompt.text, "choices": list(prompt.choices)}}
+def _prompts(wire_id: str, prompts: tuple[Prompt, ...]) -> dict[str, Any]:
+    visible = [{"question_id": item.question_id, "text": item.text, "choices": list(item.choices)}
+               for item in prompts]
+    if len(visible) == 1:
+        return {"attempt_id": wire_id, "prompt": visible[0]}
+    return {"attempt_id": wire_id, "prompts": visible}
+
+
+def _answer(result: Result) -> dict[str, Any]:
+    return {"question_id": result.question_id, "selected_choice": result.selected_choice,
+            "outcome": result.outcome.value}
+
+
+def _score(results: tuple[Result, ...]) -> dict[str, int]:
+    return {"correct": sum(item.outcome is Outcome.CORRECT for item in results), "total": len(results)}
 
 
 def _ids(exam: str, attempt: str | None = None) -> None:
@@ -66,19 +80,29 @@ def _ordered_locators(current: CurrentScope) -> list[Locator]:
     return sorted(current.indexed_locators, key=lambda x: (x.source.material_id, x.unit, x.start, x.end, x.part or 0))
 
 
-def _parse_question(current: CurrentScope, body: Any) -> AuthoredQuestion:
+def _parse_question(body: Any, allowed: dict[tuple, Locator], number: int) -> AuthoredQuestion:
     expected = {"question", "choices", "correct_choice", "explanation", "locator"}
     if not isinstance(body, dict) or set(body) != expected or not isinstance(body["choices"], list):
         raise PracticeRefused("invalid practice question")
     loc = body["locator"]
     if (not isinstance(loc, dict) or set(loc) != _LOCATOR_KEYS
-            or not all(type(loc[k]) is int for k in ("start", "end", "part"))):
+            or not all(type(loc[k]) is int for k in ("start", "end", "part"))
+            or not all(isinstance(loc[k], str) for k in ("material_id", "unit"))):
         raise PracticeRefused("choose an exact source chunk")
-    evidence = next((i for i in _ordered_locators(current)[:MAX_LOCATORS] if _wire_locator(i) == loc), None)
+    evidence = allowed.get(tuple(loc[k] for k in LOCATOR_ORDER))
     if evidence is None:
         raise PracticeRefused("source chunk is outside the current scope")
-    return AuthoredQuestion(Prompt("Q1", body["question"], tuple(body["choices"])),
+    return AuthoredQuestion(Prompt(f"Q{number}", body["question"], tuple(body["choices"])),
                             body["correct_choice"], body["explanation"], evidence)
+
+
+def _author(current: CurrentScope, supplied: Any) -> Practice:
+    questions = supplied if isinstance(supplied, list) else [supplied]
+    if isinstance(supplied, list) and not 2 <= len(questions) <= MAX_MOCK_QUESTIONS:
+        raise PracticeRefused("invalid mock exam size")
+    allowed = {(loc.source.material_id, loc.unit, loc.start, loc.end, loc.part): loc
+               for loc in _ordered_locators(current)[:MAX_LOCATORS]}
+    return Practice.author(current, tuple(_parse_question(q, allowed, i) for i, q in enumerate(questions, 1)))
 
 
 class PracticeStore:
@@ -101,7 +125,7 @@ class PracticeStore:
 
     @staticmethod
     def _practice(current: CurrentScope, value: str) -> Practice:
-        return Practice.author(current, (_parse_question(current, json.loads(value)),))
+        return _author(current, json.loads(value))
 
     def _pending(self, set_id: int, window: str) -> Any:
         return self.writer.query_one(
@@ -112,8 +136,7 @@ class PracticeStore:
     def _resume(self, current: CurrentScope, question_json: str, pending: Any) -> dict[str, Any]:
         state = replace(self._practice(current, question_json), _attempts=(self._stored_attempt(pending),))
         identity = pending["attempt_id"]
-        [prompt] = state.prompts(current, identity)
-        return _prompt(identity, prompt)
+        return _prompts(identity, state.prompts(current, identity))
 
     def summary(self, exam: str, session: str, window: str) -> dict[str, Any]:
         _ids(exam)
@@ -128,15 +151,26 @@ class PracticeStore:
                     pending = self._resume(current, authored_row["question_json"], row)
             selected = _ordered_locators(current) if current is not None and not authored else []
             rows = self.writer.query(
-                "SELECT a.attempt_id, a.retry_of, a.outcome, a.selected_choice, d.revision "
+                "SELECT a.attempt_id, a.retry_of, a.outcome, a.selected_choice, d.revision, x.results_json, "
+                "substr(p.question_json,1,1)='[' AS is_mock "
                 "FROM practice_attempts a JOIN practice_sets p ON p.id=a.set_id "
                 "JOIN exam_scope_drafts d ON d.id=p.draft_id JOIN exams e ON e.id=d.exam_row_id "
+                "LEFT JOIN practice_question_results x ON x.attempt_id=a.attempt_id "
                 "WHERE e.exam_id=? AND a.window_digest=? AND a.submitted_at IS NOT NULL "
                 "ORDER BY a.submitted_at DESC, a.attempt_id DESC LIMIT 51", (exam, _window_digest(window)),
             )
+            history = []
+            for row in rows[:50]:
+                item = dict(row)
+                is_mock = item.pop("is_mock")
+                encoded = item.pop("results_json")
+                if is_mock or encoded is not None:
+                    item.pop("selected_choice")
+                    item["score"] = _score(self._stored_results(row))
+                history.append(item)
             return {"current": current is not None, "revision": current.proof.revision if current is not None else None,
                     "authored": authored, "locators": [_wire_locator(loc) for loc in selected[:MAX_LOCATORS]],
-                    "locators_truncated": len(selected) > MAX_LOCATORS, "attempts": [dict(r) for r in rows[:50]],
+                    "locators_truncated": len(selected) > MAX_LOCATORS, "attempts": history,
                     "attempts_truncated": len(rows) > 50, "pending": pending}
 
     @staticmethod
@@ -154,8 +188,12 @@ class PracticeStore:
             if not session_alive(session):
                 raise PracticeRefused("practice session is no longer active")
             current = self._current(exam, body["revision"])
-            supplied = {k: v for k, v in body.items() if k != "revision"}
-            Practice.author(current, (_parse_question(current, supplied),))
+            supplied: Any = {k: v for k, v in body.items() if k != "revision"}
+            if set(supplied) == {"questions"}:
+                supplied = supplied["questions"]
+                if not isinstance(supplied, list):
+                    raise PracticeRefused("invalid mock exam")
+            _author(current, supplied)
             if self._set(current) is not None:
                 raise PracticeRefused("this exam revision already has a question")
             encoded = json.dumps(supplied, ensure_ascii=False, separators=(",", ":"))
@@ -201,47 +239,83 @@ class PracticeStore:
                 raise PracticeRefused("attempt limit reached for this question")
             if previous is not None:
                 old = self.writer.query_one(
-                    "SELECT attempt_id, retry_of, selected_choice, outcome FROM practice_attempts "
-                    "WHERE attempt_id=? AND set_id=? AND window_digest=? AND submitted_at IS NOT NULL",
+                    "SELECT a.attempt_id, retry_of, selected_choice, outcome, x.results_json, "
+                    "substr(p.question_json,1,1)='[' AS is_mock FROM practice_attempts a "
+                    "JOIN practice_sets p ON p.id=a.set_id LEFT JOIN practice_question_results x ON x.attempt_id=a.attempt_id "
+                    "WHERE a.attempt_id=? AND a.set_id=? AND window_digest=? AND submitted_at IS NOT NULL",
                     (previous, row["id"], _window_digest(window)),
                 )
                 if old is None:
                     raise PracticeRefused("retry requires a submitted attempt on this revision")
                 state = replace(state, _attempts=(self._stored_attempt(old),))
             started, identity = state.start(current, retry_of=previous)
-            [prompt] = started.prompts(current, identity)
+            visible = _prompts(identity, started.prompts(current, identity))
             self._fence_write(fence, session, session_lease)
             self.writer.insert(Owner.CATALOG, Actor.UI_USER, "practice_attempts", {
                 "attempt_id": identity, "set_id": row["id"], "session_digest": digest,
                 "window_digest": _window_digest(window), "retry_of": previous, "started_at": _stamp(),
             })
-            return _prompt(identity, prompt)
+            return visible
 
     @staticmethod
-    def _stored_attempt(row: Any) -> Attempt:
-        outcome = Outcome(row["outcome"]) if row["outcome"] is not None else None
-        results = (Result("Q1", row["selected_choice"], outcome),) if outcome is not None else None
-        return Attempt(row["attempt_id"], row["retry_of"], results)
+    def _stored_results(row: Any) -> tuple[Result, ...]:
+        encoded = row["results_json"]
+        if bool(row["is_mock"]) != (encoded is not None):
+            raise PracticeRefused("stored attempt results unavailable")
+        if encoded is None:
+            return (Result("Q1", row["selected_choice"], Outcome(row["outcome"])),)
+        try:
+            values = json.loads(encoded)
+            if not isinstance(values, list) or not 2 <= len(values) <= MAX_MOCK_QUESTIONS:
+                raise ValueError
+            results = []
+            for i, item in enumerate(values, 1):
+                identifier = f"Q{i}"
+                if not isinstance(item, dict) or item.get("question_id") != identifier:
+                    raise ValueError
+                choice, outcome = item["selected_choice"], Outcome(item["outcome"])
+                if ((choice is None) != (outcome is Outcome.UNANSWERED)
+                        or (choice is not None and (type(choice) is not int or not 0 <= choice < 8))):
+                    raise ValueError
+                results.append(Result(identifier, choice, outcome))
+            return tuple(results)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise PracticeRefused("stored attempt results unavailable") from None
+
+    @classmethod
+    def _stored_attempt(cls, row: Any) -> Attempt:
+        return Attempt(row["attempt_id"], row["retry_of"],
+                       cls._stored_results(row) if row["outcome"] is not None else None)
 
     def _row(self, exam: str, attempt: str, window: str) -> Any:
         _ids(exam, attempt)
         row = self.writer.query_one(
             "SELECT a.attempt_id, a.retry_of, a.session_digest, a.outcome, a.selected_choice, d.revision, "
-            "p.draft_id, p.gate_id, p.question_json FROM practice_attempts a JOIN practice_sets p ON p.id=a.set_id "
+            "p.draft_id, p.gate_id, p.question_json, x.results_json, substr(p.question_json,1,1)='[' AS is_mock "
+            "FROM practice_attempts a JOIN practice_sets p ON p.id=a.set_id "
             "JOIN exam_scope_drafts d ON d.id=p.draft_id JOIN exams e ON e.id=d.exam_row_id "
+            "LEFT JOIN practice_question_results x ON x.attempt_id=a.attempt_id "
             "WHERE a.attempt_id=? AND e.exam_id=? AND a.window_digest=?", (attempt, exam, _window_digest(window)),
         )
         if row is None:
             raise PracticeRefused("unknown attempt")
         return row
 
-    def _feedback(self, current: CurrentScope, row: Any) -> dict[str, Any]:
+    def _feedback(self, current: CurrentScope, row: Any) -> list[dict[str, Any]]:
         state = replace(self._practice(current, row["question_json"]), _attempts=(self._stored_attempt(row),))
-        [item] = state.feedback(current, row["attempt_id"])
-        locator = _wire_locator(item.evidence)
-        evidence = self._excerpt(item.evidence) if item.result.outcome is Outcome.WRONG else None
-        return {"correct_choice": item.correct_choice, "explanation": item.explanation,
-                "locator": locator if evidence is not None else None, "evidence": evidence}
+        try:
+            items = state.feedback(current, row["attempt_id"])
+        except ValueError:
+            raise PracticeRefused("stored attempt results do not match the set") from None
+        feedback = []
+        for prompt, item in zip(state.prompts(current, row["attempt_id"]), items, strict=True):
+            locator = _wire_locator(item.evidence)
+            evidence = self._excerpt(item.evidence) if item.result.outcome is Outcome.WRONG else None
+            feedback.append({"correct_choice": item.correct_choice, "explanation": item.explanation,
+                             "locator": locator if evidence is not None else None, "evidence": evidence})
+            if len(items) > 1:
+                feedback[-1].update({"question_id": prompt.question_id, "question": prompt.text})
+        return feedback
 
     def _excerpt(self, expected: Locator) -> str | None:
         # Reuse the exact SHA-verified local index, not a general material/lecture read.
@@ -272,13 +346,21 @@ class PracticeStore:
                 raise PracticeRefused("submit before requesting results")
             current = self.exams.practice_scope(exam)
             same = current is not None and current.proof.draft_id == row["draft_id"] and current.proof.gate_id == row["gate_id"]
-            return {**{key: row[key] for key in ("attempt_id", "retry_of", "revision", "outcome", "selected_choice")},
-                    "feedback": self._feedback(current, row) if same and current is not None else None}
+            details = self._feedback(current, row) if same and current is not None else None
+            return self._result_wire(row, self._stored_results(row), details)
+
+    @staticmethod
+    def _result_wire(row: Any, results: tuple[Result, ...], details: list[dict[str, Any]] | None) -> dict[str, Any]:
+        wire = {key: row[key] for key in ("attempt_id", "retry_of", "revision", "outcome")}
+        if len(results) == 1:
+            return {**wire, "selected_choice": results[0].selected_choice, "feedback": details[0] if details else None}
+        return {**wire, "score": _score(results), "results": [_answer(answer) for answer in results],
+                "feedback": details}
 
     def submit(self, exam: str, attempt: str, session: str, window: str, body: Any,
                *, session_alive: Callable[[str], bool],
               session_lease: Callable[[str], AbstractContextManager[bool]]) -> dict[str, Any]:
-        if not isinstance(body, dict) or set(body) != {"selected_choice"}:
+        if not isinstance(body, dict) or not (set(body) in ({"selected_choice"}, {"choices"})):
             raise PracticeRefused("invalid answers")
         with ExitStack() as fence, self.writer.transaction():
             # The request may have queued after admission and outlived its UI session.
@@ -291,10 +373,23 @@ class PracticeStore:
             if current.proof.draft_id != row["draft_id"] or current.proof.gate_id != row["gate_id"]:
                 raise PracticeRefused("exam scope is no longer current")
             state = replace(self._practice(current, row["question_json"]), _attempts=(self._stored_attempt(row),))
-            graded = state.submit(current, attempt, {"Q1": body["selected_choice"]})
+            prompts = state.prompts(current, attempt)
+            if (len(prompts) == 1) != ("selected_choice" in body):
+                raise PracticeRefused("answer format does not match the practice set")
+            choices = {"Q1": body["selected_choice"]} if len(prompts) == 1 else body["choices"]
+            if not isinstance(choices, dict):
+                raise PracticeRefused("invalid answers")
+            graded = state.submit(current, attempt, choices)
             attempts = graded.history()
             assert attempts and attempts[0].results is not None
-            [answer] = attempts[0].results
+            answers = attempts[0].results
+            # Keep the legacy header for ordering/immutability. For a mock exam
+            # the representative choice is not exposed or used for per-item marks.
+            outcomes = {answer.outcome for answer in answers}
+            outcome = (Outcome.WRONG if Outcome.WRONG in outcomes else
+                       Outcome.UNANSWERED if Outcome.UNANSWERED in outcomes else Outcome.CORRECT)
+            representative = next((answer.selected_choice for answer in answers if answer.selected_choice is not None),
+                                  None) if outcome is not Outcome.UNANSWERED else None
             # The writer transaction serializes this watermark across windows and revisions.
             # It records submission order even when the host clock ties or moves backwards.
             latest = self.writer.query_one("SELECT MAX(submitted_at) AS stamp FROM practice_attempts WHERE submitted_at IS NOT NULL")
@@ -303,9 +398,11 @@ class PracticeStore:
                 stamp = (datetime.fromisoformat(latest["stamp"]) + timedelta(microseconds=1)).isoformat(timespec="microseconds")
             self._fence_write(fence, session, session_lease)
             self.writer.update(Owner.CATALOG, Actor.UI_USER, "practice_attempts", {"attempt_id": attempt},
-                               {"selected_choice": answer.selected_choice, "outcome": answer.outcome.value,
-                                "submitted_at": stamp})
-            saved = {"attempt_id": attempt, "retry_of": row["retry_of"], "revision": row["revision"],
-                     "outcome": answer.outcome.value, "selected_choice": answer.selected_choice, "feedback": None}
+                               {"selected_choice": representative, "outcome": outcome.value, "submitted_at": stamp})
+            if len(answers) > 1:
+                self.writer.insert(Owner.CATALOG, Actor.UI_USER, "practice_question_results", {
+                    "attempt_id": attempt, "results_json": json.dumps([_answer(item) for item in answers], separators=(",", ":")),
+                })
+            saved = self._result_wire({**dict(row), "outcome": outcome.value}, answers, None)
         # A fresh result read checks current scope without extending the short write lease.
         return self.result(exam, attempt, window) if session_alive(session) else saved
