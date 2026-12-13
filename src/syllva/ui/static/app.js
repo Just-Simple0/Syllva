@@ -70,10 +70,17 @@ function renderReview(candidates) {
       item.appendChild(el("p", "검증했던 자료 " + c.replaces_material_id + "의 새 원본입니다. 교체해도 이전 원본은 남습니다."));
       const replace = el("button", "이 원본으로 교체", { type: "button" });
       replace.addEventListener("click", async () => {
-        const result = await api("POST", "/api/library/" + encodeURIComponent(c.candidate_id) + "/canvas-replacement",
-          { material_id: c.replaces_material_id });
-        show(result.ok ? "새 원본으로 교체했습니다." : "교체하지 않았습니다: " + (result.data.message || result.data.error));
-        await refresh();
+        const settle = beginNoteSourceMutation();
+        try {
+          const result = await api("POST", "/api/library/" + encodeURIComponent(c.candidate_id) + "/canvas-replacement",
+            { material_id: c.replaces_material_id });
+          show(result.ok ? "새 원본으로 교체했습니다." : "교체하지 않았습니다: " + (result.data.message || result.data.error));
+          await refresh();
+        } catch {
+          show("원본 교체 결과를 확인하지 못했습니다. 자료를 다시 불러와 확인하세요.");
+        } finally {
+          settle();
+        }
       });
       item.appendChild(replace);
     } else if (c.state === "NEEDS_REVIEW") {
@@ -412,17 +419,30 @@ function bindStudy() {
 
 const practiceScopeMutations = new Set();
 let invalidatePracticeScope = () => {};
+let notifyNotes = () => {};
+let noteSourceMutations = 0;
+
+function beginNoteSourceMutation() {
+  noteSourceMutations++;
+  notifyNotes(null);
+  return () => {
+    noteSourceMutations--;
+    notifyNotes(null);
+  };
+}
 
 function beginPracticeScopeMutation(id) {
   if (!id) return;
   practiceScopeMutations.add(id);
   invalidatePracticeScope(id, false);
+  notifyNotes(id);
 }
 
 function finishPracticeScopeMutation(id, refresh) {
   if (!id) return;
   practiceScopeMutations.delete(id);
   invalidatePracticeScope(id, refresh);
+  notifyNotes(id);
 }
 
 function bindExamDrafts() {
@@ -1651,7 +1671,7 @@ function bindNotes() {
   if (!load || !exam || !edit || !section) return;
   const message = get("status"), doc = get("document"), citation = get("citation"), review = get("review");
   const title = get("title"), body = get("body"), reason = get("reason"), save = get("save");
-  let generation = 0, snapshot = null, pending = null, busy = false;
+  let generation = 0, snapshot = null, pending = null, busy = false, held = null;
   const option = (value, label) => {
     const node = el("option", label);
     node.value = value;
@@ -1682,27 +1702,55 @@ function bindNotes() {
     }
   }
 
+  function renderDocument(sections, checking = false) {
+    doc.replaceChildren();
+    for (const entry of sections) {
+      const article = el("article");
+      article.append(el("h3", entry.section + ". " + entry.title), el("pre", entry.body),
+        el("p", checking ? "근거 다시 확인 중" : entry.citation ? "근거: " + label(entry.citation) : "근거 재확인 필요"),
+        el("p", "수정 이유: " + entry.change_reason));
+      doc.append(article);
+    }
+  }
+
+  const changing = (key) => noteSourceMutations > 0 || practiceScopeMutations.has(key);
+
+  notifyNotes = (key) => {
+    if (exam.disabled || !exam.value || (key !== null && key !== exam.value)) return;
+    if (!changing(exam.value)) {
+      void refresh(held?.section);
+      return;
+    }
+    if (snapshot && !edit.hidden && !edit.inert) {
+      held = { exam: exam.value, section: Number(section.value), revision: currentSection()?.revision || 0,
+        title: title.value, body: body.value, reason: reason.value };
+    }
+    if (snapshot) renderDocument(snapshot.sections, true);
+    generation++;
+    snapshot = null;
+    edit.hidden = true;
+    close();
+    status("시험 범위와 근거를 다시 확인 중입니다.");
+  };
+
   async function refresh(prefill) {
     const turn = ++generation, key = exam.value;
     snapshot = null;
     edit.hidden = true;
     close();
+    if (!key || changing(key)) {
+      if (!key) doc.replaceChildren();
+      else status("시험 범위와 근거를 다시 확인 중입니다.");
+      return;
+    }
     doc.replaceChildren();
-    if (!key) return;
     status("단권화 노트를 불러오는 중입니다.");
     try {
       const result = await api("GET", path());
       if (turn !== generation) return;
       if (!result.ok) throw new Error("unavailable");
       snapshot = result.data;
-      for (const entry of snapshot.sections) {
-        const article = el("article");
-        article.append(el("h3", entry.section + ". " + entry.title),
-          el("pre", entry.body),
-          el("p", entry.citation ? "근거: " + label(entry.citation) : "근거 재확인 필요"),
-          el("p", "수정 이유: " + entry.change_reason));
-        doc.append(article);
-      }
+      renderDocument(snapshot.sections);
       if (!snapshot.scope_revision || !snapshot.locators.length) {
         status("현재 확인할 수 있는 시험 범위가 없습니다. 기존 노트는 그대로 보관됩니다.");
         return;
@@ -1716,6 +1764,14 @@ function bindNotes() {
         ...snapshot.locators.map((loc, i) => option(String(i), label(loc))));
       get("limit").hidden = !snapshot.locators_truncated;
       selectSection();
+      if (held && held.exam === key && held.section === Number(section.value)
+          && held.revision === (currentSection()?.revision || 0)) {
+        title.value = held.title;
+        body.value = held.body;
+        reason.value = held.reason;
+        citation.value = "";
+      }
+      held = null;
       edit.hidden = false;
       status("확정된 시험 범위 " + snapshot.scope_revision + "차 기준입니다.");
     } catch {
@@ -1743,7 +1799,7 @@ function bindNotes() {
       if (turn === generation) status("시험 목록을 불러오지 못했습니다.");
     }
   });
-  exam.addEventListener("change", () => { void refresh(); });
+  exam.addEventListener("change", () => { held = null; doc.replaceChildren(); void refresh(); });
   section.addEventListener("change", selectSection);
   edit.addEventListener("input", close);
   get("cancel").addEventListener("click", close);

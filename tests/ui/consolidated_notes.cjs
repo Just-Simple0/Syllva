@@ -15,13 +15,19 @@ const loc = { material_id: "NET-M01", unit: "PAGE", start: 2, end: 2, part: 1 };
 const saved = [{ section: 1, revision: 1, title: "Original", body: "Initial",
   change_reason: "Initial", citation: loc }, { section: 2, revision: 1, title: "Keep",
   body: "Unaffected", change_reason: "Initial", citation: null }];
-let lastPreview, lastSave;
+let lastPreview, lastSave, scopeCurrent = true, deferPreview = null, deferSnapshot = null;
 w.fetch = async (url, init) => {
   if (url === "/api/session") return api({ window_label: "main" });
   if (url === "/api/study/exams") return api({ exams: [{ exam_id: "E1", course_key: "NET", title: "Synthetic" }] });
-  if (url === "/api/study/notes/E1") return api({ scope_revision: 1, sections: saved, locators: [loc] });
+  if (url === "/api/study/notes/E1") {
+    const data = scopeCurrent ? { scope_revision: 1, sections: saved, locators: [loc] } :
+      { scope_revision: null, sections: saved.map((entry) => ({ ...entry, citation: null })), locators: [] };
+    if (deferSnapshot) await deferSnapshot;
+    return api(data);
+  }
   if (url.endsWith("/preview")) {
     lastPreview = JSON.parse(init.body);
+    if (deferPreview) await deferPreview;
     return api({ preview_token: "synthetic", before: saved[0], after: lastPreview });
   }
   if (url.endsWith("/save")) {
@@ -35,7 +41,8 @@ w.fetch = async (url, init) => {
 function submit() {
   get("edit").dispatchEvent(new w.Event("submit", { cancelable: true }));
 }
-w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8"));
+w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
+  "\nwindow.testMutations = { beginPracticeScopeMutation, finishPracticeScopeMutation, beginNoteSourceMutation };");
 (async () => {
   try {
     await tick();
@@ -68,6 +75,40 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8"));
     assert.match(get("document").textContent, /Unaffected/);
     assert.match(get("document").textContent, /<img src=x/);
     assert.equal(get("document").querySelector("img"), null);
+    let releasePreview;
+    deferPreview = new Promise((resolve) => { releasePreview = resolve; });
+    get("reason").value = "Another edit";
+    submit();
+    await tick();
+    w.testMutations.beginPracticeScopeMutation("E1");
+    assert.doesNotMatch(get("document").textContent, /NET-M01/);
+    assert.equal(get("review").hidden, true);
+    assert.equal(get("edit").hidden, true);
+    scopeCurrent = false;
+    w.testMutations.finishPracticeScopeMutation("E1", true);
+    await tick();
+    releasePreview();
+    await tick();
+    assert.equal(get("review").hidden, true, "late preview for stale scope reopened approval");
+    assert.match(get("document").textContent, /근거 재확인 필요/);
+    assert.match(get("document").textContent, /Unaffected/);
+
+    scopeCurrent = true;
+    let releaseSnapshot;
+    deferSnapshot = new Promise((resolve) => { releaseSnapshot = resolve; });
+    get("exam").dispatchEvent(new w.Event("change"));
+    await tick();
+    const finishSource = w.testMutations.beginNoteSourceMutation();
+    scopeCurrent = false;
+    const old = deferSnapshot;
+    deferSnapshot = null;
+    finishSource();
+    await tick();
+    releaseSnapshot();
+    await old;
+    await tick();
+    assert.doesNotMatch(get("document").textContent, /NET-M01/, "late source snapshot repainted outdated evidence");
+    assert.match(get("document").textContent, /근거 재확인 필요/);
   } finally {
     w.close();
   }
