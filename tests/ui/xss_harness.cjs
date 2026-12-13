@@ -38,6 +38,8 @@ const routes = {
     canvas_active: i % 2 === 0 })) },
   "GET /api/canvas/status": { running: false, error: p(6), courses: PAYLOADS.map((_, i) => ({ canvas_course_id: "1",
     name: p(i), course_key: p(i + 1), last: { status: p(i + 2), reason: p(i + 3), started_at: p(i), finished_at: null },
+    archive_changes: i === 0 ? { checked_at: "2026-12-13T12:00:00Z", previous: true,
+      changes: [{ title: p(1), change: "NEW_LOCAL_PDF" }, { title: p(2), change: "REVISED_PDF" }] } : null,
     briefing: { since: p(i + 1), through: p(i + 2), count: 1, changes: [{ change: "DUE_CHANGED", kind: "ASSIGNMENT",
       title: "briefing: " + p(i), previous_due_at: p(i + 4), due_at: p(i + 5) }] } })) },
   "GET /api/canvas/courses": { courses: PAYLOADS.map((_, i) => ({ canvas_course_id: String(100 + i), name: p(i),

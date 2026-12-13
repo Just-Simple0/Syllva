@@ -9,7 +9,13 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from syllva.canvas import http
-from syllva.canvas.attachments import AttachmentError, FileContent, FileReader, read_file, references
+from syllva.canvas.attachments import (
+    AttachmentError,
+    FileContent,
+    FileReader,
+    read_file,
+    references,
+)
 from syllva.intake.v2 import LocalIntake
 from syllva.library.blobs import BlobError
 from syllva.state.v2.ownership import Actor, Owner
@@ -113,7 +119,8 @@ class CanvasArchive:
                 if version is None:
                     save(fid, status="FAILED", reason="INTAKE_REJECTED", **fields)
                 else:
-                    save(fid, status="STORED", source_version_id=version, candidate_id=candidate_id, **fields)
+                    change = ("NEW_LOCAL_PDF" if previous is None else "REVISED_PDF") if meta.mime_type == "application/pdf" else None
+                    save(fid, status="STORED", source_version_id=version, candidate_id=candidate_id, change_kind=change, **fields)
 
             if self._intake.store_canvas_receipt(
                 scope=scope, course_hint=str(link["course_key"]), current=live, write_receipt=receipt,

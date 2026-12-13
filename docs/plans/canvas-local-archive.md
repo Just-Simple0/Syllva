@@ -6,3 +6,14 @@
 - 기존 전사문을 가져올 때는 정확한 녹화 날짜 제목, 주차, 명시된 학기 날짜를 바탕으로 같은 날짜의 세션에만 연결한다. 외부 도구 자료의 본문이나 녹음은 가져오지 않는다. 학기 날짜는 Canvas 과목을 연결할 때 받은 값이며, 이전 연결에 학기 날짜가 없으면 과목을 다시 연결하거나 수동으로 분류한다.
 - 수집 시작 시 기존 달력은 닫힌다. 완결 수집에서 현재 프로필과 과목 연결에 대한 달력만 열린다. 불완전 수집, 날짜·주차 불일치, 모호한 세션은 자동 연결하지 않는다. 이 달력은 녹화 날짜를 기준으로만 쓰며, 강의자료가 실제로 다뤄진 차시 또는 시험 범위를 뜻하지 않는다.
 - 지원 범위는 Canvas 기본 첨부와 기존 텍스트 전사문이다. LearningX 내부 자료, 음성에서 전사문 생성, 원본의 별도 폴더/Drive 내보내기는 후속이다.
+
+
+## PDF changes in the return briefing
+
+A first verified local PDF archive and a subsequent verified content revision
+appear separately from Canvas module-list changes. The displayed time describes
+the collection, not the provider’s upload time. Restoring missing bytes that match
+a prior receipt is not a new revision. A later unchanged check can still display
+the last verified changes, marked as previous and scoped to the current link.
+Earlier receipts that did not record a change are not backfilled. An unchecked
+LearningX item does not become a verified local archive.
