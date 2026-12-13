@@ -71,15 +71,17 @@ function renderReview(candidates) {
       const replace = el("button", "이 원본으로 교체", { type: "button" });
       replace.addEventListener("click", async () => {
         const settle = beginNoteSourceMutation();
+        let known = false;
         try {
           const result = await api("POST", "/api/library/" + encodeURIComponent(c.candidate_id) + "/canvas-replacement",
             { material_id: c.replaces_material_id });
+          known = result.status < 500;
           show(result.ok ? "새 원본으로 교체했습니다." : "교체하지 않았습니다: " + (result.data.message || result.data.error));
           await refresh();
         } catch {
           show("원본 교체 결과를 확인하지 못했습니다. 자료를 다시 불러와 확인하세요.");
         } finally {
-          settle();
+          settle(known);
         }
       });
       item.appendChild(replace);
@@ -425,9 +427,9 @@ let noteSourceMutations = 0;
 function beginNoteSourceMutation() {
   noteSourceMutations++;
   notifyNotes(null);
-  return () => {
+  return (known) => {
     noteSourceMutations--;
-    notifyNotes(null);
+    notifyNotes(null, known);
   };
 }
 
@@ -442,7 +444,7 @@ function finishPracticeScopeMutation(id, refresh) {
   if (!id) return;
   practiceScopeMutations.delete(id);
   invalidatePracticeScope(id, refresh);
-  notifyNotes(id);
+  notifyNotes(id, refresh);
 }
 
 function bindExamDrafts() {
@@ -1671,7 +1673,7 @@ function bindNotes() {
   if (!load || !exam || !edit || !section) return;
   const message = get("status"), doc = get("document"), citation = get("citation"), review = get("review");
   const title = get("title"), body = get("body"), reason = get("reason"), save = get("save");
-  let generation = 0, snapshot = null, pending = null, busy = false, held = null;
+  let generation = 0, snapshot = null, pending = null, busy = false, held = null, manualCheckRequired = false;
   const option = (value, label) => {
     const node = el("option", label);
     node.value = value;
@@ -1715,9 +1717,11 @@ function bindNotes() {
 
   const changing = (key) => noteSourceMutations > 0 || practiceScopeMutations.has(key);
 
-  notifyNotes = (key) => {
-    if (exam.disabled || !exam.value || (key !== null && key !== exam.value)) return;
-    if (!changing(exam.value)) {
+  notifyNotes = (key, known = true) => {
+    if (!exam.value || (key !== null && key !== exam.value)) return;
+    if (!known) manualCheckRequired = true;
+    if (exam.disabled) return;
+    if (!changing(exam.value) && !manualCheckRequired) {
       void refresh(held?.section);
       return;
     }
@@ -1730,7 +1734,8 @@ function bindNotes() {
     snapshot = null;
     edit.hidden = true;
     close();
-    status("시험 범위와 근거를 다시 확인 중입니다.");
+    status(manualCheckRequired ? "변경 결과를 확인하지 못했습니다. 시험 목록을 다시 불러와 확인하세요."
+      : "시험 범위와 근거를 다시 확인 중입니다.");
   };
 
   async function refresh(prefill) {
@@ -1738,9 +1743,10 @@ function bindNotes() {
     snapshot = null;
     edit.hidden = true;
     close();
-    if (!key || changing(key)) {
+    if (!key || changing(key) || manualCheckRequired) {
       if (!key) doc.replaceChildren();
-      else status("시험 범위와 근거를 다시 확인 중입니다.");
+      else status(manualCheckRequired ? "변경 결과를 확인하지 못했습니다. 시험 목록을 다시 불러와 확인하세요."
+        : "시험 범위와 근거를 다시 확인 중입니다.");
       return;
     }
     doc.replaceChildren();
@@ -1781,6 +1787,7 @@ function bindNotes() {
 
   load.addEventListener("click", async () => {
     const turn = ++generation, old = exam.value;
+    manualCheckRequired = false;
     close();
     doc.replaceChildren();
     edit.hidden = true;
@@ -1799,7 +1806,12 @@ function bindNotes() {
       if (turn === generation) status("시험 목록을 불러오지 못했습니다.");
     }
   });
-  exam.addEventListener("change", () => { held = null; doc.replaceChildren(); void refresh(); });
+  exam.addEventListener("change", () => {
+    manualCheckRequired = false;
+    held = null;
+    doc.replaceChildren();
+    void refresh();
+  });
   section.addEventListener("change", selectSection);
   edit.addEventListener("input", close);
   get("cancel").addEventListener("click", close);
