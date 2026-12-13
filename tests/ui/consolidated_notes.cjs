@@ -15,12 +15,24 @@ const loc = { material_id: "NET-M01", unit: "PAGE", start: 2, end: 2, part: 1 };
 const saved = [{ section: 1, revision: 1, title: "Original", body: "Initial",
   change_reason: "Initial", citation: loc }, { section: 2, revision: 1, title: "Keep",
   body: "Unaffected", change_reason: "Initial", citation: null }];
-let lastPreview, lastSave, scopeCurrent = true, deferPreview = null, deferSnapshot = null;
+let lastPreview, lastSave, scopeCurrent = true, deferPreview = null, deferSnapshot = null, deferSave = null;
+let deferLibrary = null;
+const extraLoc = { ...loc, start: 121, end: 121 };
 w.fetch = async (url, init) => {
   if (url === "/api/session") return api({ window_label: "main" });
-  if (url === "/api/study/exams") return api({ exams: [{ exam_id: "E1", course_key: "NET", title: "Synthetic" }] });
-  if (url === "/api/study/notes/E1") {
-    const data = scopeCurrent ? { scope_revision: 1, sections: saved, locators: [loc] } :
+  if (url === "/api/library/items") {
+    if (deferLibrary) await deferLibrary;
+    return api({ items: [] });
+  }
+  if (url === "/api/intake/candidates") return api({ candidates: [] });
+  if (url.endsWith("/canvas-replacement")) return api({ state: "READY" });
+  if (url === "/api/study/notes-index") return api({ exams: [{ exam_id: "E1", course_key: "NET", title: "Synthetic" }], next_before: 8 });
+  if (url === "/api/study/notes-index?before=8") return api({ exams: [{ exam_id: "E2", course_key: "NET", title: "Older" }] });
+  if (url === "/api/study/notes/E1?offset=120") {
+    return api({ scope_revision: 1, sections: saved, locators: [extraLoc], locator_offset: 120, locators_truncated: false });
+  }
+  if (url === "/api/study/notes/E1" || url === "/api/study/notes/E2" || url === "/api/study/notes/E1?offset=0") {
+    const data = scopeCurrent ? { scope_revision: 1, sections: saved, locators: [loc], locator_offset: 0, locators_truncated: true } :
       { scope_revision: null, sections: saved.map((entry) => ({ ...entry, citation: null })), locators: [] };
     if (deferSnapshot) await deferSnapshot;
     return api(data);
@@ -32,6 +44,10 @@ w.fetch = async (url, init) => {
   }
   if (url.endsWith("/save")) {
     lastSave = JSON.parse(init.body);
+    if (deferSave) {
+      await deferSave;
+      return api({}, 409);
+    }
     const prev = saved[0];
     saved[0] = { ...prev, revision: 2, title: lastSave.title, body: lastSave.body, change_reason: lastSave.change_reason };
     return api({ section: 1, revision: 2 }, 201);
@@ -42,7 +58,7 @@ function submit() {
   get("edit").dispatchEvent(new w.Event("submit", { cancelable: true }));
 }
 w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
-  "\nwindow.testMutations = { beginPracticeScopeMutation, finishPracticeScopeMutation, beginNoteSourceMutation };");
+  "\nwindow.testMutations = { beginPracticeScopeMutation, finishPracticeScopeMutation, beginNoteSourceMutation, observeNoteCanvasStatus, renderReview };");
 (async () => {
   try {
     await tick();
@@ -75,6 +91,12 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
     assert.match(get("document").textContent, /Unaffected/);
     assert.match(get("document").textContent, /<img src=x/);
     assert.equal(get("document").querySelector("img"), null);
+    get("next-source").click();
+    await tick();
+    assert.match(get("citation").textContent, /121페이지/);
+    get("prev-source").click();
+    await tick();
+    get("citation").value = "0";
     let releasePreview;
     deferPreview = new Promise((resolve) => { releasePreview = resolve; });
     get("reason").value = "Another edit";
@@ -123,10 +145,67 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
     finishUnknownSource(false);
     await tick();
     assert.doesNotMatch(get("document").textContent, /NET-M01/);
+    get("older").click();
+    await tick();
+    get("exam").value = "E2";
+    get("exam").dispatchEvent(new w.Event("change"));
+    await tick();
+    assert.equal(get("edit").hidden, true, "uncertain source must fence all exam selections");
+    get("exam").value = "E1";
+    get("exam").dispatchEvent(new w.Event("change"));
+    await tick();
+    assert.equal(get("edit").hidden, true, "switching back cannot erase uncertainty");
     scopeCurrent = false;
     get("load").click();
     await tick();
     assert.match(get("document").textContent, /근거 재확인 필요/);
+
+    scopeCurrent = true;
+    get("load").click();
+    await tick();
+    get("section").value = "2";
+    get("section").dispatchEvent(new w.Event("change"));
+    get("citation").value = "0";
+    get("body").value = "Submitted section two, preserve this";
+    get("reason").value = "Synthetic edit";
+    submit();
+    await tick();
+    let releaseSave;
+    deferSave = new Promise((resolve) => { releaseSave = resolve; });
+    get("save").click();
+    await tick();
+    assert.equal(lastSave.section, 2);
+    w.testMutations.observeNoteCanvasStatus({ running: true, courses: [] });
+    assert.doesNotMatch(get("document").textContent, /NET-M01/);
+    assert.match(get("recovery").textContent, /Submitted section two/);
+    scopeCurrent = false;
+    w.testMutations.observeNoteCanvasStatus({ running: false, courses: [] });
+    releaseSave();
+    await tick();
+    assert.match(get("document").textContent, /근거 재확인 필요/);
+    assert.match(get("recovery").textContent, /Submitted section two/);
+    scopeCurrent = true;
+    get("load").click();
+    await tick();
+    assert.equal(get("section").value, "2");
+    assert.equal(get("body").value, "Submitted section two, preserve this");
+    assert.equal(get("citation").value, "");
+
+    let releaseLibrary;
+    deferLibrary = new Promise((_, reject) => { releaseLibrary = reject; });
+    scopeCurrent = false;
+    w.testMutations.renderReview([{ candidate_id: "NEW", name: "Synthetic PDF", state: "NEEDS_REVIEW",
+      replaces_material_id: "NET-M01" }]);
+    const replace = [...w.document.querySelectorAll("#review-list button")]
+      .find((b) => b.textContent === "이 원본으로 교체");
+    assert.ok(replace);
+    replace.click();
+    await tick();
+    assert.match(get("document").textContent, /근거 재확인 필요/, "notes must settle without the pending list refresh");
+    releaseLibrary(new Error("Synthetic network failure"));
+    await tick();
+    assert.match(w.document.getElementById("status").textContent, /새 원본으로 교체했습니다/);
+    assert.doesNotMatch(w.document.getElementById("status").textContent, /교체 결과를 확인하지 못했습니다/);
   } finally {
     w.close();
   }

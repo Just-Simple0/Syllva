@@ -77,11 +77,16 @@ function renderReview(candidates) {
             { material_id: c.replaces_material_id });
           known = result.status < 500;
           show(result.ok ? "새 원본으로 교체했습니다." : "교체하지 않았습니다: " + (result.data.message || result.data.error));
-          await refresh();
         } catch {
           show("원본 교체 결과를 확인하지 못했습니다. 자료를 다시 불러와 확인하세요.");
         } finally {
           settle(known);
+        }
+        try {
+          await refresh();
+        } catch {
+          const state = document.getElementById("status");
+          state.textContent += " 자료 목록은 새로 고치지 못했습니다.";
         }
       });
       item.appendChild(replace);
@@ -1074,11 +1079,37 @@ async function loadActivities() {
   }
   if (!status.ok) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
+    observeNoteCanvasStatus(null);
     return null;
   }
   renderSyncStatus(status.data);
   renderBriefing(status.data);
+  observeNoteCanvasStatus(status.data);
   return status.data;
+}
+
+let observedNoteSync = null;
+let lastNoteSyncStamp = null;
+
+function observeNoteCanvasStatus(snapshot) {
+  if (!snapshot) {
+    if (observedNoteSync) {
+      observedNoteSync(false);
+      observedNoteSync = null;
+    }
+    return;
+  }
+  const stamp = JSON.stringify((snapshot.courses || []).map((c) => [c.canvas_course_id, c.last]));
+  if (snapshot.running) {
+    if (!observedNoteSync) observedNoteSync = beginNoteSourceMutation();
+  } else if (observedNoteSync) {
+    observedNoteSync(!snapshot.error);
+    observedNoteSync = null;
+  } else if (lastNoteSyncStamp !== null && stamp !== lastNoteSyncStamp) {
+    // An automatic run may complete between two polls.
+    beginNoteSourceMutation()(!snapshot.error);
+  }
+  lastNoteSyncStamp = stamp;
 }
 
 let canvasRefresh = null;
@@ -1093,13 +1124,17 @@ function pollCanvas() {
         }
         await new Promise((resolve) => setTimeout(resolve, 2000));
       }
+      observeNoteCanvasStatus(null);
       return null;
-    })().finally(() => { canvasRefresh = null; });
+    })().catch((error) => { observeNoteCanvasStatus(null); throw error; })
+      .finally(() => { canvasRefresh = null; });
   }
   return canvasRefresh;
 }
 
 async function requestCanvasSync(interactive) {
+  const settle = beginNoteSourceMutation();
+  let known = false;
   try {
     let result = await api("POST", "/api/canvas/sync");
     if (!interactive && !result.ok && result.data.error === "SYNC_RUNNING") {
@@ -1111,11 +1146,13 @@ async function requestCanvasSync(interactive) {
         (course) => ["FAILED", "INCOMPLETE"].includes(course.last?.status)
       )));
       if (!allUnconfirmed) {
+        known = snapshot !== null && !snapshot.error;
         return;
       }
       result = await api("POST", "/api/canvas/sync");
     }
     if (!result.ok && result.data.error !== "SYNC_RUNNING") {
+      known = result.status < 500;
       if (interactive) {
         show("동기화를 시작할 수 없습니다: " + result.data.error);
       }
@@ -1124,9 +1161,12 @@ async function requestCanvasSync(interactive) {
     if (interactive && result.ok) {
       show("동기화를 시작했습니다.");
     }
-    await pollCanvas();
+    const snapshot = await pollCanvas();
+    known = snapshot !== null && !snapshot.error;
   } catch (error) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
+  } finally {
+    settle(known);
   }
 }
 
@@ -1673,7 +1713,10 @@ function bindNotes() {
   if (!load || !exam || !edit || !section) return;
   const message = get("status"), doc = get("document"), citation = get("citation"), review = get("review");
   const title = get("title"), body = get("body"), reason = get("reason"), save = get("save");
-  let generation = 0, snapshot = null, pending = null, busy = false, held = null, manualCheckRequired = false;
+  const older = get("older"), prev = get("prev-source"), nextSource = get("next-source"), recovery = get("recovery");
+  const held = new Map(), uncertainExams = new Set();
+  let generation = 0, snapshot = null, pending = null, busy = false, sourceUncertain = false;
+  let examBefore = null, locOffset = 0, listing = false;
   const option = (value, label) => {
     const node = el("option", label);
     node.value = value;
@@ -1716,25 +1759,51 @@ function bindNotes() {
   }
 
   const changing = (key) => noteSourceMutations > 0 || practiceScopeMutations.has(key);
+  const uncertain = (key) => sourceUncertain || uncertainExams.has(key);
+
+  function captureDraft() {
+    if (!snapshot || edit.hidden || edit.inert || !exam.value) return;
+    const entry = currentSection();
+    if (title.value === (entry?.title || "") && body.value === (entry?.body || "") && !reason.value) return;
+    held.set(exam.value, { section: Number(section.value), expected_revision: entry?.revision || 0,
+      title: title.value, body: body.value, change_reason: reason.value });
+  }
+
+  function showRecovery(key) {
+    recovery.replaceChildren();
+    const draft = held.get(key);
+    recovery.hidden = !draft;
+    if (!draft) return;
+    recovery.append(el("h3", draft.section + "번 단원 임시 입력"), el("pre", draft.title + "\n" + draft.body),
+      el("p", draft.change_reason));
+    const discard = el("button", "임시 입력 닫기", { type: "button" });
+    discard.addEventListener("click", () => {
+      held.delete(key);
+      showRecovery(key);
+    });
+    recovery.append(discard);
+  }
 
   notifyNotes = (key, known = true) => {
-    if (!exam.value || (key !== null && key !== exam.value)) return;
-    if (!known) manualCheckRequired = true;
+    if (!known) {
+      if (key === null) sourceUncertain = true;
+      else uncertainExams.add(key);
+    }
+    const active = exam.value;
+    if (!active || (key !== null && key !== active)) return;
     if (exam.disabled) return;
-    if (!changing(exam.value) && !manualCheckRequired) {
-      void refresh(held?.section);
+    if (!changing(active) && !uncertain(active)) {
+      void refresh(held.get(active)?.section);
       return;
     }
-    if (snapshot && !edit.hidden && !edit.inert) {
-      held = { exam: exam.value, section: Number(section.value), revision: currentSection()?.revision || 0,
-        title: title.value, body: body.value, reason: reason.value };
-    }
+    captureDraft();
+    showRecovery(active);
     if (snapshot) renderDocument(snapshot.sections, true);
     generation++;
     snapshot = null;
     edit.hidden = true;
     close();
-    status(manualCheckRequired ? "변경 결과를 확인하지 못했습니다. 시험 목록을 다시 불러와 확인하세요."
+    status(uncertain(active) ? "변경 결과를 확인하지 못했습니다. 시험 목록을 다시 불러와 확인하세요."
       : "시험 범위와 근거를 다시 확인 중입니다.");
   };
 
@@ -1743,9 +1812,10 @@ function bindNotes() {
     snapshot = null;
     edit.hidden = true;
     close();
-    if (!key || changing(key) || manualCheckRequired) {
+    showRecovery(key);
+    if (!key || changing(key) || uncertain(key)) {
       if (!key) doc.replaceChildren();
-      else status(manualCheckRequired ? "변경 결과를 확인하지 못했습니다. 시험 목록을 다시 불러와 확인하세요."
+      else status(uncertain(key) ? "변경 결과를 확인하지 못했습니다. 시험 목록을 다시 불러와 확인하세요."
         : "시험 범위와 근거를 다시 확인 중입니다.");
       return;
     }
@@ -1756,6 +1826,12 @@ function bindNotes() {
       if (turn !== generation) return;
       if (!result.ok) throw new Error("unavailable");
       snapshot = result.data;
+      locOffset = snapshot.locator_offset || 0;
+      const draft = held.get(key);
+      if (draft && snapshot.sections.some((entry) => entry.section === draft.section
+          && entry.revision > draft.expected_revision && entry.title === draft.title && entry.body === draft.body
+          && entry.change_reason === draft.change_reason)) held.delete(key);
+      showRecovery(key);
       renderDocument(snapshot.sections);
       if (!snapshot.scope_revision || !snapshot.locators.length) {
         status("현재 확인할 수 있는 시험 범위가 없습니다. 기존 노트는 그대로 보관됩니다.");
@@ -1768,16 +1844,17 @@ function bindNotes() {
       if (prefill && [...section.options].some((opt) => opt.value === String(prefill))) section.value = String(prefill);
       citation.replaceChildren(option("", "근거 선택"),
         ...snapshot.locators.map((loc, i) => option(String(i), label(loc))));
-      get("limit").hidden = !snapshot.locators_truncated;
+      prev.hidden = !locOffset;
+      nextSource.hidden = !snapshot.locators_truncated;
       selectSection();
-      if (held && held.exam === key && held.section === Number(section.value)
-          && held.revision === (currentSection()?.revision || 0)) {
-        title.value = held.title;
-        body.value = held.body;
-        reason.value = held.reason;
+      const recover = held.get(key);
+      if (recover && recover.section === Number(section.value)
+          && recover.expected_revision === (currentSection()?.revision || 0)) {
+        title.value = recover.title;
+        body.value = recover.body;
+        reason.value = recover.change_reason;
         citation.value = "";
       }
-      held = null;
       edit.hidden = false;
       status("확정된 시험 범위 " + snapshot.scope_revision + "차 기준입니다.");
     } catch {
@@ -1785,32 +1862,81 @@ function bindNotes() {
     }
   }
 
-  load.addEventListener("click", async () => {
-    const turn = ++generation, old = exam.value;
-    manualCheckRequired = false;
+  const LOCATOR_PAGE = 120;
+  async function pageSources(offset) {
+    if (!snapshot || busy || offset < 0) return;
+    const turn = ++generation;
+    const initial = snapshot;
     close();
-    doc.replaceChildren();
-    edit.hidden = true;
-    exam.disabled = true;
     try {
-      const result = await api("GET", "/api/study/exams");
+      const result = await api("GET", path() + "?offset=" + offset);
       if (turn !== generation) return;
       if (!result.ok) throw new Error("unavailable");
-      exam.replaceChildren(option("", "시험 선택"),
-        ...(result.data.exams || []).map((item) => option(item.exam_id, item.course_key + " · " + item.title)));
-      exam.disabled = false;
-      if ([...exam.options].some((opt) => opt.value === old)) exam.value = old;
-      if (exam.value) await refresh();
-      else status("시험을 선택하세요.");
+      if (result.data.scope_revision !== initial.scope_revision) {
+        captureDraft();
+        await refresh(Number(section.value));
+        return;
+      }
+      // Page only the locator choices. Retain the loaded section revision as the edit CAS.
+      snapshot = { ...snapshot, locators: result.data.locators, locators_truncated: result.data.locators_truncated };
+      locOffset = result.data.locator_offset;
+      citation.replaceChildren(option("", "근거 선택"),
+        ...snapshot.locators.map((loc, i) => option(String(i), label(loc))));
+      prev.hidden = !locOffset;
+      nextSource.hidden = !snapshot.locators_truncated;
     } catch {
-      if (turn === generation) status("시험 목록을 불러오지 못했습니다.");
+      if (turn === generation) status("근거 구간을 불러오지 못했습니다.");
     }
-  });
+  }
+  prev.addEventListener("click", () => pageSources(locOffset - LOCATOR_PAGE));
+  nextSource.addEventListener("click", () => pageSources(locOffset + LOCATOR_PAGE));
+
+  async function listExams(append) {
+    if (listing || (append && examBefore === null)) return;
+    listing = true;
+    const old = exam.value;
+    if (!append) {
+      captureDraft();
+      sourceUncertain = false;
+      uncertainExams.delete(old);
+      generation++;
+      close();
+      edit.hidden = true;
+      exam.disabled = true;
+    }
+    older.disabled = true;
+    try {
+      const result = await api("GET", "/api/study/notes-index" + (append ? "?before=" + examBefore : ""));
+      if (!result.ok) throw new Error("unavailable");
+      if (!append) {
+        // Keep the selected older exam discoverable during an explicit refresh.
+        const selected = old ? exam.selectedOptions[0] : null;
+        exam.replaceChildren(option("", "시험 선택"));
+        if (selected && !(result.data.exams || []).some((item) => item.exam_id === old)) exam.append(selected);
+      }
+      const seen = new Set([...exam.options].map((o) => o.value));
+      for (const item of result.data.exams || []) {
+        if (!seen.has(item.exam_id)) exam.append(option(item.exam_id, item.course_key + " · " + item.title));
+      }
+      examBefore = result.data.next_before ?? null;
+      older.hidden = examBefore === null;
+      exam.disabled = false;
+      if (!append && [...exam.options].some((o) => o.value === old)) exam.value = old;
+      if (!append && exam.value) await refresh(held.get(exam.value)?.section);
+      else if (!exam.value) status("시험을 선택하세요.");
+    } catch {
+      exam.disabled = exam.options.length === 0;
+      status("시험 목록을 불러오지 못했습니다.");
+    } finally {
+      older.disabled = false;
+      listing = false;
+    }
+  }
+  load.addEventListener("click", () => listExams(false));
+  older.addEventListener("click", () => listExams(true));
   exam.addEventListener("change", () => {
-    manualCheckRequired = false;
-    held = null;
     doc.replaceChildren();
-    void refresh();
+    void refresh(held.get(exam.value)?.section);
   });
   section.addEventListener("change", selectSection);
   edit.addEventListener("input", close);
@@ -1850,12 +1976,20 @@ function bindNotes() {
   });
   save.addEventListener("click", async () => {
     if (busy || !pending) return;
-    const turn = ++generation, change = pending;
+    const turn = ++generation, change = pending, key = exam.value;
+    const submitted = { section: change.section, expected_revision: change.expected_revision,
+      title: change.title, body: change.body, change_reason: change.change_reason };
+    held.set(key, submitted);
+    showRecovery(key);
     close();
     busy = true;
     edit.inert = true;
     try {
       const result = await api("POST", path() + "/save", change);
+      if (result.ok && held.get(key) === submitted) {
+        held.delete(key);
+        if (exam.value === key) showRecovery(key);
+      }
       if (turn !== generation) return;
       if (!result.ok) {
         status("저장하지 못했습니다. 현재 범위를 다시 확인한 뒤 미리보기를 만들어 주세요.");

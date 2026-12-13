@@ -11,6 +11,7 @@ No route here writes a human-only column (C-04): only the gate does.
 
 from __future__ import annotations
 
+import re
 import tempfile
 import threading
 import unicodedata
@@ -124,6 +125,7 @@ class LibraryApi:
             Route("/api/library/{key}/archived-pdf", guarded(self.archived_pdf_select, mutate=True), methods=["POST"]),
             Route("/api/desktop/archived-pdf", guarded(self.archived_pdf_native, mutate=False), methods=["GET"]),
             Route("/api/library/items", guarded(self.items, mutate=False), methods=["GET"]),
+            Route("/api/study/notes-index", guarded(self.note_index, mutate=False), methods=["GET"]),
             Route("/api/study/notes/{key}", guarded(self.note_snapshot, mutate=False), methods=["GET"]),
             Route("/api/study/notes/{key}/{action}", guarded(
                 lambda request, session: self.note_edit(request, session, session_alive, session_lease),
@@ -249,8 +251,26 @@ class LibraryApi:
             "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts, "text": i.content} for i in package.sources],
         })
 
+    @staticmethod
+    def _note_cursor(raw: str, minimum: int) -> int | None:
+        if re.fullmatch(r"[0-9]{1,19}", raw):
+            value = int(raw)
+            if minimum <= value <= 2**63 - 1:
+                return value
+        return None
+
+    async def note_index(self, request: Request, session: Any) -> Response:
+        raw = request.query_params.get("before")
+        before = self._note_cursor(raw, 1) if raw is not None else None
+        if raw is not None and before is None:
+            return _error(400, "BAD_REQUEST")
+        return JSONResponse(await run_in_threadpool(self.notes.index, before))
+
     async def note_snapshot(self, request: Request, session: Any) -> Response:
-        return JSONResponse(await run_in_threadpool(self.notes.snapshot, request.path_params["key"]))
+        offset = self._note_cursor(request.query_params.get("offset", "0"), 0)
+        if offset is None:
+            return _error(400, "BAD_REQUEST")
+        return JSONResponse(await run_in_threadpool(self.notes.snapshot, request.path_params["key"], offset))
 
     async def note_edit(self, request: Request, session: Any, alive: Callable[[str], bool],
                         lease: PracticeLease) -> Response:
