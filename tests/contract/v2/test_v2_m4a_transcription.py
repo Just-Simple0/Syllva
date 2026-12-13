@@ -61,6 +61,7 @@ def test_read_m4a_and_refuse_other_format_and_duration(tmp_path, monkeypatch):
 def test_m4a_http_preview_requires_explicit_import(audio):  # noqa: F811 - fixture injection
     raw = _make_aac()  # Skip before any decoder requests if absent; the dedicated CI job requires it.
     app, sessions, provider, db = audio
+    provider.expected_frames = stt_local.read_audio_stream(io.BytesIO(raw), ".m4a").frames
     primary, other = login(app, sessions, "main"), login(app, sessions, "other")
 
     def send(payload: bytes, name: str):

@@ -61,7 +61,7 @@ jobs:
         env:
           SYLLVA_TEST_M4A: '1'
         run: |
-          python -m pip install 'av>=19.1,<20'
+          python -m pip install 'av>=16,<20'
           python -m pytest -q tests/contract/v2/test_v2_m4a_transcription.py
       - run: lint-imports
       - run: python scripts/check_invariants.py
