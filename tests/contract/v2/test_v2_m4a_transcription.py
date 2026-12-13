@@ -59,6 +59,7 @@ def test_read_m4a_and_refuse_other_format_and_duration(tmp_path, monkeypatch):
 
 
 def test_m4a_http_preview_requires_explicit_import(audio):  # noqa: F811 - fixture injection
+    raw = _make_aac()  # Skip before any decoder requests if absent; the dedicated CI job requires it.
     app, sessions, provider, db = audio
     primary, other = login(app, sessions, "main"), login(app, sessions, "other")
 
@@ -72,7 +73,7 @@ def test_m4a_http_preview_requires_explicit_import(audio):  # noqa: F811 - fixtu
     invalid_path = PATH + "/" + invalid.json()["job_id"]
     assert finished(primary, invalid_path)["error"] == "M4A_FORMAT_UNSUPPORTED"
     assert provider.calls == 0 and primary.delete(invalid_path).status_code == 200
-    reply = send(_make_aac(), "합성 강의.m4a")
+    reply = send(raw, "합성 강의.m4a")
     assert reply.status_code == 202
     loc = PATH + "/" + reply.json()["job_id"]
     assert provider.active.wait(1)
