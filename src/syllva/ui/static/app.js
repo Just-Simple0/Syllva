@@ -1102,6 +1102,10 @@ function observeNoteCanvasStatus(snapshot) {
   const stamp = JSON.stringify((snapshot.courses || []).map((c) => [c.canvas_course_id, c.last]));
   if (snapshot.running) {
     if (!observedNoteSync) observedNoteSync = beginNoteSourceMutation();
+    // A standalone status read can discover a run without an existing poll loop.
+    queueMicrotask(() => {
+      if (observedNoteSync && !canvasRefresh) void pollCanvas().catch(() => {});
+    });
   } else if (observedNoteSync) {
     observedNoteSync(!snapshot.error);
     observedNoteSync = null;
@@ -1764,7 +1768,11 @@ function bindNotes() {
   function captureDraft() {
     if (!snapshot || edit.hidden || edit.inert || !exam.value) return;
     const entry = currentSection();
-    if (title.value === (entry?.title || "") && body.value === (entry?.body || "") && !reason.value) return;
+    if (title.value === (entry?.title || "") && body.value === (entry?.body || "") && !reason.value) {
+      const draft = held.get(exam.value);
+      if (draft && draft.section === Number(section.value) && !draft.awaiting) held.delete(exam.value);
+      return;
+    }
     held.set(exam.value, { section: Number(section.value), expected_revision: entry?.revision || 0,
       title: title.value, body: body.value, change_reason: reason.value });
   }
@@ -1899,6 +1907,7 @@ function bindNotes() {
       captureDraft();
       sourceUncertain = false;
       uncertainExams.delete(old);
+      if (snapshot) renderDocument(snapshot.sections, true);
       generation++;
       close();
       edit.hidden = true;
@@ -1978,7 +1987,7 @@ function bindNotes() {
     if (busy || !pending) return;
     const turn = ++generation, change = pending, key = exam.value;
     const submitted = { section: change.section, expected_revision: change.expected_revision,
-      title: change.title, body: change.body, change_reason: change.change_reason };
+      title: change.title, body: change.body, change_reason: change.change_reason, awaiting: true };
     held.set(key, submitted);
     showRecovery(key);
     close();
@@ -1986,6 +1995,7 @@ function bindNotes() {
     edit.inert = true;
     try {
       const result = await api("POST", path() + "/save", change);
+      if (!result.ok && result.status < 500) submitted.awaiting = false;
       if (result.ok && held.get(key) === submitted) {
         held.delete(key);
         if (exam.value === key) showRecovery(key);

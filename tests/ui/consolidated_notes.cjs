@@ -16,7 +16,7 @@ const saved = [{ section: 1, revision: 1, title: "Original", body: "Initial",
   change_reason: "Initial", citation: loc }, { section: 2, revision: 1, title: "Keep",
   body: "Unaffected", change_reason: "Initial", citation: null }];
 let lastPreview, lastSave, scopeCurrent = true, deferPreview = null, deferSnapshot = null, deferSave = null;
-let deferLibrary = null;
+let deferLibrary = null, deferIndex = null;
 const extraLoc = { ...loc, start: 121, end: 121 };
 w.fetch = async (url, init) => {
   if (url === "/api/session") return api({ window_label: "main" });
@@ -26,7 +26,10 @@ w.fetch = async (url, init) => {
   }
   if (url === "/api/intake/candidates") return api({ candidates: [] });
   if (url.endsWith("/canvas-replacement")) return api({ state: "READY" });
-  if (url === "/api/study/notes-index") return api({ exams: [{ exam_id: "E1", course_key: "NET", title: "Synthetic" }], next_before: 8 });
+  if (url === "/api/study/notes-index") {
+    if (deferIndex) await deferIndex;
+    return api({ exams: [{ exam_id: "E1", course_key: "NET", title: "Synthetic" }], next_before: 8 });
+  }
   if (url === "/api/study/notes-index?before=8") return api({ exams: [{ exam_id: "E2", course_key: "NET", title: "Older" }] });
   if (url === "/api/study/notes/E1?offset=120") {
     return api({ scope_revision: 1, sections: saved, locators: [extraLoc], locator_offset: 120, locators_truncated: false });
@@ -206,6 +209,31 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
     await tick();
     assert.match(w.document.getElementById("status").textContent, /새 원본으로 교체했습니다/);
     assert.doesNotMatch(w.document.getElementById("status").textContent, /교체 결과를 확인하지 못했습니다/);
+
+    scopeCurrent = true;
+    get("load").click();
+    await tick();
+    assert.equal(get("body").value, "Submitted section two, preserve this");
+    get("body").value = "Unaffected";
+    get("reason").value = "";
+    get("load").click();
+    await tick();
+    assert.equal(get("recovery").hidden, true, "explicitly reverted text must not be resurrected");
+    assert.doesNotMatch(get("body").value, /Submitted section two/);
+
+    assert.match(get("document").textContent, /NET-M01/);
+    let releaseIndex;
+    deferIndex = new Promise((resolve) => { releaseIndex = resolve; });
+    get("load").click();
+    await tick();
+    assert.match(get("document").textContent, /Unaffected/);
+    assert.doesNotMatch(get("document").textContent, /NET-M01/, "reload must mute citations before the exam list returns");
+    w.testMutations.beginNoteSourceMutation()(false);
+    releaseIndex();
+    deferIndex = null;
+    await tick();
+    assert.equal(get("edit").hidden, true);
+    assert.doesNotMatch(get("document").textContent, /NET-M01/);
   } finally {
     w.close();
   }
