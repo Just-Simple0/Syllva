@@ -35,6 +35,7 @@ TABLE_OWNERS: dict[str, Owner] = {
     "artifact_bases": Owner.AI,
     "artifact_citations": Owner.AI,
     "user_notes": Owner.USER,
+    "consolidated_note_sections": Owner.USER,
     "courses": Owner.CATALOG,
     "course_aliases": Owner.CATALOG,
     "sessions": Owner.CATALOG,
@@ -142,6 +143,10 @@ TABLE_WRITERS: dict[str, frozenset[Actor]] = {
 # Columns an actor may set on a table: (insert, update). The collector's activity updates
 # are further limited to origin='CANVAS' rows by StateWriter (R3 plan §6.2).
 ACTOR_COLUMNS: dict[tuple[Actor, str], tuple[frozenset[str], frozenset[str]]] = {
+    (Actor.UI_USER, "consolidated_note_sections"): (
+        frozenset({"exam_row_id", "section", "revision", "draft_id", "gate_id", "title", "body", "change_reason", "citation_json"}),
+        frozenset(),
+    ),
     (Actor.UI_USER, "practice_sets"): (
         frozenset({"draft_id", "gate_id", "question_json", "created_at"}), frozenset(),
     ),

@@ -35,6 +35,7 @@ from syllva.library.blobs import BlobError, BlobStore
 from syllva.retrieval.service import EntityUnknown, LocatorNotAuthorized, RetrievalService
 from syllva.state.v2.database import Database
 from syllva.state.v2.ownership import Actor, Owner
+from syllva.study.consolidated_notes import ConsolidatedNotes
 from syllva.study.coverage import SessionCoverage
 from syllva.study.exam_drafts import ExamDrafts
 from syllva.study.practice_store import PracticeStore
@@ -86,6 +87,7 @@ class LibraryApi:
         self.coverage = SessionCoverage(db.writer())
         self.exam_drafts = ExamDrafts(db.writer(), blobs)
         self.practice_store = PracticeStore(db.writer(), self.exam_drafts)
+        self.notes = ConsolidatedNotes(db.writer(), self.exam_drafts)
         self.archive_export = ArchiveExport(db.reader(), blobs)
         self._service = RetrievalService(db.reader(), blobs, MemoryEphemeralStore())
         self._service_lock = threading.Lock()
@@ -122,6 +124,10 @@ class LibraryApi:
             Route("/api/library/{key}/archived-pdf", guarded(self.archived_pdf_select, mutate=True), methods=["POST"]),
             Route("/api/desktop/archived-pdf", guarded(self.archived_pdf_native, mutate=False), methods=["GET"]),
             Route("/api/library/items", guarded(self.items, mutate=False), methods=["GET"]),
+            Route("/api/study/notes/{key}", guarded(self.note_snapshot, mutate=False), methods=["GET"]),
+            Route("/api/study/notes/{key}/{action}", guarded(
+                lambda request, session: self.note_edit(request, session, session_alive, session_lease),
+                mutate=True), methods=["POST"]),
             Route("/api/study/practice/{key}", guarded(self.practice_summary, mutate=False), methods=["GET"]),
             Route("/api/study/practice/{key}/author", guarded(
                 lambda request, session: self.practice_author(request, session, session_alive, session_lease), mutate=True), methods=["POST"]),
@@ -242,6 +248,22 @@ class LibraryApi:
             "material_id": request.path_params["key"], "context_id": package.context_id, "warnings": list(package.warnings),
             "evidence": [{"locator": str(i.locator), "part": i.part, "parts": i.parts, "text": i.content} for i in package.sources],
         })
+
+    async def note_snapshot(self, request: Request, session: Any) -> Response:
+        return JSONResponse(await run_in_threadpool(self.notes.snapshot, request.path_params["key"]))
+
+    async def note_edit(self, request: Request, session: Any, alive: Callable[[str], bool],
+                        lease: PracticeLease) -> Response:
+        action = request.path_params["action"]
+        if action not in {"preview", "save"}:
+            return _error(404, "NOT_FOUND")
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            return _error(400, "BAD_REQUEST")
+        response = await run_in_threadpool(self.notes.edit, request.path_params["key"], body,
+                                           save=action == "save", session=session.session_id, alive=alive, lease=lease)
+        return JSONResponse(response, status_code=201 if action == "save" else 200)
 
     async def practice_summary(self, request: Request, session: Any) -> Response:
         return JSONResponse(await run_in_threadpool(
