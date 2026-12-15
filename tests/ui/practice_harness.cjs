@@ -18,7 +18,7 @@ const loc = { material_id: "N-M01", unit: "PAGE", start: 1, end: 1, part: 2 };
 const secret = "<img src=x onerror=alert(1)>";
 const longChoice = "🙂".repeat(251);
 const history = [];
-let draftPending, finishDraft;
+let draftPending, finishDraft, replacementPending, finishReplacement, canvasStamp = "first", draftFetches = 0;
 let authored = false, next = 0, release, delayRead = false, pending = null;
 let failSummary = false, dropStart = true, submitCount = 0, stale = false;
 let examRevision = 2, rejectDraft = true, heldSave = null, releaseSave = null;
@@ -42,6 +42,18 @@ w.fetch = async (url, init) => {
     ],
   });
   if (route === "GET /api/study/exams/materials?course=N") return response({ materials: [] });
+  if (route === "POST /api/library/test-replacement/canvas-replacement") {
+    await replacementPending;
+    return response({ ok: true });
+  }
+  if (route === "GET /api/intake/candidates") return response({ candidates: [
+    {name:"replacement", state:"NEEDS_REVIEW", replaces_material_id:"N-M01", candidate_id:"test-replacement"},
+  ] });
+  if (route === "PUT /api/settings/canvas/token") return response({}, 409);
+  if (route === "GET /api/activities") return response({ activities: [] });
+  if (route === "GET /api/canvas/status") {
+    return response({ running: false, courses: [{canvas_course_id: "01", last: {status: "COMPLETE", run_id: canvasStamp}}] });
+  }
   const body = init.body ? JSON.parse(init.body) : null;
   if (route === "POST /api/study/exams") {
     assert.equal(body.exam_id, "N-E01");
@@ -69,6 +81,7 @@ w.fetch = async (url, init) => {
     current: false, revision: 1, authored: true, locators: [], pending: null, attempts: [prior],
   });
   if (route === "POST " + active + "/draft-context") {
+    draftFetches++;
     const packet = JSON.parse(init.body);
     if (packet.draft !== undefined) {
       assert.equal(packet.basis, "example");
@@ -191,6 +204,35 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(get("draft-preview").hidden, true);
     assert.equal(get("draft-prompt").value, "");
     get("locator").value = "0";
+    draftPending = null;
+    get("draft-context").click();
+    await tick();
+    assert.equal(get("draft-preview").hidden, false);
+    // A status read can discover a run completed by another window.
+    canvasStamp = "external";
+    doc.getElementById("canvas-form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    await tick();
+    assert.equal(get("draft-preview").hidden, true);
+    assert.equal(get("draft-prompt").value, "");
+
+    draftPending = new Promise((resolve) => { finishDraft = resolve; });
+    replacementPending = new Promise((resolve) => { finishReplacement = resolve; });
+    get("draft-context").click();
+    await tick();
+    doc.querySelector("#review-list button").click();
+    assert.equal(get("draft-context").disabled, true);
+    finishDraft();
+    await tick();
+    const requestsBefore = draftFetches;
+    get("draft-context").click();
+    assert.equal(draftFetches, requestsBefore);
+    assert.equal(get("draft-preview").hidden, true, "replacement fences a late excerpt");
+    assert.equal(get("draft-prompt").value, "");
+    assert.equal(get("question").value, "Which?");
+    assert.equal(get("locator").value, "0");
+    finishReplacement();
+    await tick();
+    assert.equal(get("draft-context").disabled, false);
     heldSave = new Promise((resolve) => { releaseSave = resolve; });
     await beginDraftSave();
     assert.equal(get("author").hidden, true, "practice must be suspended while the scope write is pending");

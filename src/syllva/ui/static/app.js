@@ -427,13 +427,16 @@ function bindStudy() {
 const practiceScopeMutations = new Set();
 let invalidatePracticeScope = () => {};
 let notifyNotes = () => {};
+let notifyPracticeSource = () => {};
 let noteSourceMutations = 0;
 
 function beginNoteSourceMutation() {
   noteSourceMutations++;
+  notifyPracticeSource();
   notifyNotes(null);
   return (known) => {
     noteSourceMutations--;
+    notifyPracticeSource(known);
     notifyNotes(null, known);
   };
 }
@@ -1323,6 +1326,7 @@ function bindPractice() {
     get("stage").disabled = stagedQuestions.length >= 10;
   }
 
+  let sourceEpoch = 0, sourceUncertain = false;
   let draftTurn = 0, draftPacket = null, draftReviewed = null, appliedBasis = null;
   function clearDraftContext() {
     ++draftTurn;
@@ -1340,8 +1344,20 @@ function bindPractice() {
     get("draft-use").hidden = true;
   }
 
+  function updateDraftAvailability() {
+    get("draft-context").disabled = noteSourceMutations > 0 || sourceUncertain;
+  }
+
+  notifyPracticeSource = (known = true) => {
+    ++sourceEpoch;
+    if (!known) sourceUncertain = true;
+    clearDraftContext();
+    updateDraftAvailability();
+  };
+
   function renderSnapshot() {
     clearDraftContext();
+    updateDraftAvailability();
     author.hidden = !snapshot?.current || snapshot.authored || !snapshot.locators.length;
     startButton.hidden = !snapshot?.current || !snapshot.authored;
     get("history-heading").hidden = !snapshot?.attempts.length;
@@ -1463,9 +1479,11 @@ function bindPractice() {
       show("시험 범위를 저장하는 중입니다. 끝난 뒤 다시 확인하세요.");
       return;
     }
+    const previousSourceEpoch = sourceEpoch;
     const result = await api("GET", base());
     if (!isCurrent(expected)) return;
     if (!result.ok) throw new Error("practice unavailable");
+    if (!noteSourceMutations && previousSourceEpoch === sourceEpoch) sourceUncertain = false;
     const next = result.data;
     if (!next.current || snapshot?.revision !== next.revision) {
       stagedQuestions = [];
@@ -1608,7 +1626,7 @@ function bindPractice() {
     if (!stagedQuestions.length && authorFields.every((key) => get(key).value === "")) appliedBasis = null;
   });
   get("draft-context").addEventListener("click", () => {
-    if (!canAuthor() || locator.value === "") return;
+    if (!canAuthor() || noteSourceMutations || sourceUncertain || locator.value === "") return;
     const index = locator.value, selected = snapshot.locators[Number(index)], revision = snapshot.revision;
     if (!selected) return;
     clearDraftContext();
@@ -1634,7 +1652,7 @@ function bindPractice() {
   get("draft-return").addEventListener("input", clearDraftReview);
 
   function reviewReturnedDraft(apply) {
-    if (!canAuthor() || !draftPacket) return;
+    if (!canAuthor() || noteSourceMutations || sourceUncertain || !draftPacket) return;
     const raw = get("draft-return").value;
     if (!raw.trim() || (apply && draftReviewed !== raw)) return;
     const noManualInput = () => !stagedQuestions.length && !authorFields.some((key) => get(key).value !== "");
