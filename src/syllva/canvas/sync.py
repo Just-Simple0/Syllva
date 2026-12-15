@@ -39,6 +39,11 @@ MAX_BRIEFING_ITEMS = 30
 _BRIEFING_FIELDS = ("title", "module_name", "week", "item_type", "canvas_updated_at", "attachment_json", "linked_assignment_id")
 MAX_ACTIVITY_SEQUENCE = 99
 _CODE = re.compile(r"[A-Z][A-Z0-9]*")
+_COMPLETE_BINDING = (
+    "EXISTS (SELECT 1 FROM canvas_collections a WHERE a.canvas_course_id = k.canvas_course_id "
+    "AND a.link_generation = k.generation AND a.profile_generation = p.generation AND a.status = 'COMPLETE')"
+)
+
 COLLECTOR = Actor.CANVAS_COLLECTOR
 
 
@@ -102,13 +107,13 @@ class CanvasSync:
             log_event("CANVAS_SYNC_INTERRUPTED", runs=count, inbox=inbox_count)
         return count
 
-    def start(self) -> bool:
+    def start(self, *, automatic: bool = False) -> bool:
         """Run in the background; False when a run is already going."""
 
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
-            self._thread = threading.Thread(target=self._background, name="canvas-sync", daemon=True)
+            self._thread = threading.Thread(target=self._background, args=(automatic,), name="canvas-sync", daemon=True)
             self._thread.start()
             return True
 
@@ -122,17 +127,17 @@ class CanvasSync:
             thread.join(timeout)
 
     def due_for_auto(self) -> bool:
-        """Opening the app triggers a catch-up for linked courses or account Inbox."""
+        """Opening the app catches up established course baselines or account Inbox."""
 
         if self._open_inbox is not None:
             return self._writer.query_one("SELECT 1 FROM canvas_profile WHERE id = 1 AND token_state = 'SET'") is not None
         return bool(self._writer.query(
             "SELECT 1 FROM canvas_courses k JOIN canvas_profile p "
-            "ON p.id = 1 AND p.token_state = 'SET' LIMIT 1"))
+            "ON p.id = 1 AND p.token_state = 'SET' WHERE " + _COMPLETE_BINDING + " LIMIT 1"))
 
-    def _background(self) -> None:
+    def _background(self, automatic: bool) -> None:
         try:
-            self.run()
+            self.run(automatic=automatic)
         except Exception as exc:  # noqa: BLE001 - a fixed code; the run's rows already say what happened
             log_event("CANVAS_SYNC_CRASHED", error=type(exc).__name__)
 
@@ -195,8 +200,11 @@ class CanvasSync:
 
     # -- one run -------------------------------------------------------------------------------
 
-    def run(self) -> list[dict[str, Any]]:
-        # The committed RUNNING barrier closes every current calendar before token or provider I/O.
+    def run(self, *, automatic: bool = False) -> list[dict[str, Any]]:
+        # Automatic work must never establish the first baseline of the current binding.
+        # Apply the filter in the same transaction as the committed RUNNING barriers, so
+        # a new link made between admission and the worker cannot join a background run.
+        # The barriers close selected calendars before token or provider I/O.
         with self._writer.transaction():
             links = [dict(r) for r in self._writer.query(
                 "SELECT k.canvas_course_id, k.course_id, c.course_key, c.code, "
@@ -204,7 +212,7 @@ class CanvasSync:
                 "p.profile_id, p.user_id, p.origin, p.file_hosts FROM canvas_courses k "
                 "JOIN courses c ON c.id = k.course_id "
                 "JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' "
-                "ORDER BY k.canvas_course_id")]
+                "WHERE (? = 0 OR " + _COMPLETE_BINDING + ") ORDER BY k.canvas_course_id", (int(automatic),))]
             barriers = [self._barrier(link) for link in links]
             profile = links[0] if links else None
             if profile is None and self._open_inbox is not None:

@@ -550,9 +550,10 @@ def test_return_briefing_applies_nothing_when_course_is_unlinked_mid_fetch(linke
 
 def test_briefing_does_not_reuse_baseline_after_same_timestamp_relink(linked: Database) -> None:
     sync = make_sync(linked, Canvas({A: ([assignment(1)], None)}))
-    assert sync.due_for_auto()
+    assert not sync.due_for_auto()
+    assert sync.run(automatic=True) == []
     assert sync.run()[0]["status"] == "COMPLETE"
-    assert sync.due_for_auto()  # a new app start catches up even within six hours
+    assert sync.due_for_auto()  # startup can catch up after a complete manual baseline
     assert sync.status()["courses"][0]["briefing"] is not None
     settings = _settings(linked)
     settings.link_course(CID, None, {})

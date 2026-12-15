@@ -841,50 +841,70 @@ async function loadCanvas() {
   }
 }
 
+let pendingCanvasCourseWrites = 0;
+let canvasCourseListLoading = false;
+
+function updateCanvasCourseLoad() {
+  document.getElementById("canvas-load").disabled = canvasCourseListLoading || pendingCanvasCourseWrites > 0;
+}
+
 function renderCanvasCourse(course) {
   const entry = el("li");
   entry.appendChild(el("span", course.name + " · " + course.code + " · " + course.term_name));
-  if (!course.linked_course_key && course.create_basis) {
-    const create = el("button", "로컬 과목 만들고 연결", { type: "button" });
-    create.addEventListener("click", async () => {
-      create.disabled = true;
-      try {
-        const result = await api("POST", "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id),
-          { basis: course.create_basis });
-        if (!entry.isConnected) return;
-        if (!result.ok) {
-          const hints = {
-            COURSE_SELECTION_CHANGED: "과목 정보나 학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
-            CONNECTION_CHANGED: "학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
-            LOCAL_COURSE_EXISTS: "이미 만든 로컬 과목이 있습니다. 기존 과목 키로 연결하세요.",
-          };
-          show(hints[result.data.error] || "로컬 과목을 연결할 수 없습니다: " + result.data.error);
-          return;
-        }
-        course.linked_course_key = result.data.course_key;
-        entry.replaceWith(renderCanvasCourse(course));
-        show("과목을 연결했습니다. 지금 동기화를 눌러 첫 수집을 시작하세요.");
-        await loadActivities();
-      } catch {
-        if (entry.isConnected) show("연결 상태를 확인하지 못했습니다. Canvas 과목을 다시 불러오세요.");
-      } finally {
-        create.disabled = false;
-      }
-    });
-    entry.appendChild(create);
-  }
   const form = el("form");
   const key = el("input", null, { type: "text", placeholder: "기존 로컬 과목 키" });
   key.value = course.linked_course_key || "";
-  form.appendChild(key);
-  form.appendChild(el("button", course.linked_course_key ? "연결 변경" : "연결", { type: "submit" }));
-  form.addEventListener("submit", async (event) => {
+  const link = el("button", course.linked_course_key ? "연결 변경" : "연결", { type: "submit" });
+  form.append(key, link);
+  const create = !course.linked_course_key && course.create_basis
+    ? el("button", "로컬 과목 만들고 연결", { type: "button" }) : null;
+  let busy = false;
+
+  async function mutate(method, body) {
+    // Both paths share the same row latch. Other rows may still update.
+    if (busy || canvasCourseListLoading || !entry.isConnected) return;
+    busy = true;
+    pendingCanvasCourseWrites += 1;
+    updateCanvasCourseLoad();
+    const controls = create ? [key, link, create] : [key, link];
+    for (const control of controls) control.disabled = true;
+    let applied = false;
+    try {
+      const result = await api(method, "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id), body);
+      if (!entry.isConnected) return;
+      if (!result.ok) {
+        const hints = {
+          COURSE_SELECTION_CHANGED: "과목 정보나 학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
+          CONNECTION_CHANGED: "학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
+          LOCAL_COURSE_EXISTS: "이미 만든 로컬 과목이 있습니다. 기존 과목 키로 연결하세요.",
+        };
+        show(hints[result.data.error] || "로컬 과목을 연결할 수 없습니다: " + result.data.error);
+        return;
+      }
+      const saved = method === "POST" ? result.data.course_key
+        : result.data.courses.find((item) => item.canvas_course_id === course.canvas_course_id)?.course_key;
+      course.linked_course_key = saved || null;
+      applied = true;
+      show(saved ? "과목을 연결했습니다. 지금 동기화를 눌러 수집을 시작하세요." : "연결을 해제했습니다.");
+      await loadActivities();
+    } catch {
+      if (!applied && entry.isConnected) show("연결 상태를 확인하지 못했습니다. Canvas 과목을 다시 불러오세요.");
+    } finally {
+      busy = false;
+      pendingCanvasCourseWrites -= 1;
+      if (applied && entry.isConnected) entry.replaceWith(renderCanvasCourse(course));
+      for (const control of controls) control.disabled = false;
+      updateCanvasCourseLoad();
+    }
+  }
+
+  if (create) {
+    create.addEventListener("click", () => void mutate("POST", { basis: course.create_basis }));
+    entry.appendChild(create);
+  }
+  form.addEventListener("submit", (event) => {
     event.preventDefault();
-    const value = key.value.trim();
-    const result = await api("PUT", "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id),
-      { course_key: value === "" ? null : value });
-    show(result.ok ? (value === "" ? "연결을 해제했습니다." : "과목을 연결했습니다.") : "연결할 수 없습니다: " + result.data.error);
-    if (result.ok) await loadActivities();
+    void mutate("PUT", { course_key: key.value.trim() || null });
   });
   entry.appendChild(form);
   return entry;
@@ -893,9 +913,7 @@ function renderCanvasCourse(course) {
 function renderCanvasCourses(courses) {
   const list = document.getElementById("canvas-courses");
   clear(list);
-  for (const course of courses) {
-    list.appendChild(renderCanvasCourse(course));
-  }
+  for (const course of courses) list.appendChild(renderCanvasCourse(course));
 }
 
 
@@ -1187,8 +1205,9 @@ function pollCanvas() {
 async function requestCanvasSync(interactive) {
   const settle = beginNoteSourceMutation();
   let known = false;
+  const endpoint = interactive ? "/api/canvas/sync" : "/api/canvas/sync?automatic=1";
   try {
-    let result = await api("POST", "/api/canvas/sync");
+    let result = await api("POST", endpoint);
     if (!interactive && !result.ok && result.data.error === "SYNC_RUNNING") {
       const snapshot = await pollCanvas();
       // This route syncs every course. Keep any briefing the concurrent run
@@ -1201,7 +1220,7 @@ async function requestCanvasSync(interactive) {
         known = snapshot !== null && !snapshot.error;
         return;
       }
-      result = await api("POST", "/api/canvas/sync");
+      result = await api("POST", endpoint);
     }
     if (!result.ok && result.data.error !== "SYNC_RUNNING") {
       known = result.status < 500;
@@ -1210,8 +1229,9 @@ async function requestCanvasSync(interactive) {
       }
       return;
     }
-    if (interactive && result.ok) {
-      show("동기화를 시작했습니다.");
+    if (interactive) {
+      show(result.ok ? "동기화를 시작했습니다."
+        : "동기화가 이미 진행 중입니다. 끝난 뒤 지금 동기화를 다시 눌러 주세요.");
     }
     const snapshot = await pollCanvas();
     known = snapshot !== null && !snapshot.error;
@@ -1253,11 +1273,21 @@ function bindCanvas() {
     show(result.ok ? "파일 호스트를 저장했습니다." : "저장할 수 없습니다: " + result.data.error);
   });
   document.getElementById("canvas-load").addEventListener("click", async () => {
-    const result = await api("GET", "/api/canvas/courses");
-    if (result.ok) {
-      renderCanvasCourses(result.data.courses || []);
-    } else {
-      show("과목을 불러올 수 없습니다: " + result.data.error);
+    if (canvasCourseListLoading || pendingCanvasCourseWrites > 0) return;
+    canvasCourseListLoading = true;
+    updateCanvasCourseLoad();
+    try {
+      const result = await api("GET", "/api/canvas/courses");
+      if (result.ok) {
+        renderCanvasCourses(result.data.courses || []);
+      } else {
+        show("과목을 불러올 수 없습니다: " + result.data.error);
+      }
+    } catch {
+      show("Canvas 과목을 불러오지 못했습니다.");
+    } finally {
+      canvasCourseListLoading = false;
+      updateCanvasCourseLoad();
     }
   });
   document.getElementById("canvas-forget").addEventListener("click", async () => {

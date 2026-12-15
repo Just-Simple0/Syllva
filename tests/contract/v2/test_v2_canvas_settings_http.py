@@ -174,6 +174,17 @@ def test_no_route_returns_or_writes_secrets_or_human_only_state(ui) -> None:  # 
     assert token_route.methods == {"PUT"}  # never readable
 
 
+
+def _sync_and_wait(http, *, automatic=False):
+    path = "/api/canvas/sync?automatic=1" if automatic else "/api/canvas/sync"
+    assert http.post(path).status_code == 202
+    for _ in range(100):
+        status = http.get("/api/canvas/status").json()
+        if not status["running"]:
+            return status
+        time.sleep(.01)
+    pytest.fail("Canvas sync did not finish")
+
 def test_create_selected_canvas_course_on_fresh_database_is_atomic_and_idempotent(ui, monkeypatch) -> None:
     http, _, _, db, logs = ui
     db.connection.execute("DELETE FROM courses")
@@ -204,21 +215,31 @@ def test_create_selected_canvas_course_on_fresh_database_is_atomic_and_idempoten
     assert seen[-1].json() == {"course_key": key}
     assert db.connection.execute("SELECT count(*) FROM courses").fetchone()[0] == 1
     assert db.connection.execute("SELECT count(*) FROM canvas_collections").fetchone()[0] == 0
-    assert http.post("/api/canvas/sync").status_code == 202
-    for _ in range(100):
-        status = http.get("/api/canvas/status").json()
-        if not status["running"]:
-            break
-        time.sleep(.01)
+    assert http.post("/api/canvas/sync?automatic=2").status_code == 400
+    assert _sync_and_wait(http, automatic=True)["courses"][0]["last"] is None
+    assert db.connection.execute("SELECT count(*) FROM canvas_collections").fetchone()[0] == 0
+    status = _sync_and_wait(http)
     assert [(c["canvas_course_id"], c["last"]["status"]) for c in status["courses"]] == [("1234", "COMPLETE")]
     assert [(a["activity_id"], a["canvas_linked"]) for a in http.get("/api/activities").json()["activities"]] == [
         (f"{key}-A01", True),
     ]
 
+    # Catch-up can see established courses but cannot include another uncollected link.
+    other = "/api/canvas/courses/5678"
+    assert http.post(other, json={"basis": courses[1]["create_basis"]}).status_code == 200
+    catchup = _sync_and_wait(http, automatic=True)
+    assert [(c["canvas_course_id"], (c["last"] or {}).get("status")) for c in catchup["courses"]] == [
+        ("1234", "COMPLETE"), ("5678", None),
+    ]
+    assert db.connection.execute("SELECT count(*) FROM canvas_collections").fetchone()[0] == 2
+
     assert http.put(route, json={"course_key": None}).status_code == 200
     assert http.post(route, json=request).json() == {"error": "LOCAL_COURSE_EXISTS"}
     assert http.put(route, json={"course_key": key}).status_code == 200
-    assert db.connection.execute("SELECT count(*) FROM courses").fetchone()[0] == 1
+    assert db.connection.execute("SELECT count(*) FROM courses").fetchone()[0] == 2
+    # Reusing a local course under a new binding does not inherit an old baseline.
+    assert all(c["last"] is None for c in _sync_and_wait(http, automatic=True)["courses"])
+    assert db.connection.execute("SELECT count(*) FROM canvas_collections").fetchone()[0] == 2
     _no_token_anywhere(seen, db, logs)
 
 

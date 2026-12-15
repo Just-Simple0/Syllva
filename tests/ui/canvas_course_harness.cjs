@@ -22,9 +22,11 @@ w.fetch = async (url, init) => {
   if (url === "/api/canvas/courses") return route({ courses: [selected, {
     ...selected, canvas_course_id: "5678", name: "Other", create_basis: "b".repeat(64),
   }] });
-  if (init.method === "POST" && url.startsWith("/api/canvas/courses/")) {
+  if ((init.method === "POST" || init.method === "PUT") && url.startsWith("/api/canvas/courses/")) {
     return new Promise(resolve => delayed.push(resolve));
   }
+  if (url === "/api/canvas/sync?automatic=1") return route({ started: true }, 202);
+  if (url === "/api/canvas/sync") return route({ error: "SYNC_RUNNING" }, 409);
   if (url === "/api/canvas/status") return route({ running: false, courses: [] });
   if (url === "/api/activities") return route({ activities: [] });
   if (url === "/api/library/items") return route({ items: [] });
@@ -43,24 +45,40 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(buttons().length, 2);
     assert.equal(delayed.length, 0);
     const [one, two] = buttons();
+    const [firstForm, secondForm] = list.querySelectorAll("form");
+    const submit = (form) => form.dispatchEvent(new w.Event("submit", { cancelable: true }));
     one.click();
     one.click();
-    two.click();
+    submit(firstForm);  // even a programmatic submit must not race the create
+    assert.equal(firstForm.querySelector("input").disabled, true);
+    secondForm.querySelector("input").value = "NET";
+    submit(secondForm); // another course is independent
+    two.click();        // opposite direction: create cannot race an existing-link update
+    assert.equal(two.disabled, true);
+    assert.equal(doc.getElementById("canvas-load").disabled, true);
     assert.equal(delayed.length, 2);
-    const posts = calls.filter(([url, r]) => url.startsWith("/api/canvas/courses/") && r.method === "POST");
-    assert.deepEqual(posts.map(([url, r]) => [url, JSON.parse(r.body).basis, r.headers["X-Syllva-CSRF"]]), [
-      ["/api/canvas/courses/1234", "a".repeat(64), "test-csrf"],
-      ["/api/canvas/courses/5678", "b".repeat(64), "test-csrf"],
+    const writes = calls.filter(([url, r]) => url.startsWith("/api/canvas/courses/") && r.method !== "GET");
+    assert.deepEqual(writes.map(([url, r]) => [url, r.method, JSON.parse(r.body), r.headers["X-Syllva-CSRF"]]), [
+      ["/api/canvas/courses/1234", "POST", { basis: "a".repeat(64) }, "test-csrf"],
+      ["/api/canvas/courses/5678", "PUT", { course_key: "NET" }, "test-csrf"],
     ]);
     delayed[0](route({ course_key: "CV01" }));
     await tick();
     assert.equal(buttons().length, 1);
-    delayed[1](route({ course_key: "CV02" }));
+    delayed[1](route({ courses: [{ canvas_course_id: "5678", course_key: "NET" }] }));
     await tick();
     assert.equal(buttons().length, 0);
-    assert.deepEqual(Array.from(list.querySelectorAll("input"), n => n.value), ["CV01", "CV02"]);
-    assert.equal(calls.filter(([url]) => url === "/api/canvas/sync").length, 0);
+    assert.deepEqual(Array.from(list.querySelectorAll("input"), n => n.value), ["CV01", "NET"]);
+    assert.equal(doc.getElementById("canvas-load").disabled, false);
+    assert.equal(calls.filter(([url]) => url.startsWith("/api/canvas/sync")).length, 0);
     assert.match(doc.getElementById("status").textContent, /지금 동기화/);
+    w.dispatchEvent(new w.Event("online"));
+    await tick();
+    assert.equal(calls.filter(([url]) => url === "/api/canvas/sync").length, 0);
+    assert.equal(calls.filter(([url]) => url === "/api/canvas/sync?automatic=1").length, 1);
+    doc.getElementById("canvas-sync").click();
+    await tick();
+    assert.match(doc.getElementById("status").textContent, /끝난 뒤 지금 동기화를 다시 눌러/);
   } finally {
     dom.window.close();
   }

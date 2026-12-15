@@ -58,7 +58,7 @@ def _selection_basis(profile: str, generation: str, course: Mapping[str, str]) -
 
 
 class Sync(Protocol):
-    def start(self) -> bool: ...
+    def start(self, *, automatic: bool = False) -> bool: ...
 
     def status(self) -> dict[str, Any]: ...
 
@@ -191,7 +191,12 @@ class CanvasApi:
         status = await run_in_threadpool(self.credentials.status)
         if not status.get("connected"):
             return _error(409, "TOKEN_NOT_SET")
-        if not await run_in_threadpool(self.sync.start):
+        mode = list(request.query_params.multi_items())
+        if mode not in ([], [("automatic", "1")]):
+            return _error(400, "BAD_REQUEST")
+        start = self.sync.start
+        started = await run_in_threadpool(start, automatic=True) if mode else await run_in_threadpool(start)
+        if not started:
             return _error(409, "SYNC_RUNNING")
         return JSONResponse({"started": True}, status_code=202)
 
