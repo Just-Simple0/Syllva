@@ -94,13 +94,18 @@ def test_pdf_archive_changes_are_distinct_from_lms_metadata_and_inert() -> None:
 @pytest.mark.parametrize(("scenario", "count"), [
     ("prior-complete", 1), ("prior-failed", 2), ("prior-mixed", 1),
     ("prior-failed-with-fresh", 2), ("prior-incomplete-with-fresh", 2), ("fresh-only", 1),
-    ("fresh-inbox-incomplete", 2), ("complete-inbox-incomplete", 1),
+    ("fresh-inbox-incomplete", 2), ("complete-inbox-incomplete", 1), ("fresh-inbox-connection-changed", 1),
 ])
 def test_reconnect_retries_only_if_all_eligible_courses_failed(scenario: str, count: int) -> None:
     result = _run(scenario)
     requests = result["syncRequests"]
     assert isinstance(requests, list) and len(requests) == count
 
+
+    assert result["syncActions"] == [
+        {"url": "/api/canvas/sync?automatic=1", "body": None},
+        *([{"url": "/api/canvas/sync?automatic=1", "body": {"expected_generation": "c" * 32}}] if count == 2 else []),
+    ]
 
 
 def test_sequential_successful_reconnect_keeps_the_last_changes_visible() -> None:

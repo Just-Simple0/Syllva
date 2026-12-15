@@ -107,13 +107,15 @@ class CanvasSync:
             log_event("CANVAS_SYNC_INTERRUPTED", runs=count, inbox=inbox_count)
         return count
 
-    def start(self, *, automatic: bool = False) -> bool:
+    def start(self, *, automatic: bool = False, expected_generation: str | None = None) -> bool:
         """Run in the background; False when a run is already going."""
 
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
-            self._thread = threading.Thread(target=self._background, args=(automatic,), name="canvas-sync", daemon=True)
+            self._thread = threading.Thread(
+                target=self._background, args=(automatic, expected_generation), name="canvas-sync", daemon=True,
+            )
             self._thread.start()
             return True
 
@@ -135,13 +137,18 @@ class CanvasSync:
             "SELECT 1 FROM canvas_courses k JOIN canvas_profile p "
             "ON p.id = 1 AND p.token_state = 'SET' WHERE " + _COMPLETE_BINDING + " LIMIT 1"))
 
-    def _background(self, automatic: bool) -> None:
+    def _background(self, automatic: bool, expected_generation: str | None) -> None:
         try:
-            self.run(automatic=automatic)
+            self.run(automatic=automatic, expected_generation=expected_generation)
         except Exception as exc:  # noqa: BLE001 - a fixed code; the run's rows already say what happened
             log_event("CANVAS_SYNC_CRASHED", error=type(exc).__name__)
 
+    def _connection_generation(self) -> str | None:
+        current = self._writer.query_one("SELECT generation FROM canvas_profile WHERE id = 1 AND token_state = 'SET'")
+        return str(current["generation"]) if current is not None else None
+
     def status(self) -> dict[str, Any]:
+        generation = self._connection_generation()
         running = self.running
         courses = []
         for row in self._writer.query(
@@ -196,16 +203,21 @@ class CanvasSync:
             inbox = self._inbox.status()
             if inbox is not None:
                 result["inbox"] = inbox
+        # Do not attach a new generation to outcomes read from an older connection.
+        if generation is not None and generation == self._connection_generation():
+            result["connection_generation"] = generation
         return result
 
     # -- one run -------------------------------------------------------------------------------
 
-    def run(self, *, automatic: bool = False) -> list[dict[str, Any]]:
+    def run(self, *, automatic: bool = False, expected_generation: str | None = None) -> list[dict[str, Any]]:
         # Automatic work must never establish the first baseline of the current binding.
         # Apply the filter in the same transaction as the committed RUNNING barriers, so
         # a new link made between admission and the worker cannot join a background run.
         # The barriers close selected calendars before token or provider I/O.
         with self._writer.transaction():
+            if expected_generation is not None and expected_generation != self._connection_generation():
+                return []  # a reconnect retry belongs to its original connection, not its successor
             links = [dict(r) for r in self._writer.query(
                 "SELECT k.canvas_course_id, k.course_id, c.course_key, c.code, "
                 "k.generation AS link_generation, p.generation AS profile_generation, "

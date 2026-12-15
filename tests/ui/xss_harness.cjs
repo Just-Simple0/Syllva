@@ -62,6 +62,8 @@ const exams = [];
 routes["GET /api/study/exams"] = { exams, courses: [{ course_key: "NET", name: p(0) }] };
 routes["GET /api/study/exams/materials"] = { materials: [{ material_id: "NET-M01", title: p(1), kind: "LECTURE", source_version: 1 }] };
 const syncRequests = [];
+const syncActions = [];
+const fixtureGeneration = "c".repeat(32);
 const reconnectScenario = process.argv[4];
 if (process.argv[5]) {
   routes["GET /api/canvas/status"].inbox = JSON.parse(process.argv[5]);
@@ -88,8 +90,9 @@ window.fetch = async (url, init) => {
   }
   if (key === "POST /api/canvas/sync") {
     syncRequests.push(init.headers["X-Syllva-CSRF"]);
+    syncActions.push({ url, body: init.body ? JSON.parse(init.body) : null });
     if (reconnectScenario && reconnectScenario !== "success-empty" && syncRequests.length === 1) {
-      return { ok: false, status: 409, json: async () => ({ error: "SYNC_RUNNING" }) };
+      return { ok: false, status: 409, json: async () => ({ error: "SYNC_RUNNING", connection_generation: fixtureGeneration }) };
     }
   }
   if (key === "POST /api/study/sessions/NET-S01/evidence-preview") {
@@ -121,9 +124,11 @@ window.fetch = async (url, init) => {
       : reconnectScenario === "prior-mixed" ? ["FAILED", "COMPLETE"]
       : reconnectScenario === "prior-failed-with-fresh" ? ["FAILED", null]
       : reconnectScenario === "prior-incomplete-with-fresh" ? ["INCOMPLETE", null]
-      : ["fresh-only", "fresh-inbox-incomplete"].includes(reconnectScenario) ? [null] : ["COMPLETE"];
-    const incompleteInbox = ["fresh-inbox-incomplete", "complete-inbox-incomplete"].includes(reconnectScenario);
-    body = { ...body, error: null, ...(incompleteInbox ? { inbox: { state: "INCOMPLETE" } } : {}),
+      : ["fresh-only", "fresh-inbox-incomplete", "fresh-inbox-connection-changed"].includes(reconnectScenario) ? [null] : ["COMPLETE"];
+    const incompleteInbox = ["fresh-inbox-incomplete", "fresh-inbox-connection-changed", "complete-inbox-incomplete"].includes(reconnectScenario);
+    body = { ...body, error: null,
+      connection_generation: reconnectScenario === "fresh-inbox-connection-changed" ? "d".repeat(32) : fixtureGeneration,
+      ...(incompleteInbox ? { inbox: { state: "INCOMPLETE" } } : {}),
       courses: results.map((status, index) => ({
       ...body.courses[index], auto_eligible: status !== null, last: status ? { status } : null,
     })) };
@@ -236,7 +241,7 @@ setTimeout(async () => {
   }
   process.stdout.write(JSON.stringify({
     tags: [...tags].sort(), attrs, text: doc.body.textContent, xss: window.__xss, hash: window.location.hash,
-    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study, preview, exam, archive,
+    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, syncActions, study, preview, exam, archive,
     inbox: doc.querySelector('[aria-label="Canvas 받은편지함"]')?.textContent || null,
   }));
 }, 100);

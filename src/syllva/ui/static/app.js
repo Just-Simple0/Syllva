@@ -1209,9 +1209,9 @@ async function requestCanvasSync(interactive) {
   try {
     let result = await api("POST", endpoint);
     if (!interactive && !result.ok && result.data.error === "SYNC_RUNNING") {
+      const generation = result.data.connection_generation;
       const snapshot = await pollCanvas();
-      // This route syncs every course. Keep any briefing the concurrent run
-      // produced instead of replacing it with an empty delta on a second run.
+      // Keep a concurrent briefing, and never let a retry cross a connection change.
       // Fresh or relinked courses may be absent from the busy automatic run.
       // Only established bindings are eligible for the automatic retry.
       const courses = (snapshot?.courses || []).filter((course) => course.auto_eligible === true);
@@ -1225,7 +1225,9 @@ async function requestCanvasSync(interactive) {
         known = snapshot !== null && !snapshot.error;
         return;
       }
-      result = await api("POST", endpoint);
+      if (typeof generation !== "string" || !/^[a-f0-9]{32}$/.test(generation)
+          || snapshot?.connection_generation !== generation) return;
+      result = await api("POST", endpoint, { expected_generation: generation });
     }
     if (!result.ok && result.data.error !== "SYNC_RUNNING") {
       known = result.status < 500;

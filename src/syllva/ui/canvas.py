@@ -58,7 +58,7 @@ def _selection_basis(profile: str, generation: str, course: Mapping[str, str]) -
 
 
 class Sync(Protocol):
-    def start(self, *, automatic: bool = False) -> bool: ...
+    def start(self, *, automatic: bool = False, expected_generation: str | None = None) -> bool: ...
 
     def status(self) -> dict[str, Any]: ...
 
@@ -194,10 +194,28 @@ class CanvasApi:
         mode = list(request.query_params.multi_items())
         if mode not in ([], [("automatic", "1")]):
             return _error(400, "BAD_REQUEST")
+        generation: str | None = None
+        if await request.body():
+            body = await _object(request, {"expected_generation"})
+            if (not mode or body is None or not isinstance(body["expected_generation"], str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", body["expected_generation"])):
+                return _error(400, "BAD_REQUEST")
+            generation = body["expected_generation"]
         start = self.sync.start
-        started = await run_in_threadpool(start, automatic=True) if mode else await run_in_threadpool(start)
-        if not started:
-            return _error(409, "SYNC_RUNNING")
+        if mode:
+            if generation is None:
+                profiles = await run_in_threadpool(self.credentials.query,
+                    "SELECT generation FROM canvas_profile WHERE id = 1 AND token_state = 'SET'")
+                if not profiles:
+                    return _error(409, "TOKEN_NOT_SET")
+                generation = str(profiles[0]["generation"])
+            started = await run_in_threadpool(start, automatic=True, expected_generation=generation)
+            if not started:
+                return JSONResponse({"error": "SYNC_RUNNING", "connection_generation": generation}, status_code=409)
+        else:
+            started = await run_in_threadpool(start)
+            if not started:
+                return _error(409, "SYNC_RUNNING")
         return JSONResponse({"started": True}, status_code=202)
 
     async def sync_status(self, request: Request) -> Response:

@@ -269,3 +269,44 @@ def test_optional_inbox_log_failure_does_not_change_course_result(operation, env
         assert inbox["state"] == "INCOMPLETE" and inbox["last_complete"] == first
     else:
         assert inbox["state"] == "COMPLETE" and inbox["last_complete"]["since"] == first["through"]
+
+
+def test_busy_reconnect_retry_cannot_read_a_replacement_connection(env, v2_db, monkeypatch):
+    sync, provider, credentials = env
+    store = SessionStore()
+    app = create_app(store, port=49152, allowed_origins=(APP,), canvas=CanvasApi(credentials, None, sync))
+    with TestClient(app, base_url=BASE, headers={"Origin": APP}) as http:
+        http.headers["X-Syllva-CSRF"] = http.post(
+            "/api/session", json={"bootstrap": store.issue_bootstrap("main")},
+        ).json()["csrf"]
+        provider.fail = True
+        sync.run(automatic=True)
+        observed = http.get("/api/canvas/status").json()
+        assert observed["inbox"]["state"] == "INCOMPLETE"
+        auto = "/api/canvas/sync?automatic=1"
+        with monkeypatch.context() as patch:
+            patch.setattr(sync, "start", lambda **options: False)
+            busy = http.post(auto)
+            assert busy.status_code == 409 and busy.json() == {
+                "error": "SYNC_RUNNING", "connection_generation": observed["connection_generation"],
+            }
+        stale = {"expected_generation": busy.json()["connection_generation"]}
+        credentials.forget()
+        credentials.connect(ORIGIN, CanvasToken("7~fixture_b"))
+        successor = http.get("/api/canvas/status").json()["connection_generation"]
+        assert successor != stale["expected_generation"]
+        provider.calls.clear()
+        provider.fail = False
+
+        assert http.post("/api/canvas/sync", json=stale).status_code == 400
+        assert http.post(auto, json={"expected_generation": "invalid"}).status_code == 400
+        assert http.post(auto, json=stale).status_code == 202
+        sync.wait(5)
+        assert provider.calls == []
+        assert not v2_db.writer().query("SELECT * FROM canvas_inbox_baselines")
+        assert http.get("/api/canvas/status").json()["inbox"]["state"] == "NOT_CHECKED"
+
+        assert http.post(auto, json={"expected_generation": successor}).status_code == 202
+        sync.wait(5)
+        assert provider.calls == [1, 2]
+        assert http.get("/api/canvas/status").json()["inbox"]["state"] == "COMPLETE"
