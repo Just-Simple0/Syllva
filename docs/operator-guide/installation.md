@@ -63,3 +63,21 @@ The repository CI runs on macOS and Windows. Passing automated checks does not p
 ## Next
 
 Continue with [Configuration](configuration.md), then configure only the lanes you intend to use.
+
+### Optional Apple Silicon transcription sidecar (developer build)
+
+The default Core bundle does not include local transcription dependencies. To
+build the opt-in Core sidecar on Apple Silicon (Python 3.12), run from the repository:
+
+```sh
+python -m pip install '.[pdf,web,keyring,bundle,transcription]'
+(cd packaging && pyinstaller --noconfirm --clean --distpath ../dist-stt \
+  --workpath ../build-stt syllva-core.spec -- --with-transcription)
+python scripts/smoke_core_bundle.py dist-stt/syllva-core/syllva-core
+dist-stt/syllva-core/syllva-core --self-check-transcription
+```
+
+The diagnostic tests the frozen dependencies, bundled voice-activity detector,
+and synthetic AAC decoding. It does not use a speech model or check Korean
+accuracy. This builds the Core sidecar only, not a signed desktop installer.
+Speech inference still requires an explicitly configured, compatible local model.

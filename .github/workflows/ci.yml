@@ -108,3 +108,18 @@ jobs:
         run: python scripts/smoke_core_bundle.py dist/syllva-core/syllva-core
       - if: runner.os == 'Windows'
         run: python scripts/smoke_core_bundle.py dist/syllva-core/syllva-core.exe
+
+  bundle-transcription:
+    # Opt-in build: never changes the dependency set of the standard sidecar.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: test "$(uname -m)" = arm64
+      - run: python -m pip install ".[pdf,web,keyring,bundle,transcription]"
+      - run: pyinstaller --noconfirm --clean --log-level WARN --distpath ../dist --workpath ../build syllva-core.spec -- --with-transcription
+        working-directory: packaging
+      - run: python scripts/smoke_core_bundle.py dist/syllva-core/syllva-core
+      - run: dist/syllva-core/syllva-core --self-check-transcription
