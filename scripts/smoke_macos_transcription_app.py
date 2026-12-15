@@ -33,6 +33,18 @@ def assemble(root: Path, shell: Path, core: Path) -> Path:
     return exe
 
 
+def require_arm64(binary: Path, role: str) -> None:
+    # Use a file operand before the flag; Apple lipo treats operands following
+    # -verify_arch as architecture names, not input files.
+    try:
+        probe = subprocess.run(["/usr/bin/lipo", binary, "-archs"],
+                               check=True, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit(f"{role}: architecture probe failed") from None
+    if b"arm64" not in probe.stdout.split():
+        raise SystemExit(f"{role}: missing arm64 slice")
+
+
 def terminate_group(pid: int) -> None:
     try:
         os.killpg(pid, signal.SIGKILL)
@@ -54,12 +66,8 @@ def main() -> None:
             (root / name).mkdir(mode=0o700)
         exe = assemble(root, args.shell, args.core_onedir)
         bundled_core = exe.parent / "syllva-core" / "syllva-core"
-        for binary in (exe, bundled_core):
-            try:
-                subprocess.run(["/usr/bin/lipo", "-verify_arch", "arm64", binary],
-                               check=True, capture_output=True, timeout=10)
-            except (OSError, subprocess.SubprocessError):
-                raise SystemExit("expected Apple Silicon executable") from None
+        require_arm64(exe, "release Shell")
+        require_arm64(bundled_core, "transcription Core")
         env = {"HOME": str(root / "home"), "SYLLVA_DATA_DIR": str(root / "data"),
                "LANG": "en_US.UTF-8", "PATH": "/usr/bin:/bin",
                "SYLLVA_CORE_BIN": str(root / "deliberately-missing-development-override")}
