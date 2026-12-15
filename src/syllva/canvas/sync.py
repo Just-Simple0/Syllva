@@ -243,10 +243,7 @@ class CanvasSync:
                 links = [link for link in links if link["last_attempt_id"] in attempts
                          and link["last_status"] in ("FAILED", "INCOMPLETE")]
             scoped = inbox_only or retry_attempt_ids is not None
-            include_inbox = self._open_inbox is not None and (
-                not scoped or ((inbox_only or retry_inbox) and
-                               (self._inbox.status() or {}).get("state") == "INCOMPLETE")
-            )
+            include_inbox = self._open_inbox is not None and (not scoped or inbox_only or retry_inbox)
             barriers = [self._barrier(link) for link in links]
             profile = links[0] if links else None
             if profile is None and include_inbox:
@@ -260,7 +257,9 @@ class CanvasSync:
             return []
         # Optional Inbox storage must not be part of the committed course
         # barriers or decide whether linked courses can be collected.
-        inbox_started = include_inbox and self._start_inbox(profile)
+        inbox_started = include_inbox and self._start_inbox(profile, only_if_incomplete=scoped)
+        if not links and not inbox_started:
+            return []
         try:
             return self._collect(links, barriers, profile, inbox_started=inbox_started)
         finally:
@@ -298,11 +297,12 @@ class CanvasSync:
                   complete=sum(1 for r in results if r["status"] == "COMPLETE"))
         return results
 
-    def _start_inbox(self, profile: Mapping[str, Any]) -> bool:
+    def _start_inbox(self, profile: Mapping[str, Any], *, only_if_incomplete: bool = False) -> bool:
         if self._open_inbox is None:
             return False
         try:
-            return self._inbox.starting(profile)
+            return (self._inbox.starting(profile, only_if_incomplete=True) if only_if_incomplete
+                    else self._inbox.starting(profile))
         except Exception:  # noqa: BLE001 -- optional storage must not stop course collection
             _log_inbox_failure("CANVAS_INBOX_START_FAILED")
             return False

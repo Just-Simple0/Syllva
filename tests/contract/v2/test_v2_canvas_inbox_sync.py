@@ -353,3 +353,32 @@ def test_inbox_only_retry_stays_scoped_after_manual_baseline(env, v2_db, monkeyp
         sync.wait(5)
     assert provider.calls == [1, 2]
     assert len(v2_db.writer().query("SELECT id FROM canvas_collections")) == collections
+
+
+def test_optional_inbox_retry_admission_does_not_abort_scoped_course_retry(env, v2_db, monkeypatch):
+    sync, provider, credentials = env
+    _link_empty_course(sync, credentials, v2_db)
+    assert sync.run()[0]["status"] == "COMPLETE"
+    normal_course = sync._open_fetch
+
+    @contextmanager
+    def bad_course(_origin, _token):
+        yield lambda *args: CanvasResponse(200, {}, b"invalid")
+
+    monkeypatch.setattr(sync, "_open_fetch", bad_course)
+    provider.fail = True
+    assert sync.run(automatic=True)[0]["status"] == "INCOMPLETE"
+    observed = sync.status()
+    assert observed["inbox"]["state"] == "INCOMPLETE"
+    failed = observed["courses"][0]["last"]["attempt_id"]
+    monkeypatch.setattr(sync, "_open_fetch", normal_course)
+
+    def unreadable_inbox_admission(_profile, *, only_if_incomplete):
+        assert only_if_incomplete
+        raise OSError("OPTIONAL_INBOX_STORAGE_FAILURE")
+
+    monkeypatch.setattr(sync._inbox, "starting", unreadable_inbox_admission)
+    [result] = sync.run(automatic=True, expected_generation=observed["connection_generation"],
+                        retry_attempt_ids=(failed,), retry_inbox=True)
+    assert result["status"] == "COMPLETE"
+    assert sync.status()["inbox"]["state"] == "INCOMPLETE"
