@@ -63,6 +63,54 @@ def test_local_attempt_has_no_spoilers_and_survives_stale_scope(study, v2_db, mo
     assert {(x["material_id"], x["start"], x["part"]) for x in overview["locators"]} == {(chapter, 2, 1), (chapter, 3, 1)}
     assert "Chapter 2 opening" not in main.get(path).text
     selected = overview["locators"][0]
+    draft_context = path + "/draft-context"
+    request = {"revision": revision, "locator": selected}
+    before_draft = v2_db.connection.total_changes
+    assert main.post(draft_context, json=request, headers={"X-Syllva-CSRF": "wrong"}).status_code == 403
+    assert main.post(draft_context, json={**request, "revision": revision + 1}).status_code == 409
+    assert main.post(draft_context, json={**request, "locator": {**selected, "part": 2}}).status_code == 409
+    assert main.post(draft_context, json={**request, "locator": {**selected, "material_id": other}}).status_code == 409
+    packet = main.post(draft_context, json=request)
+    assert packet.headers["cache-control"] == "no-store"
+    packet_body = packet.json()
+    basis = packet_body.pop("basis")
+    assert packet_body == {"revision": revision, "locator": selected, "source_version": 1,
+                           "excerpt": "Chapter 2 opening"}
+    ai = {"question": "Draft question?", "choices": ["A", "B"], "correct_choice": 1, "explanation": "Review me"}
+    preview_request = {**request, "draft": json.dumps(ai), "basis": basis}
+    assert main.post(draft_context, json={**preview_request, "basis": "incorrect"}).status_code == 409
+    assert main.post(draft_context, json={**preview_request, "draft": '{"question":0,"question":1}'}).status_code == 409
+    assert main.post(draft_context, json=preview_request).json()["draft"] == {**ai, "locator": selected}
+    for bad in (["A", "\ufeff", "B"], ["A", "\ufeffA", "B"]):
+        invalid = {**ai, "choices": bad}
+        assert main.post(draft_context, json={**preview_request, "draft": json.dumps(invalid)}).status_code == 409
+    normalized = {**ai, "choices": [" \ufeffA ", "B"]}
+    verified = main.post(draft_context, json={**preview_request, "draft": json.dumps(normalized)}).json()["draft"]
+    assert verified == {**ai, "locator": selected}
+
+    def compact(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    large = {**ai, "question": "Q" + "\t" * 1998 + "Q", "explanation": "E" + "\t" * 2998 + "E",
+             "choices": ["A" + "x" * 498 + "A", "B" + "x" * 498 + "B", "C" + "x" * 498 + "C"]}
+    to_limit = 12_000 - len(compact({**large, "locator": selected}))
+    assert 0 < to_limit < 498
+    for extra, expected in ((0, 200), (1, 409)):
+        tabs = to_limit + extra
+        last_choice = "C" + "\t" * tabs + "x" * (498 - tabs) + "C"
+        sized = {**large, "choices": [*large["choices"][:2], last_choice]}
+        raw = compact(sized)
+        assert len(raw.encode("utf-8")) <= 12_000  # The paste itself is admissible in both cases.
+        assert len(compact({**sized, "locator": selected})) == 12_000 + extra
+        result = main.post(draft_context, json={**preview_request, "draft": raw})
+        assert result.status_code == expected
+        if expected == 200:
+            assert result.json()["draft"] == {**sized, "locator": selected}
+        else:
+            assert result.json() == {"error": "PRACTICE_REFUSED"}
+            assert main.post(path + "/author", json={**sized, **request, "draft_basis": basis}).status_code == 409
+    assert main.post(path + "/author", json={**ai, **request, "draft_basis": "incorrect"}).status_code == 409
+    assert v2_db.connection.total_changes == before_draft
     question = {"revision": revision, "question": "Where does the explanation begin?", "choices": ["A", "B"],
                 "correct_choice": 1, "explanation": "Private authored explanation", "locator": selected}
     assert main.post(path + "/author", json=question, headers={"X-Syllva-CSRF": "wrong"}).status_code == 403
@@ -73,7 +121,9 @@ def test_local_attempt_has_no_spoilers_and_survives_stale_scope(study, v2_db, mo
         rejected = main.post(path + "/author", content=malformed, headers={"Content-Type": "application/json"})
         assert rejected.status_code == 409 and rejected.json() == {"error": "PRACTICE_REFUSED"}
         assert not main.get(path).json()["authored"]
-    assert main.post(path + "/author", json=question).status_code == 201
+    assert login(app, "notes").post(draft_context, json=preview_request).status_code == 409
+    assert main.post(path + "/author", json={**question, "draft_basis": basis}).status_code == 201
+    assert main.post(draft_context, json=request).status_code == 409
     assert main.post(path + "/author", json=question).status_code == 409  # sealed set
     # A deterministic wall clock suffices to prove the store disambiguates event order.
     monkeypatch.setattr(practice_store, "_stamp", lambda: "2026-12-10T10:00:00.000000+00:00")
@@ -197,7 +247,7 @@ def test_local_attempt_has_no_spoilers_and_survives_stale_scope(study, v2_db, mo
     assert {x["outcome"] for x in latest["attempts"]} == {"WRONG", "UNANSWERED"}
 
 
-@pytest.mark.parametrize("scenario", ["acknowledged", "lose-draft-response", "mock"])
+@pytest.mark.parametrize("scenario", ["acknowledged", "lose-draft-response", "revision-change", "mock"])
 def test_practice_desktop_flow_omits_answers_and_fences_delayed_feedback(scenario: str) -> None:
     import os
     import shutil

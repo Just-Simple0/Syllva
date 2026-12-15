@@ -5,6 +5,7 @@ const path = require("node:path");
 const { JSDOM } = require("jsdom");
 
 const staticDir = process.argv[2];
+const revisionChange = process.argv[3] === "revision-change";
 const loseDraftResponse = process.argv[3] === "lose-draft-response";
 const dom = new JSDOM(fs.readFileSync(path.join(staticDir, "index.html"), "utf8"), {
   url: "http://syllva.localhost/#bootstrap", runScripts: "outside-only",
@@ -18,6 +19,7 @@ const loc = { material_id: "N-M01", unit: "PAGE", start: 1, end: 1, part: 2 };
 const secret = "<img src=x onerror=alert(1)>";
 const longChoice = "🙂".repeat(251);
 const history = [];
+let draftPending, finishDraft, replacementPending, finishReplacement, canvasStamp = "first", draftFetches = 0;
 let authored = false, next = 0, release, delayRead = false, pending = null;
 let failSummary = false, dropStart = true, submitCount = 0, stale = false;
 let examRevision = 2, rejectDraft = true, heldSave = null, releaseSave = null;
@@ -41,6 +43,18 @@ w.fetch = async (url, init) => {
     ],
   });
   if (route === "GET /api/study/exams/materials?course=N") return response({ materials: [] });
+  if (route === "POST /api/library/test-replacement/canvas-replacement") {
+    await replacementPending;
+    return response({ ok: true });
+  }
+  if (route === "GET /api/intake/candidates") return response({ candidates: [
+    {name:"replacement", state:"NEEDS_REVIEW", replaces_material_id:"N-M01", candidate_id:"test-replacement"},
+  ] });
+  if (route === "PUT /api/settings/canvas/token") return response({}, 409);
+  if (route === "GET /api/activities") return response({ activities: [] });
+  if (route === "GET /api/canvas/status") {
+    return response({ running: false, courses: [{canvas_course_id: "01", last: {status: "COMPLETE", run_id: canvasStamp}}] });
+  }
   const body = init.body ? JSON.parse(init.body) : null;
   if (route === "POST /api/study/exams") {
     assert.equal(body.exam_id, "N-E01");
@@ -61,15 +75,26 @@ w.fetch = async (url, init) => {
       failSummary = false;
       return response({}, 502);
     }
-    return response({ current: !stale, revision: stale ? null : 2, authored: !stale && authored, pending,
+    return response({ current: !stale, revision: stale ? null : examRevision, authored: !stale && authored, pending,
       locators: [loc], locators_truncated: true, attempts: history, attempts_truncated: true });
   }
   if (route === "GET " + archived) return response({
     current: false, revision: 1, authored: true, locators: [], pending: null, attempts: [prior],
   });
+  if (route === "POST " + active + "/draft-context") {
+    draftFetches++;
+    const packet = JSON.parse(init.body);
+    if (packet.draft !== undefined) {
+      assert.equal(packet.basis, "example");
+      return response({draft: {...JSON.parse(packet.draft), locator: loc}});
+    }
+    assert.deepEqual(packet, { revision: 2, locator: loc });
+    if (draftPending) await draftPending;
+    return response({revision: 2, locator: loc, source_version: 1, excerpt: secret, basis: "example"});
+  }
   if (route === "POST " + active + "/author") {
-    assert.deepEqual(body, { revision: 2, question: "Which?", choices: [longChoice, "Second"],
-      correct_choice: 1, explanation: secret, locator: loc });
+    assert.deepEqual(body, { revision: revisionChange ? 3 : 2, question: "Which?", choices: [longChoice, "Second"],
+      correct_choice: 1, explanation: secret, locator: loc, ...(revisionChange ? {} : {draft_basis: "example"}) });
     authored = true;
     failSummary = true;
     return response({});
@@ -147,6 +172,76 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     get("correct").value = "2";
     get("explanation").value = secret;
     get("locator").value = "0";
+    get("draft-context").click();
+    await tick();
+    assert.equal(get("draft-preview").hidden, false);
+    assert.ok(get("draft-prompt").value.includes(JSON.stringify(secret)));
+    assert.equal(get("draft-preview").querySelector("img"), null);
+    assert.equal(authored, false);
+    for (const bad of [["A", "\ufeff", "B"], ["A", "\ufeffA", "B"]]) {
+      get("draft-return").value = JSON.stringify({question: "Draft?", choices: bad, correct_choice: 1, explanation: secret});
+      get("draft-review").click();
+      await tick();
+      assert.equal(get("draft-use").hidden, true, "empty and duplicate normalized choices are refused");
+    }
+    get("draft-return").value = JSON.stringify({question: "Draft?", choices: [" \ufeffA ", "B"],
+      correct_choice: 1, explanation: secret});
+    get("draft-review").click();
+    await tick();
+    assert.equal(get("draft-use").hidden, false);
+    get("draft-use").click();
+    await tick();
+    assert.equal(get("question").value, "Which?", "manual editor input survives fill");
+    get("question").value = get("options").value = get("correct").value = get("explanation").value = "";
+    get("draft-use").click();
+    await tick();
+    assert.equal(get("question").value, "Draft?");
+    assert.equal(get("options").value, "A\nB");
+    assert.equal(get("correct").value, "2");
+    assert.equal(authored, false, "fill does not publish");
+    get("question").value = "Which?";
+    get("options").value = longChoice + "\nSecond";
+    get("correct").value = "2";
+    get("explanation").value = secret;
+    draftPending = new Promise((resolve) => { finishDraft = resolve; });
+    get("draft-context").click();
+    await tick();
+    get("locator").value = "";
+    get("locator").dispatchEvent(new w.Event("change"));
+    finishDraft();
+    await tick();
+    assert.equal(get("draft-preview").hidden, true);
+    assert.equal(get("draft-prompt").value, "");
+    get("locator").value = "0";
+    draftPending = null;
+    get("draft-context").click();
+    await tick();
+    assert.equal(get("draft-preview").hidden, false);
+    // A status read can discover a run completed by another window.
+    canvasStamp = "external";
+    doc.getElementById("canvas-form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    await tick();
+    assert.equal(get("draft-preview").hidden, true);
+    assert.equal(get("draft-prompt").value, "");
+
+    draftPending = new Promise((resolve) => { finishDraft = resolve; });
+    replacementPending = new Promise((resolve) => { finishReplacement = resolve; });
+    get("draft-context").click();
+    await tick();
+    doc.querySelector("#review-list button").click();
+    assert.equal(get("draft-context").disabled, true);
+    finishDraft();
+    await tick();
+    const requestsBefore = draftFetches;
+    get("draft-context").click();
+    assert.equal(draftFetches, requestsBefore);
+    assert.equal(get("draft-preview").hidden, true, "replacement fences a late excerpt");
+    assert.equal(get("draft-prompt").value, "");
+    assert.equal(get("question").value, "Which?");
+    assert.equal(get("locator").value, "0");
+    finishReplacement();
+    await tick();
+    assert.equal(get("draft-context").disabled, false);
     heldSave = new Promise((resolve) => { releaseSave = resolve; });
     await beginDraftSave();
     assert.equal(get("author").hidden, true, "practice must be suspended while the scope write is pending");
@@ -160,6 +255,22 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(get("explanation").value, secret);
     assert.equal(get("locator").value, "0");
     assert.equal(examRevision, 2);
+    if (revisionChange) {
+      examRevision = 3;
+      get("load").click();
+      await tick();
+      assert.equal(get("question").value, "");
+      assert.equal(get("options").value, "");
+      get("question").value = "Which?";
+      get("options").value = longChoice + "\nSecond";
+      get("correct").value = "2";
+      get("explanation").value = secret;
+      get("locator").value = "0";
+      submit("author");
+      await tick();
+      assert.equal(authored, true, "new revision manual authoring must not send the old draft basis");
+      return;
+    }
     submit("author");
     await tick();
     assert.match(get("status").textContent, /문제를 저장했습니다.*새로 고치지 못했습니다/);

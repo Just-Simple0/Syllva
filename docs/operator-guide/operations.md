@@ -106,3 +106,18 @@ Restoring an older SQLite database does **not** roll back external providers or 
 ## Unknown external outcome
 
 If a provider mutation times out or its response is lost, treat the result as unknown until readback resolves it. Never convert “request returned an error” directly into “the external write definitely did not happen.”
+
+### Review an AI-assisted practice question
+
+Select a confirmed exam and an exact source location in the practice authoring form.
+Preview the local drafting prompt; Syllva does not call a model, upload the excerpt,
+or copy it automatically. Before moving it to another tool, check whether the
+course material may be shared there. Paste the returned single-question JSON
+into Syllva, preview it, and optionally fill a blank authoring form. Verify the
+question, answer, and evidence yourself before saving. Expired scope, altered
+source selection, and a different session cannot publish the linked draft.
+The model's output is a draft, not a new source of evidence.
+
+The frozen v2 specification (§11.2 and §16, item 10) leaves legacy external LLM
+adapters disabled and defers a managed AI route to a separate design decision.
+This workflow does not re-enable those adapters or select a provider.

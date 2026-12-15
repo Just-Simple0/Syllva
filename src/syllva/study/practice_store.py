@@ -34,6 +34,10 @@ MAX_LOCATORS = 120
 MAX_MOCK_QUESTIONS = 10
 LOCATOR_ORDER = ('material_id', 'unit', 'start', 'end', 'part')
 EXCERPT_LIMIT = 4_000
+# ECMAScript String.trim whitespace/line terminators; form submissions use JS trim.
+_FORM_TRIM = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680" + "".join(
+    chr(code) for code in range(0x2000, 0x200B)
+) + "\u2028\u2029\u202f\u205f\u3000\ufeff"
 
 
 def _stamp() -> str:
@@ -103,6 +107,18 @@ def _author(current: CurrentScope, supplied: Any) -> Practice:
     allowed = {(loc.source.material_id, loc.unit, loc.start, loc.end, loc.part): loc
                for loc in _ordered_locators(current)[:MAX_LOCATORS]}
     return Practice.author(current, tuple(_parse_question(q, allowed, i) for i, q in enumerate(questions, 1)))
+
+
+def _encode_authored_questions(supplied: Any) -> str:
+    """Validate the exact compact representation stored in practice_sets."""
+    encoded = json.dumps(supplied, ensure_ascii=False, separators=(",", ":"))
+    try:
+        encoded.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise PracticeRefused("authored question contains invalid text") from None
+    if len(encoded) > 12_000:
+        raise PracticeRefused("authored question exceeds storage limits")
+    return encoded
 
 
 class PracticeStore:
@@ -179,6 +195,69 @@ class PracticeStore:
         if not fence.enter_context(lease(session)):
             raise PracticeRefused("practice session is no longer active")
 
+    @staticmethod
+    def _draft_basis(current: CurrentScope, session: str, loc: Locator) -> str:
+        proof = current.proof
+        raw = json.dumps([session, proof.exam_id, proof.revision, proof.draft_id, proof.gate_id, proof.basis_hash,
+                          _wire_locator(loc), loc.source.source_hash, loc.source.derivative_hash], sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def drafting_context(self, exam: str, body: Any, *, session: str,
+                         session_lease: Callable[[str], AbstractContextManager[bool]]) -> dict[str, Any]:
+        """Return one deliberately selected source excerpt for local authoring, not learner feedback."""
+        if not isinstance(body, dict) or set(body) not in ({"revision", "locator"}, {"revision", "locator", "basis", "draft"}):
+            raise PracticeRefused("invalid drafting context request")
+        selected = body["locator"]
+        if (not isinstance(selected, dict) or set(selected) != _LOCATOR_KEYS
+                or not all(type(selected[k]) is int for k in ("start", "end", "part"))
+                or not all(isinstance(selected[k], str) for k in ("material_id", "unit"))):
+            raise PracticeRefused("choose an exact source chunk")
+        with ExitStack() as fence, self.writer.transaction():
+            current = self._current(exam, body["revision"])
+            if self._set(current) is not None:
+                raise PracticeRefused("this exam revision already has a question")
+            match = next((loc for loc in _ordered_locators(current)[:MAX_LOCATORS]
+                          if _wire_locator(loc) == selected), None)
+            source = self._excerpt(match) if match is not None else None
+            if match is None or source is None:
+                raise PracticeRefused("drafting source is unavailable")
+            basis = self._draft_basis(current, session, match)
+            result = {"revision": current.proof.revision, "locator": _wire_locator(match),
+                      "source_version": match.source.source_version, "basis": basis}
+            if "draft" in body:
+                if body["basis"] != basis:
+                    raise PracticeRefused("drafting source changed")
+                try:
+                    draft = body["draft"]
+                    if not isinstance(draft, str) or len(draft.encode("utf-8")) > 12_000:
+                        raise ValueError
+                    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                        values = dict(pairs)
+                        if len(values) != len(pairs):
+                            raise ValueError
+                        return values
+                    raw = json.loads(draft, object_pairs_hook=unique)
+                    if not isinstance(raw, dict) or set(raw) != {"question", "choices", "correct_choice", "explanation"}:
+                        raise ValueError
+                    choices = raw["choices"]
+                    if not isinstance(choices, list) or any(
+                        not isinstance(choice, str) or "\n" in choice or "\r" in choice
+                        for choice in choices
+                    ):
+                        raise ValueError
+                    # Trim without filtering: a missing entry would change the correct answer index.
+                    submitted = {**raw, "choices": [choice.strip(_FORM_TRIM) for choice in choices],
+                                 "locator": selected}
+                    _author(current, submitted)
+                    _encode_authored_questions(submitted)
+                except (ValueError, RecursionError):
+                    raise PracticeRefused("invalid question draft") from None
+                result["draft"] = submitted
+            else:
+                result["excerpt"] = source
+            self._fence_write(fence, session, session_lease)
+            return result
+
     def author(self, exam: str, body: Any, *, session: str, session_alive: Callable[[str], bool],
               session_lease: Callable[[str], AbstractContextManager[bool]]) -> None:
         if not isinstance(body, dict) or "revision" not in body:
@@ -188,21 +267,22 @@ class PracticeStore:
             if not session_alive(session):
                 raise PracticeRefused("practice session is no longer active")
             current = self._current(exam, body["revision"])
-            supplied: Any = {k: v for k, v in body.items() if k != "revision"}
+            supplied: Any = {k: v for k, v in body.items() if k not in {"revision", "draft_basis"}}
             if set(supplied) == {"questions"}:
                 supplied = supplied["questions"]
                 if not isinstance(supplied, list):
                     raise PracticeRefused("invalid mock exam")
             _author(current, supplied)
+            if "draft_basis" in body:
+                if not isinstance(supplied, dict):
+                    raise PracticeRefused("one reviewed draft at a time")
+                match = next((loc for loc in _ordered_locators(current)[:MAX_LOCATORS]
+                              if _wire_locator(loc) == supplied["locator"]), None)
+                if match is None or body["draft_basis"] != self._draft_basis(current, session, match):
+                    raise PracticeRefused("drafting source changed")
             if self._set(current) is not None:
                 raise PracticeRefused("this exam revision already has a question")
-            encoded = json.dumps(supplied, ensure_ascii=False, separators=(",", ":"))
-            try:
-                encoded.encode("utf-8", errors="strict")
-            except UnicodeEncodeError:
-                raise PracticeRefused("authored question contains invalid text") from None
-            if len(encoded) > 12_000:
-                raise PracticeRefused("authored question exceeds storage limits")
+            encoded = _encode_authored_questions(supplied)
             self._fence_write(fence, session, session_lease)
             self.writer.insert(Owner.CATALOG, Actor.UI_USER, "practice_sets", {
                 "draft_id": current.proof.draft_id, "gate_id": current.proof.gate_id,
