@@ -131,6 +131,8 @@ class LibraryApi:
                 lambda request, session: self.note_edit(request, session, session_alive, session_lease),
                 mutate=True), methods=["POST"]),
             Route("/api/study/practice/{key}", guarded(self.practice_summary, mutate=False), methods=["GET"]),
+            Route("/api/study/practice/{key}/draft-context", guarded(
+                lambda request, session: self.practice_draft_context(request, session, session_lease), mutate=True), methods=["POST"]),
             Route("/api/study/practice/{key}/author", guarded(
                 lambda request, session: self.practice_author(request, session, session_alive, session_lease), mutate=True), methods=["POST"]),
             Route("/api/study/practice/{key}/start", guarded(
@@ -288,6 +290,16 @@ class LibraryApi:
     async def practice_summary(self, request: Request, session: Any) -> Response:
         return JSONResponse(await run_in_threadpool(
             self.practice_store.summary, request.path_params["key"], session.session_id, session.window_label,
+        ))
+
+    async def practice_draft_context(self, request: Request, session: Any, lease: PracticeLease) -> Response:
+        try:
+            body = await request.json()
+        except (ValueError, RecursionError):
+            return _error(400, "BAD_REQUEST")
+        return JSONResponse(await run_in_threadpool(
+            self.practice_store.drafting_context, request.path_params["key"], body,
+            session=session.session_id, session_lease=lease,
         ))
 
     async def practice_author(self, request: Request, session: Any,

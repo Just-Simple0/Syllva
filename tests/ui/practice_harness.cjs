@@ -18,6 +18,7 @@ const loc = { material_id: "N-M01", unit: "PAGE", start: 1, end: 1, part: 2 };
 const secret = "<img src=x onerror=alert(1)>";
 const longChoice = "🙂".repeat(251);
 const history = [];
+let draftPending, finishDraft;
 let authored = false, next = 0, release, delayRead = false, pending = null;
 let failSummary = false, dropStart = true, submitCount = 0, stale = false;
 let examRevision = 2, rejectDraft = true, heldSave = null, releaseSave = null;
@@ -67,9 +68,19 @@ w.fetch = async (url, init) => {
   if (route === "GET " + archived) return response({
     current: false, revision: 1, authored: true, locators: [], pending: null, attempts: [prior],
   });
+  if (route === "POST " + active + "/draft-context") {
+    const packet = JSON.parse(init.body);
+    if (packet.draft !== undefined) {
+      assert.equal(packet.basis, "example");
+      return response({draft: {...JSON.parse(packet.draft), locator: loc}});
+    }
+    assert.deepEqual(packet, { revision: 2, locator: loc });
+    if (draftPending) await draftPending;
+    return response({revision: 2, locator: loc, source_version: 1, excerpt: secret, basis: "example"});
+  }
   if (route === "POST " + active + "/author") {
     assert.deepEqual(body, { revision: 2, question: "Which?", choices: [longChoice, "Second"],
-      correct_choice: 1, explanation: secret, locator: loc });
+      correct_choice: 1, explanation: secret, locator: loc, draft_basis: "example" });
     authored = true;
     failSummary = true;
     return response({});
@@ -146,6 +157,39 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     get("options").value = longChoice + "\nSecond";
     get("correct").value = "2";
     get("explanation").value = secret;
+    get("locator").value = "0";
+    get("draft-context").click();
+    await tick();
+    assert.equal(get("draft-preview").hidden, false);
+    assert.ok(get("draft-prompt").value.includes(JSON.stringify(secret)));
+    assert.equal(get("draft-preview").querySelector("img"), null);
+    assert.equal(authored, false);
+    get("draft-return").value = JSON.stringify({question: "Draft?", choices: ["A", "B"],
+      correct_choice: 1, explanation: secret});
+    get("draft-review").click();
+    await tick();
+    assert.equal(get("draft-use").hidden, false);
+    get("draft-use").click();
+    await tick();
+    assert.equal(get("question").value, "Which?", "manual editor input survives fill");
+    get("question").value = get("options").value = get("correct").value = get("explanation").value = "";
+    get("draft-use").click();
+    await tick();
+    assert.equal(get("question").value, "Draft?");
+    assert.equal(authored, false, "fill does not publish");
+    get("question").value = "Which?";
+    get("options").value = longChoice + "\nSecond";
+    get("correct").value = "2";
+    get("explanation").value = secret;
+    draftPending = new Promise((resolve) => { finishDraft = resolve; });
+    get("draft-context").click();
+    await tick();
+    get("locator").value = "";
+    get("locator").dispatchEvent(new w.Event("change"));
+    finishDraft();
+    await tick();
+    assert.equal(get("draft-preview").hidden, true);
+    assert.equal(get("draft-prompt").value, "");
     get("locator").value = "0";
     heldSave = new Promise((resolve) => { releaseSave = resolve; });
     await beginDraftSave();
