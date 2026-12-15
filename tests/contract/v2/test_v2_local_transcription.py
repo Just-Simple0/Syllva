@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import sys
 import wave
 from types import SimpleNamespace
@@ -125,7 +126,7 @@ def test_missing_tokenizer_never_imports_or_falls_back_to_model_hub(tmp_path, mo
         list(LocalWhisper(tmp_path).segments(Recording(b"", 3 * RATE), language="ko"))
 
 
-def test_pinned_provider_gets_local_bytes_not_paths_or_remote_ids(tmp_path, monkeypatch):
+def _synthetic_provider(tmp_path, monkeypatch):
     import importlib.metadata
 
     for name in ["tokenizer.json", "config.json", "model.bin", "vocabulary.json"]:
@@ -148,7 +149,7 @@ def test_pinned_provider_gets_local_bytes_not_paths_or_remote_ids(tmp_path, monk
         return FloatArray()
 
     monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace(float32=array, frombuffer=frombuffer))
-    replies = [[Segment(0, 1, "Synthetic output")]]
+    replies = []
 
     class Model:
         def __init__(self, model_name, **options):
@@ -168,8 +169,13 @@ def test_pinned_provider_gets_local_bytes_not_paths_or_remote_ids(tmp_path, monk
             return iter(replies.pop(0)), None
 
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=Model))
+    return LocalWhisper(tmp_path), replies, windows, models
+
+
+def test_pinned_provider_gets_local_bytes_not_paths_or_remote_ids(tmp_path, monkeypatch):
     assert 0 < stt_local.WINDOW_SECONDS <= 300
-    engine = LocalWhisper(tmp_path)
+    engine, replies, windows, models = _synthetic_provider(tmp_path, monkeypatch)
+    replies.append([Segment(0, 1, "Synthetic output")])
     assert render(Recording(bytes(2 * RATE), RATE), engine) == "[00:00:00] Synthetic output\n"
 
     monkeypatch.setattr(stt_local, "WINDOW_SECONDS", 1)
@@ -189,6 +195,76 @@ def test_pinned_provider_gets_local_bytes_not_paths_or_remote_ids(tmp_path, monk
     replies.extend([[Segment(0, .5, "처음")], []])
     with pytest.raises(TranscriptionRefused, match="STT_SESSION_ENDED"):
         render(recording, engine, active=lambda: bool(replies))
+
+
+def test_pinned_window_tail_preserves_absolute_start_and_next_window(tmp_path, monkeypatch):
+    engine, replies, _, _ = _synthetic_provider(tmp_path, monkeypatch)
+    frames = 3301 * RATE
+    recording = Recording(bytes(2 * frames), frames)
+    tail = Segment(296.06, 300.06, "끝")
+    # Ten silent windows, one full window and the next window's first second.
+    windows = [[] for _ in range(10)] + [[tail], [Segment(0, .8, "다음")]]
+    replies.extend(windows)
+    assert list(engine.segments(recording, language="ko")) == [
+        Segment(3296.06, 3300, "끝"), Segment(3300, 3300.8, "다음"),
+    ]
+    replies.extend(windows)
+    assert render(recording, engine) == "[00:54:56] 끝\n[00:55:00] 다음\n"
+
+    # The same value from an arbitrary engine is still invalid.
+    with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+        render(Recording(b"", 300 * RATE), SimpleNamespace(segments=lambda *a, **kw: [tail]))
+
+
+def test_pinned_tail_is_not_a_general_timestamp_tolerance(tmp_path, monkeypatch):
+    engine, replies, _, _ = _synthetic_provider(tmp_path, monkeypatch)
+    recording = Recording(bytes(2 * RATE), RATE)
+    for bad in (
+        [Segment(.5, math.nextafter(1.06, math.inf), "beyond")], [Segment(.5, 1.07, "beyond")],
+        [Segment(1, 1.06, "empty")], [Segment(1.01, 1.06, "late")],
+        [Segment(-.01, 1.06, "negative")], [Segment(.6, .5, "reversed")],
+        [Segment(False, 1.06, "boolean")], [Segment(.5, float("inf"), "infinite")],
+        [Segment(float("nan"), 1.06, "nan")], [Segment(.5, float("nan"), "nan")],
+        [Segment(.5, 1.055, "not a restored timestamp")],
+        [Segment(.5, 1.06, "not last"), Segment(.8, .9, "more")],
+        [Segment(.6, .7, "earlier"), Segment(.5, 1.06, "out of order")],
+    ):
+        replies.append(bad)
+        with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+            render(recording, engine)
+
+    # No implicit clipping inside the existing 50 ms allowance.
+    accepted = [Segment(.5, 1.05, "unchanged")]
+    replies.append(accepted)
+    assert list(engine.segments(recording, language="ko")) == accepted
+
+    # Use the actual decoded sample count, not the next centisecond.
+    replies.append([Segment(.5, 1.06, "one sample beyond")])
+    with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+        render(Recording(recording.pcm[:-2], RATE - 1), engine)
+    replies.append([Segment(.5, 1.06, "partial")])
+    partial = Recording(recording.pcm + bytes(2), RATE + 1)
+    assert list(engine.segments(partial, language="ko")) == [Segment(.5, partial.seconds, "partial")]
+
+
+def test_upstream_whisper_timestamp_token_in_padded_tail(tmp_path, monkeypatch):
+    # Optional transcription extra, no model weights, audio or network required.
+    fw = pytest.importorskip("faster_whisper")
+    from faster_whisper.transcribe import restore_speech_timestamps
+
+    # A 300 s input with 4 s removed by VAD: a 26 s tail is padded to 30 s
+    # for decoding. The last timestamp token refers to 26.06 s of that tail.
+    clock, tokenizer = SimpleNamespace(time_precision=.02, input_stride=2), SimpleNamespace(timestamp_begin=1000)
+    raw, _, _ = fw.WhisperModel._split_segments_by_timestamps(
+        clock, tokenizer, [1000, 7, 1100, 2103, 8, 2303], 270., 2600, 26., 27000,
+    )
+    chunks = [{"start": 0, "end": 100 * RATE}, {"start": 104 * RATE, "end": 300 * RATE}]
+    segments = [SimpleNamespace(**part, words=None, text="합성") for part in raw]
+    restored = list(restore_speech_timestamps(segments, chunks, RATE))
+    assert (restored[-1].start, restored[-1].end) == (296.06, 300.06)
+    engine, replies, _, _ = _synthetic_provider(tmp_path, monkeypatch)
+    replies.append(restored)
+    assert render(Recording(bytes(600 * RATE), 300 * RATE), engine) == "[00:04:34] 합성\n[00:04:56] 합성\n"
 
 
 def test_late_destination_conflict_does_not_overwrite(tmp_path):
