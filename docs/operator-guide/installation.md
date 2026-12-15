@@ -81,3 +81,17 @@ The diagnostic tests the frozen dependencies, bundled voice-activity detector,
 and synthetic AAC decoding. It does not use a speech model or check Korean
 accuracy. This builds the Core sidecar only, not a signed desktop installer.
 Speech inference still requires an explicitly configured, compatible local model.
+
+The separate Apple Silicon CI job also assembles a temporary unsigned
+`Syllva.app` and executes its release Shell without opening a window:
+
+```sh
+(cd shell && cargo build --release --locked -p syllva-shell --features bundle-smoke)
+python scripts/smoke_macos_transcription_app.py shell/target/release/syllva-shell dist-stt/syllva-core
+```
+
+The smoke checks the bundled sidecar path with a deliberately unusable debug
+override, the Shell's actual stdio handshake and loopback relay, the explicit
+no-model refusal, and clean Core exit. It uses empty temporary data and home
+directories. This is not Finder launch, an interactive WebView test, an
+installer, distribution signing, notarization, or speech inference.

@@ -6,6 +6,10 @@ license.workspace = true
 version.workspace = true
 publish = false
 
+[features]
+# CI-only entry for exercising the release executable before the window is created.
+bundle-smoke = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
