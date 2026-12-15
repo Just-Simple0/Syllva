@@ -123,3 +123,6 @@ jobs:
         working-directory: packaging
       - run: python scripts/smoke_core_bundle.py dist/syllva-core/syllva-core
       - run: dist/syllva-core/syllva-core --self-check-transcription
+      - run: cargo build --release --locked -p syllva-shell --features bundle-smoke
+        working-directory: shell
+      - run: python scripts/smoke_macos_transcription_app.py shell/target/release/syllva-shell dist/syllva-core

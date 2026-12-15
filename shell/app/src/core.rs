@@ -186,17 +186,27 @@ impl Core {
     }
 
     pub fn shutdown(&self) {
+        let _ = self.stop();
+    }
+
+    #[cfg(all(feature = "bundle-smoke", target_os = "macos", not(debug_assertions)))]
+    pub fn smoke_shutdown(&self) -> bool {
+        self.stop()
+    }
+
+    fn stop(&self) -> bool {
         self.state.store(STOPPING, Ordering::SeqCst);
         let _ = write_message(&self.stdin, object(json!({"t": "shutdown", "grace_ms": 3000})));
         if let Ok(mut child) = self.child.lock() {
             for _ in 0..50 {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
+                if let Ok(Some(status)) = child.try_wait() {
+                    return status.success();
                 }
                 thread::sleep(Duration::from_millis(100));
             }
             let _ = child.kill();
         }
+        false
     }
 }
 
