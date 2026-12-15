@@ -835,17 +835,45 @@ function renderCanvas(status) {
 }
 
 async function loadCanvas() {
+  const view = canvasCourseView;
   const result = await api("GET", "/api/settings/canvas");
-  if (result.ok) {
+  if (result.ok && view === canvasCourseView) {
     renderCanvas(result.data);
   }
 }
 
-let pendingCanvasCourseWrites = 0;
-let canvasCourseListLoading = false;
+let canvasCourseView = { loading: false, writes: 0 };
+let canvasConnectionChanging = false;
 
 function updateCanvasCourseLoad() {
-  document.getElementById("canvas-load").disabled = canvasCourseListLoading || pendingCanvasCourseWrites > 0;
+  document.getElementById("canvas-load").disabled =
+    canvasConnectionChanging || canvasCourseView.loading || canvasCourseView.writes > 0;
+}
+
+async function changeCanvasConnection(method, endpoint, body, success, failure) {
+  if (canvasConnectionChanging) return;
+  canvasConnectionChanging = true;
+  // A settings action retires the old list, including in-flight responses.
+  canvasCourseView = { loading: false, writes: 0 };
+  renderCanvasCourses([]);
+  updateCanvasCourseLoad();
+  const controls = [document.querySelector('#canvas-form button[type="submit"]'),
+    document.getElementById("canvas-forget")];
+  for (const control of controls) control.disabled = true;
+  try {
+    const result = await api(method, endpoint, body);
+    show(result.ok ? success : failure + ": " + result.data.error);
+    if (result.ok && method === "PUT") renderCanvas(result.data);
+    else await loadCanvas();
+  } catch {
+    show("학교 연결 상태를 확인하지 못했습니다.");
+    try { await loadCanvas(); } catch { /* keep course list invalidated */ }
+  } finally {
+    canvasConnectionChanging = false;
+    for (const control of controls) control.disabled = false;
+    updateCanvasCourseLoad();
+  }
+  await loadActivities();
 }
 
 function renderCanvasCourse(course) {
@@ -862,16 +890,18 @@ function renderCanvasCourse(course) {
 
   async function mutate(method, body) {
     // Both paths share the same row latch. Other rows may still update.
-    if (busy || canvasCourseListLoading || !entry.isConnected) return;
+    const view = canvasCourseView;
+    const current = () => view === canvasCourseView && entry.isConnected;
+    if (busy || canvasConnectionChanging || view.loading || !current()) return;
     busy = true;
-    pendingCanvasCourseWrites += 1;
+    view.writes += 1;
     updateCanvasCourseLoad();
     const controls = create ? [key, link, create] : [key, link];
     for (const control of controls) control.disabled = true;
     let applied = false;
     try {
       const result = await api(method, "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id), body);
-      if (!entry.isConnected) return;
+      if (!current()) return;
       if (!result.ok) {
         const hints = {
           COURSE_SELECTION_CHANGED: "과목 정보나 학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
@@ -888,11 +918,11 @@ function renderCanvasCourse(course) {
       show(saved ? "과목을 연결했습니다. 지금 동기화를 눌러 수집을 시작하세요." : "연결을 해제했습니다.");
       await loadActivities();
     } catch {
-      if (!applied && entry.isConnected) show("연결 상태를 확인하지 못했습니다. Canvas 과목을 다시 불러오세요.");
+      if (!applied && current()) show("연결 상태를 확인하지 못했습니다. Canvas 과목을 다시 불러오세요.");
     } finally {
       busy = false;
-      pendingCanvasCourseWrites -= 1;
-      if (applied && entry.isConnected) entry.replaceWith(renderCanvasCourse(course));
+      view.writes -= 1;
+      if (applied && current()) entry.replaceWith(renderCanvasCourse(course));
       for (const control of controls) control.disabled = false;
       updateCanvasCourseLoad();
     }
@@ -1266,6 +1296,8 @@ let canvasReconnect = null;
 let canvasReconnectQueued = false;
 
 async function drainCanvasReconnect() {
+  // An online event belongs to the connection captured by its request.
+  // Only a separately observed online event can start work for a successor.
   let handled = await requestCanvasSync(false);
   while (canvasReconnectQueued) {
     canvasReconnectQueued = false;
@@ -1294,16 +1326,11 @@ function bindCanvas() {
     event.preventDefault();
     const origin = document.getElementById("canvas-origin");
     const token = document.getElementById("canvas-token");
-    const result = await api("PUT", "/api/settings/canvas/token", { origin: origin.value.trim(), token: token.value });
+    if (canvasConnectionChanging) return;
+    const body = { origin: origin.value.trim(), token: token.value };
     token.value = "";  // never kept in the page
-    if (result.ok) {
-      renderCanvas(result.data);
-      show("Canvas에 연결했습니다.");
-    } else {
-      show("연결할 수 없습니다: " + result.data.error);
-      await loadCanvas();
-    }
-    await loadActivities();
+    await changeCanvasConnection("PUT", "/api/settings/canvas/token", body,
+      "Canvas에 연결했습니다.", "연결할 수 없습니다");
   });
   document.getElementById("canvas-hosts-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -1312,28 +1339,28 @@ function bindCanvas() {
     show(result.ok ? "파일 호스트를 저장했습니다." : "저장할 수 없습니다: " + result.data.error);
   });
   document.getElementById("canvas-load").addEventListener("click", async () => {
-    if (canvasCourseListLoading || pendingCanvasCourseWrites > 0) return;
-    canvasCourseListLoading = true;
+    const view = canvasCourseView;
+    if (canvasConnectionChanging || view.loading || view.writes > 0) return;
+    view.loading = true;
     updateCanvasCourseLoad();
     try {
       const result = await api("GET", "/api/canvas/courses");
+      if (view !== canvasCourseView) return;
       if (result.ok) {
         renderCanvasCourses(result.data.courses || []);
       } else {
         show("과목을 불러올 수 없습니다: " + result.data.error);
       }
     } catch {
-      show("Canvas 과목을 불러오지 못했습니다.");
+      if (view === canvasCourseView) show("Canvas 과목을 불러오지 못했습니다.");
     } finally {
-      canvasCourseListLoading = false;
+      view.loading = false;
       updateCanvasCourseLoad();
     }
   });
-  document.getElementById("canvas-forget").addEventListener("click", async () => {
-    const result = await api("DELETE", "/api/settings/canvas");
-    show(result.ok ? "연결을 끊었습니다." : "연결을 끊을 수 없습니다: " + result.data.error);
-    await Promise.all([loadCanvas(), loadActivities()]);
-  });
+  document.getElementById("canvas-forget").addEventListener("click", () =>
+    changeCanvasConnection("DELETE", "/api/settings/canvas", undefined,
+      "연결을 끊었습니다.", "연결을 끊을 수 없습니다"));
 }
 
 function bindPractice() {

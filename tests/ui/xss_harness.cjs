@@ -91,6 +91,9 @@ window.fetch = async (url, init) => {
   if (key === "POST /api/canvas/sync") {
     syncRequests.push(init.headers["X-Syllva-CSRF"]);
     syncActions.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    if (reconnectScenario === "single-online-replaced" && syncRequests.length === 1) {
+      return { ok: true, status: 202, json: async () => ({ started: true, connection_generation: fixtureGeneration }) };
+    }
     if (reconnectScenario === "successor-online" && syncRequests.length === 1) {
       await new Promise((resolve) => window.setTimeout(() => {
         window.dispatchEvent(new window.Event("online"));
@@ -134,7 +137,7 @@ window.fetch = async (url, init) => {
       : ["fresh-only", "fresh-inbox-incomplete", "fresh-inbox-connection-changed"].includes(reconnectScenario) ? [null] : ["COMPLETE"];
     const incompleteInbox = ["fresh-inbox-incomplete", "fresh-inbox-connection-changed", "complete-inbox-incomplete"].includes(reconnectScenario);
     body = { ...body, error: null,
-      connection_generation: ["fresh-inbox-connection-changed", "successor-online"].includes(reconnectScenario) ? "d".repeat(32) : fixtureGeneration,
+      connection_generation: ["fresh-inbox-connection-changed", "successor-online", "single-online-replaced"].includes(reconnectScenario) ? "d".repeat(32) : fixtureGeneration,
       ...(incompleteInbox ? { inbox: { state: "INCOMPLETE" } } : {}),
       courses: results.map((status, index) => ({
       ...body.courses[index], auto_eligible: status !== null, last: status ? { status, attempt_id: 40 + index } : null,
@@ -151,7 +154,7 @@ setTimeout(async () => {
   const load = doc.getElementById("canvas-load");
   if (load) { load.click(); }
   window.dispatchEvent(new window.Event("online"));
-  if (!["fresh-inbox-connection-changed", "successor-online"].includes(reconnectScenario)) {
+  if (!["fresh-inbox-connection-changed", "successor-online", "single-online-replaced"].includes(reconnectScenario)) {
     window.dispatchEvent(new window.Event("online"));
   }
   await new Promise((r) => setTimeout(r, 50));

@@ -10,18 +10,36 @@ const dom = new JSDOM(fs.readFileSync(path.join(staticDir, "index.html"), "utf8"
 const w = dom.window;
 const doc = w.document;
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
-const route = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+const route = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const selected = { canvas_course_id: "1234", name: "Synthetic <b>course</b>", code: "TEST",
                    term_name: "Fall", linked_course_key: null, create_basis: "a".repeat(64) };
 const calls = [];
 const delayed = [];
+const delayedLists = [];
+let delayNextList = false;
+const settings = { connected: true, display_name: "Original", origin: "https://canvas.example.edu" };
+let connection = settings;
 w.fetch = async (url, init) => {
   calls.push([url, init]);
   if (url === "/api/session") return route({ csrf: "test-csrf", window_label: "main" });
-  if (url === "/api/settings/canvas") return route({ connected: true, display_name: "Test", origin: "https://canvas.example.edu" });
-  if (url === "/api/canvas/courses") return route({ courses: [selected, {
-    ...selected, canvas_course_id: "5678", name: "Other", create_basis: "b".repeat(64),
-  }] });
+  if (url === "/api/settings/canvas" && init.method === "DELETE") {
+    connection = { connected: false };
+    return route({ ok: true });
+  }
+  if (url === "/api/settings/canvas/token") {
+    connection = { ...settings, display_name: "Replacement" };
+    return route(connection);
+  }
+  if (url === "/api/settings/canvas") return route(connection);
+  if (url === "/api/canvas/courses") {
+    if (delayNextList) {
+      delayNextList = false;
+      return new Promise(resolve => delayedLists.push(resolve));
+    }
+    return route({ courses: [selected, {
+      ...selected, canvas_course_id: "5678", name: "Other", create_basis: "b".repeat(64),
+    }] });
+  }
   if ((init.method === "POST" || init.method === "PUT") && url.startsWith("/api/canvas/courses/")) {
     return new Promise(resolve => delayed.push(resolve));
   }
@@ -79,6 +97,50 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     doc.getElementById("canvas-sync").click();
     await tick();
     assert.match(doc.getElementById("status").textContent, /끝난 뒤 지금 동기화를 다시 눌러/);
+
+    const load = doc.getElementById("canvas-load");
+    const forget = doc.getElementById("canvas-forget");
+    const connect = doc.getElementById("canvas-form");
+    const notice = doc.getElementById("status");
+    async function changeConnection() {
+      forget.click();
+      assert.equal(list.children.length, 0);  // retire visible rows before any response
+      assert.equal(load.disabled, true);
+      await tick();
+      doc.getElementById("canvas-token").value = "fake-token";
+      submit(connect);
+      await tick();
+      assert.match(doc.getElementById("canvas-status").textContent, /Replacement/);
+      assert.equal(doc.getElementById("canvas-token").value, "");
+      assert.equal(load.disabled, false);
+    }
+
+    load.click();
+    await tick();
+    buttons()[0].click();
+    submit(list.querySelectorAll("form")[1]);  // both stale responses must become irrelevant
+    assert.equal(delayed.length, 4);
+    await changeConnection();
+    const messageAfterConnect = notice.textContent;
+    delayed[2](route({ course_key: "CVSTALE" }));
+    delayed[3](route({ error: "CONNECTION_CHANGED" }, 409));
+    await tick();
+    assert.equal(list.children.length, 0);
+    assert.equal(notice.textContent, messageAfterConnect);
+
+    delayNextList = true;
+    load.click();
+    await tick();
+    assert.equal(delayedLists.length, 1);
+    await changeConnection();
+    load.click();
+    await tick();
+    assert.equal(buttons().length, 2);
+    delayedLists[0](route({ courses: [{ ...selected, name: "Retired list", linked_course_key: "CVSTALE" }] }));
+    await tick();
+    assert.equal(buttons().length, 2);
+    assert.doesNotMatch(list.textContent, /Retired list/);
+    assert.equal(load.disabled, false);
   } finally {
     dom.window.close();
   }
