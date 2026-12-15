@@ -675,7 +675,40 @@ function bindAudio() {
   const panel = get("preview-panel"), preview = get("preview"), note = get("preview-note");
   const keep = get("import"), discard = get("discard");
   const path = "/api/transcription";
-  let job = null, max = 0, seconds = 0, busy = false, timer = null;
+  let job = null, max = 0, seconds = 0, busy = false, timer = null, modelRead = 0;
+  const modelText = {
+    MODEL_NOT_SET: "앱 메뉴 전사 → 로컬 모델 폴더 선택에서 준비한 CTranslate2 모델을 선택하세요.",
+    SAVED_MODEL: "로컬 모델 폴더가 설정됐습니다. 전사 메뉴에서 변경하거나 해제할 수 있습니다.",
+    SAVED_MODEL_INVALID: "저장한 모델 폴더를 사용할 수 없습니다. 전사 메뉴에서 다시 선택하세요.",
+    ENV_MODEL: "환경 변수로 지정된 모델을 사용합니다. 앱 메뉴 설정은 적용되지 않습니다.",
+    ENV_MODEL_INVALID: "환경 변수로 지정된 모델 폴더를 사용할 수 없습니다.",
+    RUNTIME_UNAVAILABLE: "전사 구성 요소가 포함된 Core가 필요합니다. 기본 설치에서는 로컬 전사를 지원하지 않습니다.",
+  };
+  async function readModel(reportFailure = false) {
+    const read = ++modelRead;
+    const isCurrent = () => read === modelRead;
+    try {
+      const config = await api("GET", path);
+      if (reportFailure && !config.ok) throw new Error("model status unavailable");
+      if (isCurrent() && config.ok) {
+        form.hidden = !config.data.enabled;
+        max = config.data.max_bytes;
+        seconds = config.data.max_seconds;
+        get("model-status").textContent = modelText[config.data.model_state] || "";
+      }
+      return config;
+    } catch (error) {
+      // Job reconciliation still owns its own error recovery. A native model
+      // refresh may update only the latest model status, not the active job.
+      if (!reportFailure) throw error;
+      if (isCurrent()) get("model-status").textContent = "모델 설정의 현재 상태를 확인하지 못했습니다.";
+    }
+  }
+  // The native menu can change the model while an upload, transcription or
+  // unsaved draft exists. Update readiness without reconciling that job.
+  window.addEventListener("syllva-transcription-model-changed", () => {
+    void readModel(true);
+  });
   function audioError(code) {
     if (code === "AUDIO_TOO_LARGE" || code === "BODY_TOO_LARGE") {
       return "파일 크기가 " + (max / 1048576) + " MiB를 넘습니다. 재생 시간과 별개로 크기 제한이 있습니다.";
@@ -684,6 +717,12 @@ function bindAudio() {
       return "디코딩한 재생 시간이 0초이거나 " + (seconds / 60) + "분을 넘습니다.";
     }
     if (code === "MP3_FORMAT_UNSUPPORTED") return "손상되지 않은 단일 오디오 트랙 MP3를 선택하세요.";
+    if (code === "MODEL_ASSET_MISSING" || code === "LOCAL_MODEL_DIRECTORY_REQUIRED") {
+      return "모델 파일을 찾을 수 없습니다. 전사 메뉴에서 로컬 모델 폴더를 다시 선택하세요.";
+    }
+    if (code === "MODEL_ASSET_INVALID" || code === "MODEL_PREPROCESSOR_INVALID" || code === "MODEL_MULTILINGUAL_REQUIRED") {
+      return "모델 파일이 호환되지 않습니다. 한국어에는 다국어 CTranslate2 Whisper 모델이 필요합니다.";
+    }
     return code;
   }
   const setStatus = (message) => { status.textContent = message; };
@@ -741,17 +780,14 @@ function bindAudio() {
     run.disabled = true;
     clearPreview();
     try {
-      const config = await api("GET", path);
-      if (config.status === 401 || config.status === 404 || (config.ok && !config.data.enabled)) {
+      const config = await readModel();
+      if (config.status === 401 || config.status === 404) {
         clearJob();
         form.hidden = true;
         setStatus(fallback || "로컬 전사를 사용할 수 없습니다. 호환 모델과 선택 전사 구성 요소가 필요합니다.");
         return;
       }
       if (!config.ok) throw new Error("temporary connection failure");
-      max = config.data.max_bytes;
-      seconds = config.data.max_seconds;
-      form.hidden = false;
       if (config.data.job_id) {
         job = config.data.job_id;
         await poll(fallback);
@@ -768,7 +804,7 @@ function bindAudio() {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const file = input.files && input.files[0];
-    if (!file || job || busy) return;
+    if (!file || form.hidden || job || busy) return;
     if (!/\.(?:wav|m4a|mp3)$/i.test(file.name)) {
       setStatus("MP3, AAC M4A 또는 WAV 파일을 선택하세요.");
       return;

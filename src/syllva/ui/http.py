@@ -127,9 +127,10 @@ class Boundary:
                     return 403, "RELAY_REQUIRED"
             if origin is not None and (len(origin) != 1 or origin[0] not in self.origins):
                 return 403, "BAD_ORIGIN"
-        elif scope["method"] not in SAFE_METHODS:
-            if origin is None or len(origin) != 1 or origin[0] not in self.origins:
-                return 403, "BAD_ORIGIN"
+        elif scope["method"] not in SAFE_METHODS and (
+            origin is None or len(origin) != 1 or origin[0] not in self.origins
+        ):
+            return 403, "BAD_ORIGIN"
         length = headers.get(b"content-length")
         if length is not None:
             try:
@@ -265,7 +266,8 @@ def create_app(
             Route("/api/session", session_delete, methods=["DELETE"]),
             Route("/api/gate/begin", gate_begin, methods=["POST"]),
             *(library.routes(current, mutation_ok, session_alive=sessions.alive, session_lease=sessions.write_lease) if library is not None else []),
-            *(transcription.routes(current, mutation_ok) if transcription is not None else []),
+            *(transcription.routes(current, mutation_ok, native_lease=sessions.write_lease if relay is not None else None)
+              if transcription is not None else []),
             *(canvas.routes(current, mutation_ok) if canvas is not None else []),
             Mount("/static", StaticFiles(directory=STATIC), name="static"),
         ],

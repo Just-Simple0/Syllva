@@ -26,7 +26,6 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, BinaryIO
 
 from syllva import __version__
@@ -221,11 +220,11 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     from syllva.canvas.credential import CanvasCredentials
     from syllva.canvas.inbox import live_inbox_fetch
     from syllva.canvas.sync import CanvasSync
+    from syllva.core.transcription_models import TranscriptionModels
     from syllva.core.worker import IntakeWorker
     from syllva.gate.service import GateService
     from syllva.intake.v2 import IntakeConfig, LocalIntake
     from syllva.library.blobs import BlobStore
-    from syllva.stt_local import LocalWhisper
     from syllva.study.exam_drafts import ExamDrafts
     from syllva.ui.canvas import CanvasApi
     from syllva.ui.http import create_app
@@ -243,18 +242,8 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     intake = LocalIntake(db.writer(), blobs)
     worker = IntakeWorker(intake)
     library = LibraryApi(db, blobs, intake, kick=worker.kick, upload_limit=IntakeConfig().max_bytes)
-    from importlib.metadata import PackageNotFoundError, version
-
-    model_dir = os.environ.get("SYLLVA_STT_MODEL_DIR")
-    engine = None
-    if model_dir:
-        model_path = Path(model_dir)
-        try:
-            if model_path.is_absolute() and model_path.is_dir() and version("faster-whisper") == "1.2.1":
-                engine = LocalWhisper(model_path)
-        except (OSError, PackageNotFoundError):
-            pass
-    transcription = TranscriptionApi(library, sessions.alive, engine)
+    models = TranscriptionModels(data.root, env_model=os.environ.get("SYLLVA_STT_MODEL_DIR"))
+    transcription = TranscriptionApi(library, sessions.alive, None, models=models)
     canvas_client = LiveCanvasClient()
     credentials = CanvasCredentials(db.writer(), verify=canvas_client.verify)
     credentials.recover()  # an interrupted token write/forget (R3 plan §6.1); keychain errors only defer it

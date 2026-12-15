@@ -15,12 +15,18 @@ const node = (id) => doc.getElementById("audio-" + id);
 const tick = () => new Promise((resolve) => setTimeout(resolve, 15));
 const preview = '[00:00:00] TCP <img src=x onerror="alert(1)">';
 const calls = [];
-let owned = false, deletes = 0, imports = 0, importReads = 0;
+const modelReplies = [];
+const modelChanged = () => w.dispatchEvent(new w.Event("syllva-transcription-model-changed"));
+let owned = false, enabled = false, deletes = 0, imports = 0, importReads = 0;
 const route = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 w.fetch = async (url, init) => {
   calls.push([url, init]);
   if (url === "/api/session") return route({ window_label: "main", csrf: "test-csrf" });
-  if (url === "/api/transcription") return route({ enabled: true, max_bytes: 200 * 1048576, max_seconds: 7200, job_id: owned ? "synthetic" : null });
+  if (url === "/api/transcription") {
+    const pending = modelReplies.shift();
+    if (pending) return pending;
+    return route({ enabled, model_state: enabled ? "SAVED_MODEL" : "MODEL_NOT_SET", max_bytes: 200 * 1048576, max_seconds: 7200, job_id: owned ? "synthetic" : null });
+  }
   // Native relay reports HTTP 502, even when dispatch or reply delivery is uncertain.
   if (url === "/api/transcription?language=ko") {
     owned = true;
@@ -49,7 +55,26 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
 (async () => {
   try {
     await tick();
-    assert.equal(node("form").hidden, false);
+    assert.equal(node("form").hidden, true);
+    assert.match(node("model-status").textContent, /로컬 모델 폴더 선택/);
+    // A stale rejection or non-2xx response must not repaint newer readiness.
+    for (const transportReject of [true, false]) {
+      let finishOld;
+      modelReplies.push(new Promise((resolve, reject) => {
+        finishOld = () => transportReject
+          ? reject(new Error("late model status failure"))
+          : resolve(route({ error: "CORE_UNREACHABLE" }, 502));
+      }));
+      modelChanged();
+      enabled = true;
+      modelChanged();
+      await tick();
+      assert.match(node("model-status").textContent, /설정됐습니다/);
+      finishOld();
+      await tick();
+      assert.equal(node("form").hidden, false);
+      assert.match(node("model-status").textContent, /설정됐습니다/);
+    }
     assert.match(node("file").accept, /\.mp3/);
     assert.match(node("section").textContent, /200 MiB.*120분/);
     const large = { name: "large.mp3", size: 200 * 1048576 + 1 };
@@ -66,6 +91,19 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.match(node("preview-note").textContent, /앞부분/);
     assert.equal(calls.filter(([url]) => url.endsWith("/import")).length, 0);
     assert.equal(calls.find(([url]) => url === "/api/transcription?language=ko")[1].body, file);
+    modelReplies.push(Promise.resolve(route({ error: "CORE_UNREACHABLE" }, 502)));
+    modelChanged();
+    await tick();
+    assert.match(node("model-status").textContent, /현재 상태를 확인하지 못했습니다/);
+    assert.equal(node("form").hidden, false);
+    assert.equal(node("preview").textContent, preview);
+    enabled = false;
+    modelChanged();
+    await tick();
+    assert.equal(node("form").hidden, true);
+    assert.equal(node("preview-panel").hidden, false);
+    assert.equal(node("preview").textContent, preview);
+    assert.ok(calls.every(([url]) => !url.includes("/api/desktop/transcription-model")));
     node("discard").click();
     await tick();
     assert.equal(deletes, 1);

@@ -12,7 +12,7 @@ import tempfile
 import unicodedata
 import wave
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -288,24 +288,38 @@ def read_audio(path: Path) -> Recording:
         raise TranscriptionRefused("AUDIO_UNREADABLE") from None
 
 
+@contextmanager
+def _model_asset(path: Path, cap: int, *, required: bool) -> Iterator[tuple[BinaryIO, int] | None]:
+    with ExitStack() as stack:
+        try:
+            source = stack.enter_context(_open_local(path, "MODEL_ASSET_INVALID"))
+        except FileNotFoundError:
+            if required:
+                raise TranscriptionRefused("MODEL_ASSET_MISSING") from None
+            yield None
+            return
+        except OSError:
+            raise TranscriptionRefused("MODEL_ASSET_INVALID") from None
+        try:
+            size = os.fstat(source.fileno()).st_size
+            if not 0 < size <= cap:
+                raise TranscriptionRefused("MODEL_ASSET_INVALID")
+            yield source, size
+        except OSError:
+            raise TranscriptionRefused("MODEL_ASSET_INVALID") from None
+
+
 def _asset(path: Path, cap: int, *, required: bool = True) -> bytes | None:
-    try:
-        with _open_local(path, "MODEL_ASSET_INVALID") as source:
-            meta = os.fstat(source.fileno())
-            if not 0 < meta.st_size <= cap:
-                raise TranscriptionRefused("MODEL_ASSET_INVALID")
-            # Passing the captured bytes (including the tokenizer) avoids the
-            # pinned provider's tokenizer download fallback and path TOCTOU.
-            data = source.read(meta.st_size + 1)
-            if len(data) != meta.st_size:
-                raise TranscriptionRefused("MODEL_ASSET_INVALID")
-            return data
-    except FileNotFoundError:
-        if required:
-            raise TranscriptionRefused("MODEL_ASSET_MISSING") from None
-        return None
-    except OSError:
-        raise TranscriptionRefused("MODEL_ASSET_INVALID") from None
+    with _model_asset(path, cap, required=required) as opened:
+        if opened is None:
+            return None
+        source, size = opened
+        # Passing captured bytes avoids the pinned provider's tokenizer
+        # download fallback and does not give it any asset path.
+        data = source.read(size + 1)
+        if len(data) != size:
+            raise TranscriptionRefused("MODEL_ASSET_INVALID")
+        return data
 
 
 def _preprocessor(raw: bytes | None) -> bytes:
@@ -327,26 +341,38 @@ def _preprocessor(raw: bytes | None) -> bytes:
     return json.dumps({**fixed, "feature_size": features}).encode("utf-8")
 
 
+_MODEL_FILES = (
+    ("tokenizer.json", MAX_METADATA_BYTES, True), ("config.json", MAX_METADATA_BYTES, True),
+    ("vocabulary.json", MAX_METADATA_BYTES, False), ("vocabulary.txt", MAX_METADATA_BYTES, False),
+    ("model.bin", MAX_MODEL_BYTES, True),
+)
+
+
+def check_model_files(directory: Path) -> None:
+    """Desktop picker preflight: narrow file shape, not model loading or inference."""
+    if not directory.is_dir():
+        raise TranscriptionRefused("LOCAL_MODEL_DIRECTORY_REQUIRED")
+    vocabulary = False
+    for key, cap, required in _MODEL_FILES:
+        with _model_asset(directory / key, cap, required=required) as opened:
+            vocabulary |= key.startswith("vocabulary.") and opened is not None
+    if not vocabulary:
+        raise TranscriptionRefused("MODEL_ASSET_MISSING")
+    _preprocessor(_asset(directory / "preprocessor_config.json", MAX_METADATA_BYTES, required=False))
+
+
 def _assets(directory: Path) -> dict[str, bytes]:
     if not directory.is_dir():
         raise TranscriptionRefused("LOCAL_MODEL_DIRECTORY_REQUIRED")
-    assets: dict[str, bytes] = {}
-    for key in ("tokenizer.json", "config.json"):
-        data = _asset(directory / key, MAX_METADATA_BYTES)
-        assert data is not None
-        assets[key] = data
-    assets["preprocessor_config.json"] = _preprocessor(
+    assets: dict[str, bytes] = {"preprocessor_config.json": _preprocessor(
         _asset(directory / "preprocessor_config.json", MAX_METADATA_BYTES, required=False)
-    )
-    for key in ("vocabulary.json", "vocabulary.txt"):
-        data = _asset(directory / key, MAX_METADATA_BYTES, required=False)
+    )}
+    for key, cap, required in _MODEL_FILES:
+        data = _asset(directory / key, cap, required=required)
         if data is not None:
             assets[key] = data
     if not any(k in assets for k in ("vocabulary.json", "vocabulary.txt")):
         raise TranscriptionRefused("MODEL_ASSET_MISSING")
-    data = _asset(directory / "model.bin", MAX_MODEL_BYTES)
-    assert data is not None
-    assets["model.bin"] = data
     return assets
 
 

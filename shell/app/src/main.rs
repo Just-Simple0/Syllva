@@ -7,6 +7,7 @@ mod archive_menu;
 mod core;
 mod gate;
 mod relay;
+mod transcription_menu;
 #[cfg(all(feature = "bundle-smoke", target_os = "macos", not(debug_assertions)))]
 mod bundle_smoke;
 
@@ -69,11 +70,16 @@ fn main() {
             let menu = Menu::default(handle)?;
             let save = MenuItem::with_id(handle, archive_menu::ID, "보관 PDF 저장", true, None::<&str>)?;
             menu.append(&Submenu::with_items(handle, "자료", true, &[&save])?)?;
+            let model = MenuItem::with_id(handle, transcription_menu::CHOOSE, "로컬 모델 폴더 선택…", true, None::<&str>)?;
+            let clear = MenuItem::with_id(handle, transcription_menu::CLEAR, "모델 설정 해제…", true, None::<&str>)?;
+            menu.append(&Submenu::with_items(handle, "전사", true, &[&model, &clear])?)?;
             Ok(menu)
         })
         .on_menu_event(move |app, event| {
             if event.id() == archive_menu::ID {
                 archive_menu::start(app, port, &menu_secret, &jar);
+            } else if event.id() == transcription_menu::CHOOSE || event.id() == transcription_menu::CLEAR {
+                transcription_menu::start(app, port, menu_secret.bytes(), &jar, event.id() == transcription_menu::CLEAR);
             }
         })
         .manage(Arc::clone(&core))
