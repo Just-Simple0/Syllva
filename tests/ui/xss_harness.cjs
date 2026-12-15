@@ -91,6 +91,13 @@ window.fetch = async (url, init) => {
   if (key === "POST /api/canvas/sync") {
     syncRequests.push(init.headers["X-Syllva-CSRF"]);
     syncActions.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    if (reconnectScenario === "successor-online" && syncRequests.length === 1) {
+      await new Promise((resolve) => window.setTimeout(() => {
+        window.dispatchEvent(new window.Event("online"));
+        resolve();
+      }, 0));
+      return { ok: true, status: 202, json: async () => ({ started: true, connection_generation: fixtureGeneration }) };
+    }
     if (reconnectScenario && reconnectScenario !== "success-empty" && syncRequests.length === 1) {
       return { ok: false, status: 409, json: async () => ({ error: "SYNC_RUNNING", connection_generation: fixtureGeneration }) };
     }
@@ -127,7 +134,7 @@ window.fetch = async (url, init) => {
       : ["fresh-only", "fresh-inbox-incomplete", "fresh-inbox-connection-changed"].includes(reconnectScenario) ? [null] : ["COMPLETE"];
     const incompleteInbox = ["fresh-inbox-incomplete", "fresh-inbox-connection-changed", "complete-inbox-incomplete"].includes(reconnectScenario);
     body = { ...body, error: null,
-      connection_generation: reconnectScenario === "fresh-inbox-connection-changed" ? "d".repeat(32) : fixtureGeneration,
+      connection_generation: ["fresh-inbox-connection-changed", "successor-online"].includes(reconnectScenario) ? "d".repeat(32) : fixtureGeneration,
       ...(incompleteInbox ? { inbox: { state: "INCOMPLETE" } } : {}),
       courses: results.map((status, index) => ({
       ...body.courses[index], auto_eligible: status !== null, last: status ? { status } : null,
@@ -136,8 +143,7 @@ window.fetch = async (url, init) => {
   return { ok: body !== undefined, status: body ? 200 : 404, json: async () => body || { error: "NOT_FOUND" } };
 };
 window.eval(fs.readFileSync(path.join(STATIC, "app.js"), "utf8"));
-window.document.dispatchEvent(new window.Event("DOMContentLoaded"));
-window.dispatchEvent(new window.Event("DOMContentLoaded"));
+// JSDOM emits DOMContentLoaded itself; do not bind handlers twice.
 setTimeout(async () => {
   const doc = window.document;
   const open = doc.querySelector('[data-material="NET-M01"]');
@@ -145,7 +151,9 @@ setTimeout(async () => {
   const load = doc.getElementById("canvas-load");
   if (load) { load.click(); }
   window.dispatchEvent(new window.Event("online"));
-  window.dispatchEvent(new window.Event("online"));
+  if (!["fresh-inbox-connection-changed", "successor-online"].includes(reconnectScenario)) {
+    window.dispatchEvent(new window.Event("online"));
+  }
   await new Promise((r) => setTimeout(r, 50));
   if (reconnectScenario === "success-empty") {
     window.dispatchEvent(new window.Event("online"));

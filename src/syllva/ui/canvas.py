@@ -58,7 +58,8 @@ def _selection_basis(profile: str, generation: str, course: Mapping[str, str]) -
 
 
 class Sync(Protocol):
-    def start(self, *, automatic: bool = False, expected_generation: str | None = None) -> bool: ...
+    def start(self, *, automatic: bool = False, expected_generation: str | None = None,
+              inbox_only: bool = False) -> bool: ...
 
     def status(self) -> dict[str, Any]: ...
 
@@ -195,9 +196,15 @@ class CanvasApi:
         if mode not in ([], [("automatic", "1")]):
             return _error(400, "BAD_REQUEST")
         generation: str | None = None
+        inbox_only = False
         if await request.body():
             body = await _object(request, {"expected_generation"})
-            if (not mode or body is None or not isinstance(body["expected_generation"], str)
+            if body is None:
+                body = await _object(request, {"expected_generation", "inbox_only"})
+                if body is None or body["inbox_only"] is not True:
+                    return _error(400, "BAD_REQUEST")
+                inbox_only = True
+            if (not mode or not isinstance(body["expected_generation"], str)
                     or not re.fullmatch(r"[0-9a-f]{32}", body["expected_generation"])):
                 return _error(400, "BAD_REQUEST")
             generation = body["expected_generation"]
@@ -209,9 +216,10 @@ class CanvasApi:
                 if not profiles:
                     return _error(409, "TOKEN_NOT_SET")
                 generation = str(profiles[0]["generation"])
-            started = await run_in_threadpool(start, automatic=True, expected_generation=generation)
+            started = await run_in_threadpool(start, automatic=True, expected_generation=generation, inbox_only=inbox_only)
             if not started:
                 return JSONResponse({"error": "SYNC_RUNNING", "connection_generation": generation}, status_code=409)
+            return JSONResponse({"started": True, "connection_generation": generation}, status_code=202)
         else:
             started = await run_in_threadpool(start)
             if not started:

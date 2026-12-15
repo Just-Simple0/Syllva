@@ -107,14 +107,15 @@ class CanvasSync:
             log_event("CANVAS_SYNC_INTERRUPTED", runs=count, inbox=inbox_count)
         return count
 
-    def start(self, *, automatic: bool = False, expected_generation: str | None = None) -> bool:
+    def start(self, *, automatic: bool = False, expected_generation: str | None = None,
+              inbox_only: bool = False) -> bool:
         """Run in the background; False when a run is already going."""
 
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
             self._thread = threading.Thread(
-                target=self._background, args=(automatic, expected_generation), name="canvas-sync", daemon=True,
+                target=self._background, args=(automatic, expected_generation, inbox_only), name="canvas-sync", daemon=True,
             )
             self._thread.start()
             return True
@@ -137,9 +138,9 @@ class CanvasSync:
             "SELECT 1 FROM canvas_courses k JOIN canvas_profile p "
             "ON p.id = 1 AND p.token_state = 'SET' WHERE " + _COMPLETE_BINDING + " LIMIT 1"))
 
-    def _background(self, automatic: bool, expected_generation: str | None) -> None:
+    def _background(self, automatic: bool, expected_generation: str | None, inbox_only: bool) -> None:
         try:
-            self.run(automatic=automatic, expected_generation=expected_generation)
+            self.run(automatic=automatic, expected_generation=expected_generation, inbox_only=inbox_only)
         except Exception as exc:  # noqa: BLE001 - a fixed code; the run's rows already say what happened
             log_event("CANVAS_SYNC_CRASHED", error=type(exc).__name__)
 
@@ -210,7 +211,8 @@ class CanvasSync:
 
     # -- one run -------------------------------------------------------------------------------
 
-    def run(self, *, automatic: bool = False, expected_generation: str | None = None) -> list[dict[str, Any]]:
+    def run(self, *, automatic: bool = False, expected_generation: str | None = None,
+            inbox_only: bool = False) -> list[dict[str, Any]]:
         # Automatic work must never establish the first baseline of the current binding.
         # Apply the filter in the same transaction as the committed RUNNING barriers, so
         # a new link made between admission and the worker cannot join a background run.
@@ -218,7 +220,7 @@ class CanvasSync:
         with self._writer.transaction():
             if expected_generation is not None and expected_generation != self._connection_generation():
                 return []  # a reconnect retry belongs to its original connection, not its successor
-            links = [dict(r) for r in self._writer.query(
+            links = [] if inbox_only else [dict(r) for r in self._writer.query(
                 "SELECT k.canvas_course_id, k.course_id, c.course_key, c.code, "
                 "k.generation AS link_generation, p.generation AS profile_generation, "
                 "p.profile_id, p.user_id, p.origin, p.file_hosts FROM canvas_courses k "

@@ -1202,14 +1202,21 @@ function pollCanvas() {
   return canvasRefresh;
 }
 
-async function requestCanvasSync(interactive) {
+function isConnectionGeneration(value) {
+  return typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
+}
+
+async function requestCanvasSync(interactive, expectedGeneration) {
   const settle = beginNoteSourceMutation();
   let known = false;
+  let generation = expectedGeneration;
   const endpoint = interactive ? "/api/canvas/sync" : "/api/canvas/sync?automatic=1";
   try {
-    let result = await api("POST", endpoint);
+    let result = await api("POST", endpoint, expectedGeneration ? { expected_generation: expectedGeneration } : undefined);
+    if (!interactive && isConnectionGeneration(result.data.connection_generation)) {
+      generation = result.data.connection_generation;
+    }
     if (!interactive && !result.ok && result.data.error === "SYNC_RUNNING") {
-      const generation = result.data.connection_generation;
       const snapshot = await pollCanvas();
       // Keep a concurrent briefing, and never let a retry cross a connection change.
       // Fresh or relinked courses may be absent from the busy automatic run.
@@ -1223,18 +1230,19 @@ async function requestCanvasSync(interactive) {
       const inboxOnlyIncomplete = !courses.length && snapshot?.inbox?.state === "INCOMPLETE";
       if (!allUnconfirmed && !inboxOnlyIncomplete) {
         known = snapshot !== null && !snapshot.error;
-        return;
+        return generation;
       }
-      if (typeof generation !== "string" || !/^[a-f0-9]{32}$/.test(generation)
-          || snapshot?.connection_generation !== generation) return;
-      result = await api("POST", endpoint, { expected_generation: generation });
+      if (!isConnectionGeneration(generation) || snapshot?.connection_generation !== generation) return generation;
+      const retry = { expected_generation: generation };
+      if (inboxOnlyIncomplete) retry.inbox_only = true;
+      result = await api("POST", endpoint, retry);
     }
     if (!result.ok && result.data.error !== "SYNC_RUNNING") {
       known = result.status < 500;
       if (interactive) {
         show("동기화를 시작할 수 없습니다: " + result.data.error);
       }
-      return;
+      return generation;
     }
     if (interactive) {
       show(result.ok ? "동기화를 시작했습니다."
@@ -1247,15 +1255,35 @@ async function requestCanvasSync(interactive) {
   } finally {
     settle(known);
   }
+  return generation;
 }
 
 let canvasReconnect = null;
+let canvasReconnectQueued = false;
+
+async function drainCanvasReconnect() {
+  let handled = await requestCanvasSync(false);
+  while (canvasReconnectQueued) {
+    canvasReconnectQueued = false;
+    // Coalesce duplicate events for the handled connection, but keep a newer
+    // event when the account changes while the old request still owns the latch.
+    const current = (await loadActivities())?.connection_generation;
+    if (isConnectionGeneration(current) && current !== handled) {
+      handled = await requestCanvasSync(false, current);
+    }
+  }
+}
 
 function bindCanvas() {
   document.getElementById("canvas-sync").addEventListener("click", () => requestCanvasSync(true));
   window.addEventListener("online", () => {
-    if (!canvasReconnect) {
-      canvasReconnect = requestCanvasSync(false).finally(() => { canvasReconnect = null; });
+    if (canvasReconnect) {
+      canvasReconnectQueued = true;
+    } else {
+      canvasReconnect = drainCanvasReconnect().catch(() => {}).finally(() => {
+        canvasReconnectQueued = false;
+        canvasReconnect = null;
+      });
     }
   });
   document.getElementById("canvas-form").addEventListener("submit", async (event) => {

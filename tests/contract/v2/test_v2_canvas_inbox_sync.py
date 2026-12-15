@@ -310,3 +310,38 @@ def test_busy_reconnect_retry_cannot_read_a_replacement_connection(env, v2_db, m
         sync.wait(5)
         assert provider.calls == [1, 2]
         assert http.get("/api/canvas/status").json()["inbox"]["state"] == "COMPLETE"
+
+
+def test_inbox_only_retry_stays_scoped_after_manual_baseline(env, v2_db, monkeypatch):
+    sync, provider, credentials = env
+    _link_empty_course(sync, credentials, v2_db)
+    provider.fail = True
+    assert sync.run(automatic=True) == []  # no baseline, only Inbox attempted
+    observed = sync.status()
+    assert observed["inbox"]["state"] == "INCOMPLETE"
+    assert observed["courses"][0]["auto_eligible"] is False
+    generation = observed["connection_generation"]
+
+    provider.fail = False
+    [manual] = sync.run()  # finishes between observing the failed Inbox and the queued retry
+    assert manual["status"] == "COMPLETE"
+    assert sync.status()["courses"][0]["auto_eligible"] is True
+    collections = len(v2_db.writer().query("SELECT id FROM canvas_collections"))
+    provider.calls.clear()
+
+    def unexpected_course_read(*args):
+        pytest.fail("Inbox-only work must not open a course transport")
+
+    monkeypatch.setattr(sync, "_open_fetch", unexpected_course_read)
+    store = SessionStore()
+    app = create_app(store, port=49152, allowed_origins=(APP,), canvas=CanvasApi(credentials, None, sync))
+    with TestClient(app, base_url=BASE, headers={"Origin": APP}) as http:
+        http.headers["X-Syllva-CSRF"] = http.post(
+            "/api/session", json={"bootstrap": store.issue_bootstrap("main")},
+        ).json()["csrf"]
+        assert http.post("/api/canvas/sync?automatic=1", json={
+            "expected_generation": generation, "inbox_only": True,
+        }).status_code == 202
+        sync.wait(5)
+    assert provider.calls == [1, 2]
+    assert len(v2_db.writer().query("SELECT id FROM canvas_collections")) == collections
