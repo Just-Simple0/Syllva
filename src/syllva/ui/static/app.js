@@ -1330,7 +1330,8 @@ function bindCanvas() {
     const body = { origin: origin.value.trim(), token: token.value };
     token.value = "";  // never kept in the page
     await changeCanvasConnection("PUT", "/api/settings/canvas/token", body,
-      "Canvas에 연결했습니다.", "연결할 수 없습니다");
+      "Canvas에 연결했습니다. 기존에 연결한 과목은 지금 동기화를 눌러 수집 결과를 확인하세요. 처음이면 Canvas 과목 불러오기부터 시작하세요.",
+      "연결할 수 없습니다");
   });
   document.getElementById("canvas-hosts-form").addEventListener("submit", async (event) => {
     event.preventDefault();

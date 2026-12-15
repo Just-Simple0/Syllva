@@ -122,6 +122,8 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(delayed.length, 4);
     await changeConnection();
     const messageAfterConnect = notice.textContent;
+    assert.match(messageAfterConnect, /지금 동기화를 눌러 수집 결과를 확인/);
+    assert.match(messageAfterConnect, /처음이면 Canvas 과목 불러오기/);
     delayed[2](route({ course_key: "CVSTALE" }));
     delayed[3](route({ error: "CONNECTION_CHANGED" }, 409));
     await tick();
