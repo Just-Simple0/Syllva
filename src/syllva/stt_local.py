@@ -1,7 +1,8 @@
-"""Opt-in offline speech-to-text for an existing PCM WAV or AAC M4A."""
+"""Opt-in offline speech-to-text for an existing PCM WAV, AAC M4A or MP3."""
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import unicodedata
 import wave
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,14 +20,16 @@ from typing import BinaryIO, Protocol
 from syllva.normalization.transcript import literalize_timestamp_brackets
 
 RATE = 16_000
-MAX_SECONDS = 90 * 60
-MAX_AUDIO_BYTES = MAX_SECONDS * RATE * 2 + 65_536
+MAX_SECONDS = 120 * 60
+# Separate compressed-input and decoded-time ceilings. Keep below the native relay cap.
+MAX_AUDIO_BYTES = 200 * 1024 * 1024
+WINDOW_SECONDS = 5 * 60
 MAX_MODEL_BYTES = 512 * 1024 * 1024
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 MAX_SEGMENTS = 20_000
 MAX_RESULT_CHARS = 2_000_000
 LANGUAGES = ("ko", "en", "auto")
-AUDIO_SUFFIXES = frozenset({".wav", ".m4a"})
+AUDIO_SUFFIXES = frozenset({".wav", ".m4a", ".mp3"})
 
 
 class TranscriptionRefused(Exception):
@@ -55,7 +58,9 @@ class Segment:
 
 
 class Engine(Protocol):
-    def segments(self, recording: Recording, *, language: str) -> Iterable[Segment]: ...
+    def segments(
+        self, recording: Recording, *, language: str, active: Callable[[], bool] | None = None,
+    ) -> Iterable[Segment]: ...
 
 
 @contextmanager
@@ -106,65 +111,128 @@ def _reject_additional_media(_url: str, _flags: int, _options: dict[str, str]) -
     raise OSError("external input is not allowed")
 
 
-def _read_m4a(source: BinaryIO) -> Recording:
+def _check_mp3(source: BinaryIO) -> None:
+    """Require consecutive complete MPEG Layer III frames, not FFmpeg's best-effort resync."""
+    size = source.seek(0, os.SEEK_END)
+    source.seek(0)
+    tag = source.read(10)
+    pos = 0
+    if tag.startswith(b"ID3"):
+        if len(tag) != 10 or tag[3] not in (2, 3, 4) or any(b >= 128 for b in tag[6:10]):
+            raise TranscriptionRefused("MP3_FORMAT_UNSUPPORTED")
+        # ID3v2 synchsafe size excludes the header and optional v2.4 footer.
+        pos = 10 + sum(b << shift for b, shift in zip(tag[6:10], (21, 14, 7, 0), strict=True))
+        if tag[3] == 4 and tag[5] & 0x10:
+            pos += 10
+        if pos > MAX_METADATA_BYTES:
+            raise TranscriptionRefused("MP3_FORMAT_UNSUPPORTED")
+
+    frames = 0
+    declared: int | None = None
+    while pos < size:
+        source.seek(pos)
+        header = source.read(4)
+        if size - pos == 128 and header.startswith(b"TAG"):  # trailing ID3v1
+            break
+        if len(header) != 4 or header[0] != 255 or header[1] & 0xE6 != 0xE2:
+            raise TranscriptionRefused("MP3_FORMAT_UNSUPPORTED")
+        version, bitrate, freq = (header[1] >> 3) & 3, header[2] >> 4, (header[2] >> 2) & 3
+        if version == 1 or bitrate in (0, 15) or freq == 3:
+            raise TranscriptionRefused("MP3_FORMAT_UNSUPPORTED")
+        mpeg1 = version == 3
+        kbps = ((0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320) if mpeg1
+                else (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160))[bitrate]
+        rate = (44100, 48000, 32000)[freq] // {3: 1, 2: 2, 0: 4}[version]
+        length = (144000 if mpeg1 else 72000) * kbps // rate + ((header[2] >> 1) & 1)
+        if pos + length > size:
+            raise TranscriptionRefused("MP3_FORMAT_UNSUPPORTED")
+        if frames == 0:
+            # A Xing/Info frame count excludes the metadata frame itself. Check it
+            # when present so truncation at a complete frame is not silent.
+            mono = header[3] >> 6 == 3
+            side = (17 if mono else 32) if mpeg1 else (9 if mono else 17)
+            info = source.read(length - 4)[side:side + 12]
+            if len(info) == 12 and info[:4] in (b"Xing", b"Info") and info[7] & 1:
+                declared = int.from_bytes(info[8:], "big")
+        frames += 1
+        pos += length
+        # Even 48 kHz MPEG-1 / 24 kHz MPEG-2 has at most 41.67 frames/s.
+        # Allow encoder delay and metadata here. Actual decoded samples decide below.
+        if frames > (MAX_SECONDS + 1) * 48000 / 1152:
+            raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
+    if frames < 2 or (declared is not None and declared != frames - 1):
+        raise TranscriptionRefused("MP3_FORMAT_UNSUPPORTED")
+
+
+def _read_compressed(source: BinaryIO, *, mp3: bool) -> Recording:
+    kind = "MP3" if mp3 else "M4A"
     try:
         import av
     except (ImportError, OSError):
-        raise TranscriptionRefused("M4A_DECODER_UNAVAILABLE") from None
+        raise TranscriptionRefused(f"{kind}_DECODER_UNAVAILABLE") from None
     if sys.byteorder != "little":  # the speech engine consumes little-endian s16
-        raise TranscriptionRefused("M4A_DECODER_UNAVAILABLE")
+        raise TranscriptionRefused(f"{kind}_DECODER_UNAVAILABLE")
     try:
-        header = source.read(12)
-        if len(header) != 12 or header[4:8] != b"ftyp":
-            raise TranscriptionRefused("M4A_FORMAT_UNSUPPORTED")
+        options = {"probesize": "1048576", "analyzeduration": "1000000"}
+        codecs: tuple[str, ...]
+        if mp3:
+            _check_mp3(source)
+            codecs = ("mp3", "mp3float")
+        else:
+            header = source.read(12)
+            if len(header) != 12 or header[4:8] != b"ftyp":
+                raise TranscriptionRefused(f"{kind}_FORMAT_UNSUPPORTED")
+            codecs = ("aac",)
+            options.update({"enable_drefs": "0", "use_absolute_path": "0"})
+        options["codec_whitelist"] = ",".join(codecs)
         source.seek(0)
-        pcm = bytearray()
+        pcm = io.BytesIO()
         first_pts = None
         converter = av.AudioResampler(format="s16", layout="mono", rate=RATE)
 
         def add(frame: av.AudioFrame) -> None:
             nonlocal first_pts
             if frame.pts is None or frame.time_base is None or frame.time_base <= 0:
-                raise TranscriptionRefused("M4A_TIMELINE_UNSUPPORTED")
+                raise TranscriptionRefused(f"{kind}_TIMELINE_UNSUPPORTED")
             timestamp = round(frame.pts * frame.time_base * RATE)
             if first_pts is None:
                 first_pts = timestamp
             count = frame.samples
-            gap = timestamp - first_pts - len(pcm) // 2
+            gap = timestamp - first_pts - pcm.tell() // 2
             if gap < -1:
-                raise TranscriptionRefused("M4A_TIMELINE_UNSUPPORTED")
-            # AAC/resampler PTS rounding can differ by one sample. Preserve real
+                raise TranscriptionRefused(f"{kind}_TIMELINE_UNSUPPORTED")
+            # Codec/resampler PTS rounding can differ by one sample. Preserve real
             # presentation gaps so later transcript timestamps do not move earlier.
             silence = gap if gap > 1 else 0
-            if len(pcm) // 2 + silence + count > MAX_SECONDS * RATE:
+            if pcm.tell() // 2 + silence + count > MAX_SECONDS * RATE:
                 raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
             raw = memoryview(frame.planes[0])[:count * 2]
             if len(raw) != count * 2:
                 raise TranscriptionRefused("AUDIO_UNREADABLE")
             while silence:
                 chunk = min(silence, 32_768)
-                pcm.extend(b"\0" * (chunk * 2))
+                pcm.write(b"\0" * (chunk * 2))
                 silence -= chunk
-            pcm.extend(raw)
+            pcm.write(raw)
 
         # Always pass the existing bounded file object, never its pathname or any URL.
-        with av.open(source, format="mov", io_open=_reject_additional_media,
-                     options={"enable_drefs": "0", "use_absolute_path": "0", "codec_whitelist": "aac",
-                              "probesize": "1048576", "analyzeduration": "1000000"}, timeout=(10.0, 10.0)) as container:
+        with av.open(source, mode="r", format="mp3" if mp3 else "mov", io_open=_reject_additional_media,
+                     options=options, timeout=(10.0, 10.0)) as container:
             streams = container.streams
-            if len(streams) != 1 or not streams.audio or streams.audio[0].codec_context.name != "aac":
-                raise TranscriptionRefused("M4A_FORMAT_UNSUPPORTED")
+            if len(streams) != 1 or not streams.audio or streams.audio[0].codec_context.name not in codecs:
+                raise TranscriptionRefused(f"{kind}_FORMAT_UNSUPPORTED")
             stream = streams.audio[0]
-            if (stream.duration is not None and stream.time_base is not None
+            # MP3 duration can be a bitrate estimate or include encoder padding.
+            if (not mp3 and stream.duration is not None and stream.time_base is not None
                     and stream.duration * stream.time_base > MAX_SECONDS):
                 raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
             channels, rate = stream.codec_context.channels, stream.codec_context.sample_rate
             if channels not in (1, 2) or not 8_000 <= rate <= 96_000:
-                raise TranscriptionRefused("M4A_FORMAT_UNSUPPORTED")
+                raise TranscriptionRefused(f"{kind}_FORMAT_UNSUPPORTED")
             decoded = 0
             for frame in container.decode(stream):
-                if frame.sample_rate != rate or len(frame.layout.channels) != channels:
-                    raise TranscriptionRefused("M4A_FORMAT_UNSUPPORTED")
+                if frame.is_corrupt or frame.sample_rate != rate or len(frame.layout.channels) != channels:
+                    raise TranscriptionRefused(f"{kind}_FORMAT_UNSUPPORTED")
                 decoded += frame.samples
                 # Honor the real decoded limit even when metadata is missing or inaccurate.
                 if decoded > rate * MAX_SECONDS:
@@ -173,9 +241,9 @@ def _read_m4a(source: BinaryIO) -> Recording:
                     add(result)
             for result in converter.resample(None):
                 add(result)
-        if not pcm:
+        if not pcm.tell():
             raise TranscriptionRefused("AUDIO_DURATION_UNSUPPORTED")
-        return Recording(bytes(pcm), len(pcm) // 2)
+        return Recording(pcm.getvalue(), pcm.tell() // 2)
     except TranscriptionRefused:
         raise
     except Exception:  # noqa: BLE001 - decoder diagnostics may include local paths or media metadata
@@ -186,8 +254,8 @@ def read_audio_stream(source: BinaryIO, suffix: str) -> Recording:
     """Decode one bounded, seekable local recording from an admitted stream."""
     if suffix == ".wav":
         return read_wav_stream(source)
-    if suffix == ".m4a":
-        return _read_m4a(source)
+    if suffix in (".m4a", ".mp3"):
+        return _read_compressed(source, mp3=suffix == ".mp3")
     raise TranscriptionRefused("AUDIO_FORMAT_UNSUPPORTED")
 
 
@@ -285,7 +353,9 @@ class LocalWhisper:
     def __init__(self, directory: Path) -> None:
         self._directory = directory
 
-    def segments(self, recording: Recording, *, language: str) -> Iterable[Segment]:
+    def segments(
+        self, recording: Recording, *, language: str, active: Callable[[], bool] | None = None,
+    ) -> Iterable[Segment]:
         # Preflight local assets before importing or invoking the optional provider.
         assets = _assets(self._directory)
         try:
@@ -302,32 +372,54 @@ class LocalWhisper:
                                  cpu_threads=2, num_workers=1, local_files_only=True, files=assets)
             if language != "en" and not model.model.is_multilingual:
                 raise TranscriptionRefused("MODEL_MULTILINGUAL_REQUIRED")
-            waveform = np.frombuffer(recording.pcm, dtype="<i2").astype(np.float32)
-            waveform /= 32768
-            output, _ = model.transcribe(waveform, language=language if language != "auto" else None,
-                                         beam_size=3, vad_filter=True, condition_on_previous_text=False)
-            for segment in output:
-                yield Segment(segment.start, segment.end, segment.text)
+            # Keep one model per job, but never allocate a lecture-sized float
+            # waveform, VAD batch or spectrogram. Windows partition sample indices;
+            # even a silent window advances the original clock by its full length.
+            width = WINDOW_SECONDS * RATE
+            pcm = memoryview(recording.pcm)
+            for start in range(0, recording.frames, width):
+                if active is not None and not active():
+                    raise TranscriptionRefused("STT_SESSION_ENDED")
+                stop = min(start + width, recording.frames)
+                waveform = np.frombuffer(pcm[start * 2:stop * 2], dtype="<i2").astype(np.float32)
+                waveform /= 32768
+                output, _ = model.transcribe(waveform, language=language if language != "auto" else None,
+                                             beam_size=3, vad_filter=True, condition_on_previous_text=False)
+                offset, seconds = start / RATE, (stop - start) / RATE
+                for segment in output:
+                    if active is not None and not active():
+                        raise TranscriptionRefused("STT_SESSION_ENDED")
+                    _check_times(segment.start, segment.end, seconds)
+                    yield Segment(offset + segment.start, offset + segment.end, segment.text)
         except TranscriptionRefused:
             raise
         except Exception:  # noqa: BLE001 - backend diagnostics can contain text or local paths
             raise TranscriptionRefused("STT_ENGINE_FAILED") from None
 
 
-def render(recording: Recording, engine: Engine, *, language: str = "ko") -> str:
+def _check_times(start: float, end: float, seconds: float) -> None:
+    if (type(start) not in (int, float) or type(end) not in (int, float)
+            or not 0 <= start <= end <= seconds + .05 or start > seconds
+            or not math.isfinite(start) or not math.isfinite(end)):
+        raise TranscriptionRefused("STT_TIMESTAMPS_INVALID")
+
+
+def render(
+    recording: Recording, engine: Engine, *, language: str = "ko", active: Callable[[], bool] | None = None,
+) -> str:
     if language not in LANGUAGES:
         raise TranscriptionRefused("STT_LANGUAGE_UNSUPPORTED")
     lines: dict[int, list[str]] = {}
     last_start = 0.0
     chars = 0
-    for index, segment in enumerate(engine.segments(recording, language=language), start=1):
+    segments = (engine.segments(recording, language=language) if active is None
+                else engine.segments(recording, language=language, active=active))
+    for index, segment in enumerate(segments, start=1):
         if index > MAX_SEGMENTS:
             raise TranscriptionRefused("TRANSCRIPT_TOO_LARGE")
         start, end = segment.start, segment.end
-        if (type(start) not in (int, float) or type(end) not in (int, float)
-                or not 0 <= last_start <= start <= end <= recording.seconds + .05
-                or not math.isfinite(start) or not math.isfinite(end)
-                or start > recording.seconds or not isinstance(segment.text, str)):
+        _check_times(start, end, recording.seconds)
+        if start < last_start or not isinstance(segment.text, str):
             raise TranscriptionRefused("STT_TIMESTAMPS_INVALID")
         last_start = start
         if len(segment.text) > MAX_RESULT_CHARS:

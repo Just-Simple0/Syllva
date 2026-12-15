@@ -33,7 +33,7 @@ class SyntheticEngine:
         self.calls = 0
         self.expected_frames = 16000
 
-    def segments(self, recording: Recording, *, language: str) -> Iterator[Segment]:
+    def segments(self, recording: Recording, *, language: str, active=None) -> Iterator[Segment]:
         self.calls += 1
         self.active.set()
         assert self.allow.wait(4)
@@ -140,7 +140,8 @@ def test_invalid_audio_discard_and_session_replacement(audio, monkeypatch) -> No
     assert other.get("/api/intake/candidates").json()["candidates"] == []
 
 
-def test_audio_controls_in_real_script() -> None:
+@pytest.mark.parametrize("suffix", ["wav", "m4a", "MP3"])
+def test_audio_controls_in_real_script(suffix: str) -> None:
     import shutil
     import subprocess
     from pathlib import Path
@@ -149,7 +150,7 @@ def test_audio_controls_in_real_script() -> None:
     harness = root / "tests/ui/audio_harness.cjs"
     if not shutil.which("node") or not (harness.parent / "node_modules/jsdom").is_dir():
         pytest.skip("Node.js and the UI test dependencies are required")
-    subprocess.run(["node", str(harness), str(root / "src/syllva/ui/static")], check=True, timeout=10)
+    subprocess.run(["node", str(harness), str(root / "src/syllva/ui/static"), suffix], check=True, timeout=10)
 
 
 def test_unconfigured_audio_and_normal_intake_can_coexist(v2_db: Database) -> None:

@@ -675,7 +675,17 @@ function bindAudio() {
   const panel = get("preview-panel"), preview = get("preview"), note = get("preview-note");
   const keep = get("import"), discard = get("discard");
   const path = "/api/transcription";
-  let job = null, max = 0, busy = false, timer = null;
+  let job = null, max = 0, seconds = 0, busy = false, timer = null;
+  function audioError(code) {
+    if (code === "AUDIO_TOO_LARGE" || code === "BODY_TOO_LARGE") {
+      return "파일 크기가 " + (max / 1048576) + " MiB를 넘습니다. 재생 시간과 별개로 크기 제한이 있습니다.";
+    }
+    if (code === "AUDIO_DURATION_UNSUPPORTED") {
+      return "디코딩한 재생 시간이 0초이거나 " + (seconds / 60) + "분을 넘습니다.";
+    }
+    if (code === "MP3_FORMAT_UNSUPPORTED") return "손상되지 않은 단일 오디오 트랙 MP3를 선택하세요.";
+    return code;
+  }
   const setStatus = (message) => { status.textContent = message; };
   const clearPreview = () => {
     panel.hidden = true;
@@ -714,7 +724,7 @@ function bindAudio() {
         setStatus("전사 초안이 준비됐습니다. 아직 저장되지 않았습니다.");
       } else if (result.data.state === "FAILED") {
         discard.hidden = false;
-        setStatus("전사할 수 없습니다: " + result.data.error);
+        setStatus("전사할 수 없습니다: " + audioError(result.data.error));
       } else {
         setStatus(fallback || "로컬에서 전사 중입니다…");
         schedule(fallback);
@@ -740,6 +750,7 @@ function bindAudio() {
       }
       if (!config.ok) throw new Error("temporary connection failure");
       max = config.data.max_bytes;
+      seconds = config.data.max_seconds;
       form.hidden = false;
       if (config.data.job_id) {
         job = config.data.job_id;
@@ -758,8 +769,12 @@ function bindAudio() {
     event.preventDefault();
     const file = input.files && input.files[0];
     if (!file || job || busy) return;
-    if (!/\.(?:wav|m4a)$/i.test(file.name) || file.size > max) {
-      setStatus("지원하는 크기의 WAV 또는 M4A 파일을 선택하세요.");
+    if (!/\.(?:wav|m4a|mp3)$/i.test(file.name)) {
+      setStatus("MP3, AAC M4A 또는 WAV 파일을 선택하세요.");
+      return;
+    }
+    if (file.size > max) {
+      setStatus(audioError("AUDIO_TOO_LARGE"));
       return;
     }
     busy = true;
@@ -772,7 +787,7 @@ function bindAudio() {
         if (result.status >= 500 || result.data.error === "STT_BUSY") {
           await reconcile("전사를 시작하지 못했습니다: " + result.data.error);
         } else {
-          setStatus("전사를 시작할 수 없습니다: " + result.data.error);
+          setStatus("전사를 시작할 수 없습니다: " + audioError(result.data.error));
           run.disabled = false;
         }
         return;

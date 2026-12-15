@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { JSDOM } = require("jsdom");
 const staticDir = process.argv[2];
+const suffix = process.argv[3] || "wav";
 const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
 const dom = new JSDOM(html, { url: "http://syllva.localhost/", runScripts: "outside-only" });
 const w = dom.window;
@@ -19,7 +20,7 @@ const route = (data, status = 200) => ({ ok: status < 400, status, json: async (
 w.fetch = async (url, init) => {
   calls.push([url, init]);
   if (url === "/api/session") return route({ window_label: "main", csrf: "test-csrf" });
-  if (url === "/api/transcription") return route({ enabled: true, max_bytes: 4096, job_id: owned ? "synthetic" : null });
+  if (url === "/api/transcription") return route({ enabled: true, max_bytes: 200 * 1048576, max_seconds: 7200, job_id: owned ? "synthetic" : null });
   // Native relay reports HTTP 502, even when dispatch or reply delivery is uncertain.
   if (url === "/api/transcription?language=ko") {
     owned = true;
@@ -49,7 +50,14 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
   try {
     await tick();
     assert.equal(node("form").hidden, false);
-    const file = new w.File([new w.Uint8Array([0, 1])], "synthetic.wav", { type: "audio/wav" });
+    assert.match(node("file").accept, /\.mp3/);
+    assert.match(node("section").textContent, /200 MiB.*120분/);
+    const large = { name: "large.mp3", size: 200 * 1048576 + 1 };
+    Object.defineProperty(node("file"), "files", { value: [large], configurable: true });
+    node("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    assert.match(node("status").textContent, /200 MiB/);
+    assert.equal(calls.filter(([url]) => url.endsWith("?language=ko")).length, 0);
+    const file = new w.File([new w.Uint8Array([0, 1])], "synthetic." + suffix);
     Object.defineProperty(node("file"), "files", { value: [file] });
     node("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
     await tick();
