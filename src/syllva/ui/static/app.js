@@ -862,7 +862,7 @@ async function changeCanvasConnection(method, endpoint, body, success, failure) 
   for (const control of controls) control.disabled = true;
   try {
     const result = await api(method, endpoint, body);
-    show(result.ok ? success : failure + ": " + result.data.error);
+    show(result.ok ? success(result.data) : failure + ": " + result.data.error);
     if (result.ok && method === "PUT") renderCanvas(result.data);
     else await loadCanvas();
   } catch {
@@ -1330,7 +1330,9 @@ function bindCanvas() {
     const body = { origin: origin.value.trim(), token: token.value };
     token.value = "";  // never kept in the page
     await changeCanvasConnection("PUT", "/api/settings/canvas/token", body,
-      "Canvas에 연결했습니다. 기존에 연결한 과목은 지금 동기화를 눌러 수집 결과를 확인하세요. 처음이면 Canvas 과목 불러오기부터 시작하세요.",
+      (status) => status.courses?.length
+        ? "Canvas에 연결했습니다. 지금 동기화를 눌러 연결된 과목의 수집 결과를 확인하세요."
+        : "Canvas에 연결했습니다. Canvas 과목 불러오기를 눌러 가져올 과목을 연결하세요.",
       "연결할 수 없습니다");
   });
   document.getElementById("canvas-hosts-form").addEventListener("submit", async (event) => {
@@ -1361,7 +1363,7 @@ function bindCanvas() {
   });
   document.getElementById("canvas-forget").addEventListener("click", () =>
     changeCanvasConnection("DELETE", "/api/settings/canvas", undefined,
-      "연결을 끊었습니다.", "연결을 끊을 수 없습니다"));
+      () => "연결을 끊었습니다.", "연결을 끊을 수 없습니다"));
 }
 
 function bindPractice() {

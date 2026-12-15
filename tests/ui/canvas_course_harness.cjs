@@ -17,7 +17,8 @@ const calls = [];
 const delayed = [];
 const delayedLists = [];
 let delayNextList = false;
-const settings = { connected: true, display_name: "Original", origin: "https://canvas.example.edu" };
+const settings = { connected: true, display_name: "Original", origin: "https://canvas.example.edu",
+                   courses: [{ canvas_course_id: "5678", course_key: "NET" }] };
 let connection = settings;
 w.fetch = async (url, init) => {
   calls.push([url, init]);
@@ -27,7 +28,8 @@ w.fetch = async (url, init) => {
     return route({ ok: true });
   }
   if (url === "/api/settings/canvas/token") {
-    connection = { ...settings, display_name: "Replacement" };
+    connection = { ...settings, display_name: "Replacement",
+                   courses: connection.connected ? settings.courses : [] };
     return route(connection);
   }
   if (url === "/api/settings/canvas") return route(connection);
@@ -122,8 +124,8 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(delayed.length, 4);
     await changeConnection();
     const messageAfterConnect = notice.textContent;
-    assert.match(messageAfterConnect, /지금 동기화를 눌러 수집 결과를 확인/);
-    assert.match(messageAfterConnect, /처음이면 Canvas 과목 불러오기/);
+    assert.match(messageAfterConnect, /Canvas 과목 불러오기를 눌러 가져올 과목을 연결/);
+    assert.doesNotMatch(messageAfterConnect, /지금 동기화/);
     delayed[2](route({ course_key: "CVSTALE" }));
     delayed[3](route({ error: "CONNECTION_CHANGED" }, 409));
     await tick();
@@ -143,6 +145,13 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(buttons().length, 2);
     assert.doesNotMatch(list.textContent, /Retired list/);
     assert.equal(load.disabled, false);
+
+    // Replacing a token without disconnecting can retain links.
+    doc.getElementById("canvas-token").value = "fake-replacement-token";
+    submit(connect);
+    await tick();
+    assert.match(notice.textContent, /지금 동기화를 눌러 연결된 과목의 수집 결과를 확인/);
+    assert.doesNotMatch(notice.textContent, /과목 불러오기/);
   } finally {
     dom.window.close();
   }
