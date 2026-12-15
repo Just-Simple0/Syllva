@@ -118,9 +118,12 @@ window.fetch = async (url, init) => {
     }] };
   } else if (key === "GET /api/canvas/status" && reconnectScenario && syncRequests.length === 1) {
     const results = reconnectScenario === "prior-failed" ? ["FAILED"]
-      : reconnectScenario === "prior-mixed" ? ["FAILED", "COMPLETE"] : ["COMPLETE"];
+      : reconnectScenario === "prior-mixed" ? ["FAILED", "COMPLETE"]
+      : reconnectScenario === "prior-failed-with-fresh" ? ["FAILED", null]
+      : reconnectScenario === "prior-incomplete-with-fresh" ? ["INCOMPLETE", null]
+      : reconnectScenario === "fresh-only" ? [null] : ["COMPLETE"];
     body = { ...body, error: null, courses: results.map((status, index) => ({
-      ...body.courses[index], last: { status },
+      ...body.courses[index], auto_eligible: status !== null, last: status ? { status } : null,
     })) };
   }
   return { ok: body !== undefined, status: body ? 200 : 404, json: async () => body || { error: "NOT_FOUND" } };

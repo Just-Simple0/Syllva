@@ -216,7 +216,8 @@ def test_create_selected_canvas_course_on_fresh_database_is_atomic_and_idempoten
     assert db.connection.execute("SELECT count(*) FROM courses").fetchone()[0] == 1
     assert db.connection.execute("SELECT count(*) FROM canvas_collections").fetchone()[0] == 0
     assert http.post("/api/canvas/sync?automatic=2").status_code == 400
-    assert _sync_and_wait(http, automatic=True)["courses"][0]["last"] is None
+    fresh = _sync_and_wait(http, automatic=True)["courses"][0]
+    assert fresh["last"] is None and fresh["auto_eligible"] is False
     assert db.connection.execute("SELECT count(*) FROM canvas_collections").fetchone()[0] == 0
     status = _sync_and_wait(http)
     assert [(c["canvas_course_id"], c["last"]["status"]) for c in status["courses"]] == [("1234", "COMPLETE")]
@@ -228,8 +229,9 @@ def test_create_selected_canvas_course_on_fresh_database_is_atomic_and_idempoten
     other = "/api/canvas/courses/5678"
     assert http.post(other, json={"basis": courses[1]["create_basis"]}).status_code == 200
     catchup = _sync_and_wait(http, automatic=True)
-    assert [(c["canvas_course_id"], (c["last"] or {}).get("status")) for c in catchup["courses"]] == [
-        ("1234", "COMPLETE"), ("5678", None),
+    assert [(c["canvas_course_id"], c["auto_eligible"], (c["last"] or {}).get("status"))
+            for c in catchup["courses"]] == [
+        ("1234", True, "COMPLETE"), ("5678", False, None),
     ]
     assert db.connection.execute("SELECT count(*) FROM canvas_collections").fetchone()[0] == 2
 

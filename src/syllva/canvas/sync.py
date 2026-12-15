@@ -147,7 +147,7 @@ class CanvasSync:
         for row in self._writer.query(
                 "SELECT k.canvas_course_id, k.name, c.course_key, "
                 "a.id AS attempt_id, a.status, a.reason, a.started_at, a.finished_at, a.items, "
-                "b.briefing_json, b.archive_expected, "
+                "b.briefing_json, b.archive_expected, (b.id IS NOT NULL) AS auto_eligible, "
                 "d.id AS archive_change_id, d.finished_at AS archive_change_checked, "
                 "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id) AS archive_checked, "
                 "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id AND status IN ('STORED','UNCHANGED')) AS archive_saved, "
@@ -187,7 +187,7 @@ class CanvasSync:
                                    "changes": [dict(item) for item in changes]}
             courses.append({"canvas_course_id": row["canvas_course_id"], "name": row["name"], "archive": archive,
                             "archive_changes": archive_changes,
-                            "course_key": row["course_key"],
+                            "course_key": row["course_key"], "auto_eligible": bool(row["auto_eligible"]),
                             "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None,
                             "briefing": json.loads(row["briefing_json"]) if row["briefing_json"] else None,
                             "previous_changes": json.loads(row["previous_changes_json"]) if row["previous_changes_json"] else None})

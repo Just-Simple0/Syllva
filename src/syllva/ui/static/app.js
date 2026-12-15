@@ -1212,7 +1212,9 @@ async function requestCanvasSync(interactive) {
       const snapshot = await pollCanvas();
       // This route syncs every course. Keep any briefing the concurrent run
       // produced instead of replacing it with an empty delta on a second run.
-      const courses = snapshot?.courses || [];
+      // Fresh or relinked courses may be absent from the busy automatic run.
+      // Only established bindings are eligible for the automatic retry.
+      const courses = (snapshot?.courses || []).filter((course) => course.auto_eligible === true);
       const allUnconfirmed = snapshot && (snapshot.error || (courses.length && courses.every(
         (course) => ["FAILED", "INCOMPLETE"].includes(course.last?.status)
       )));
