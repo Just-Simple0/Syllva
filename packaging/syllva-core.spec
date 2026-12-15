@@ -1,6 +1,12 @@
 # PyInstaller spec for the Core sidecar (onedir; implementation spec §13.6, R2-5 spike).
 # Build: pyinstaller --noconfirm --clean packaging/syllva-core.spec  ->  dist/syllva-core/
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+import argparse
+
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--with-transcription", action="store_true")
+options = parser.parse_args()
 
 hidden = (
     collect_submodules("uvicorn")          # loops/protocols are imported by name at run time
@@ -12,12 +18,21 @@ hidden = (
 )
 datas = collect_data_files("syllva", includes=["**/*.sql", "ui/static/*"])
 
+excludes = ["tkinter", "gi", "PyQt5", "PySide6", "matplotlib", "PIL", "mcp",
+            "syllva.mcp", "syllva.adapters.github", "pytest"]
+if options.with_transcription:
+    hidden += ["av", "ctranslate2", "faster_whisper", "numpy", "onnxruntime", "tokenizers"]
+    datas += collect_data_files("faster_whisper", includes=["assets/*.onnx"])
+    datas += copy_metadata("faster-whisper")
+else:
+    excludes += ["numpy", "av", "ctranslate2", "faster_whisper", "onnxruntime", "tokenizers"]
+
 a = Analysis(
     ["core_entry.py"],
     pathex=[],
     hiddenimports=hidden,
     datas=datas,
-    excludes=["tkinter", "gi", "PyQt5", "PySide6", "matplotlib", "numpy", "PIL", "mcp", "syllva.mcp", "syllva.adapters.github", "pytest"],
+    excludes=excludes,
     noarchive=False,
 )
 pyz = PYZ(a.pure)
