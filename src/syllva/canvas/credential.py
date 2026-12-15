@@ -356,12 +356,44 @@ class CanvasCredentials:
                 _fail("COURSE_UNKNOWN")
             if self._writer.query_one("SELECT 1 FROM canvas_courses WHERE course_id = ?", (course["id"],)):
                 _fail("COURSE_ALREADY_LINKED")
-            bounds = term_range(meta.get("term_starts_on"), meta.get("term_ends_on"))
-            self._writer.insert(Owner.SETTINGS, Actor.UI_USER, "canvas_courses", {
-                "canvas_course_id": canvas_course_id, "course_id": int(course["id"]),
-                "name": str(meta.get("name", ""))[:200], "code": str(meta.get("code", ""))[:64],
-                "term_name": str(meta.get("term_name", ""))[:64], "linked_at": self._now(),
-                **({"term_starts_on": bounds[0], "term_ends_on": bounds[1]} if bounds else {})})
+            self._insert_link(canvas_course_id, int(course["id"]), meta)
+
+    def _insert_link(self, canvas_course_id: str, local_id: int, meta: Mapping[str, str]) -> None:
+        bounds = term_range(meta.get("term_starts_on"), meta.get("term_ends_on"))
+        self._writer.insert(Owner.SETTINGS, Actor.UI_USER, "canvas_courses", {
+            "canvas_course_id": canvas_course_id, "course_id": local_id,
+            "name": meta.get("name", "")[:200], "code": meta.get("code", "")[:64],
+            "term_name": meta.get("term_name", "")[:64], "linked_at": self._now(),
+            **({"term_starts_on": bounds[0], "term_ends_on": bounds[1]} if bounds else {})})
+
+    def create_linked_course(
+        self, canvas_course_id: str, meta: Mapping[str, str], *, expected: tuple[str, str]
+    ) -> str:
+        """One explicit catalog action; never replace an existing link or reuse a key by guess."""
+        if not re.fullmatch(r"[0-9]{1,64}", canvas_course_id) or meta.get("course_id") != canvas_course_id:
+            _fail("COURSE_UNKNOWN")
+        profile, generation = expected
+        with self._lock, self._writer.transaction():
+            if not self.same_connection(profile, generation):
+                _fail("CONNECTION_CHANGED")
+            link = self._writer.query_one(
+                "SELECT c.course_key FROM canvas_courses k JOIN courses c ON c.id = k.course_id "
+                "WHERE k.canvas_course_id = ?", (canvas_course_id,),
+            )
+            if link is not None:
+                return str(link["course_key"])  # a retry or an already linked course is a no-op
+            key = "CV" + hashlib.sha256(f"{profile}:{canvas_course_id}".encode()).hexdigest()[:12].upper()
+            if self._writer.query_one("SELECT id FROM courses WHERE course_key = ?", (key,)):
+                _fail("LOCAL_COURSE_EXISTS")
+            local_id = self._writer.insert(Owner.CATALOG, Actor.UI_USER, "courses", {
+                "course_key": key,
+                "name": meta["name"][:200].strip() or f"Canvas {canvas_course_id}",
+                "code": key,  # stable local activity-ID namespace; keep Canvas code on the link
+                "semester": meta["term_name"][:64].strip() or "Canvas",
+                "created_at": self._now(),
+            })
+            self._insert_link(canvas_course_id, local_id, meta)
+            return key
 
 
 __all__ = [

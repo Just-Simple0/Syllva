@@ -7,7 +7,10 @@ body is bounded to 4 KiB by the boundary itself.
 
 from __future__ import annotations
 
+import json
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -17,7 +20,8 @@ from starlette.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from support.keychain import MemoryKeychain
 from syllva.canvas.credential import CanvasCredentials
-from syllva.canvas.http import CanvasCheckError
+from syllva.canvas.http import CanvasCheckError, CanvasResponse
+from syllva.canvas.sync import CanvasSync
 from syllva.core import logging as core_logging
 from syllva.state.v2.database import Database
 from syllva.ui.canvas import CanvasApi
@@ -59,8 +63,16 @@ def ui(v2_db: Database, tmp_path: Path):  # type: ignore[no-untyped-def]
         "INSERT INTO courses(course_key, name, code, semester, created_at) VALUES ('NET', '네트워크', 'NET', '2026-2', ?)", (NOW,))
     keychain, client = MemoryKeychain(), FakeClient()
     credentials = CanvasCredentials(v2_db.writer(), keychain=lambda: keychain, verify=client.verify)
+    @contextmanager
+    def open_fetch(origin, token):
+        def fetch(url, deadline):
+            items = [{"id": 91, "name": "Synthetic assignment", "due_at": "2026-12-20T09:00:00Z",
+                      "updated_at": "2026-12-17T09:00:00Z"}] if "/courses/1234/assignments?" in url else []
+            return CanvasResponse(200, {}, json.dumps(items).encode())
+        yield fetch
+    sync = CanvasSync(v2_db.writer(), credentials, verify=client.verify, open_fetch=open_fetch)
     store = SessionStore()
-    app = create_app(store, port=PORT, allowed_origins=(APP,), canvas=CanvasApi(credentials, client))
+    app = create_app(store, port=PORT, allowed_origins=(APP,), canvas=CanvasApi(credentials, client, sync))
     http = TestClient(app, base_url=f"http://127.0.0.1:{PORT}")
     csrf = http.post("/api/session", json={"bootstrap": store.issue_bootstrap("main")}, headers={"Origin": APP}).json()["csrf"]
     http.headers.update({"Origin": APP, "X-Syllva-CSRF": csrf})
@@ -160,3 +172,88 @@ def test_no_route_returns_or_writes_secrets_or_human_only_state(ui) -> None:  # 
                       "/api/canvas/status"}
     token_route = next(r for r in http.app.app.routes if getattr(r, "path", "") == "/api/settings/canvas/token")
     assert token_route.methods == {"PUT"}  # never readable
+
+
+def test_create_selected_canvas_course_on_fresh_database_is_atomic_and_idempotent(ui, monkeypatch) -> None:
+    http, _, _, db, logs = ui
+    db.connection.execute("DELETE FROM courses")
+    seen = [http.put("/api/settings/canvas/token", json={"origin": ORIGIN, "token": TOKEN})]
+    courses = http.get("/api/canvas/courses").json()["courses"]
+    request = {"basis": courses[0]["create_basis"]}
+    route = "/api/canvas/courses/1234"
+
+    assert http.post(route, json=request, headers={"X-Syllva-CSRF": "wrong"}).status_code == 403
+    assert http.post(route, json={**request, "name": "caller-supplied"}).status_code == 400
+    assert http.post("/api/canvas/courses/5678", json=request).json() == {"error": "COURSE_SELECTION_CHANGED"}
+    assert db.connection.execute("SELECT count(*) FROM courses").fetchone()[0] == 0
+
+    def link_failure(*args):
+        raise CanvasCheckError("PROVIDER_UNAVAILABLE")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CanvasCredentials, "_insert_link", link_failure)
+        assert http.post(route, json=request).json() == {"error": "PROVIDER_UNAVAILABLE"}
+    assert db.connection.execute("SELECT count(*) FROM courses").fetchone()[0] == 0
+
+    seen.append(http.post(route, json=request))
+    assert seen[-1].status_code == 200
+    key = seen[-1].json()["course_key"]
+    assert db.connection.execute("SELECT course_key, name, semester FROM courses").fetchone()[:] == (key, "Networks", "2026-2")
+    assert db.connection.execute("SELECT canvas_course_id, code FROM canvas_courses").fetchone()[:] == ("1234", "CS101")
+    seen.append(http.post(route, json=request))
+    assert seen[-1].json() == {"course_key": key}
+    assert db.connection.execute("SELECT count(*) FROM courses").fetchone()[0] == 1
+    assert db.connection.execute("SELECT count(*) FROM canvas_collections").fetchone()[0] == 0
+    assert http.post("/api/canvas/sync").status_code == 202
+    for _ in range(100):
+        status = http.get("/api/canvas/status").json()
+        if not status["running"]:
+            break
+        time.sleep(.01)
+    assert [(c["canvas_course_id"], c["last"]["status"]) for c in status["courses"]] == [("1234", "COMPLETE")]
+    assert [(a["activity_id"], a["canvas_linked"]) for a in http.get("/api/activities").json()["activities"]] == [
+        (f"{key}-A01", True),
+    ]
+
+    assert http.put(route, json={"course_key": None}).status_code == 200
+    assert http.post(route, json=request).json() == {"error": "LOCAL_COURSE_EXISTS"}
+    assert http.put(route, json={"course_key": key}).status_code == 200
+    assert db.connection.execute("SELECT count(*) FROM courses").fetchone()[0] == 1
+    _no_token_anywhere(seen, db, logs)
+
+
+def test_create_canvas_course_refuses_stale_selection(ui, monkeypatch) -> None:
+    http, _, client, db, _ = ui
+    assert http.put("/api/settings/canvas/token", json={"origin": ORIGIN, "token": TOKEN}).status_code == 200
+    request = {"basis": http.get("/api/canvas/courses").json()["courses"][0]["create_basis"]}
+    path = "/api/canvas/courses/1234"
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "reread", lambda *args: [{**COURSES[0], "name": "Changed"}])
+        assert http.post(path, json=request).json() == {"error": "COURSE_SELECTION_CHANGED"}
+
+    # A replaced connection during the provider read must not commit the old choice.
+    original = client.reread
+
+    def reread_then_reconnect(*args):
+        found = original(*args)
+        assert http.delete("/api/settings/canvas").status_code == 200
+        assert http.put("/api/settings/canvas/token", json={"origin": ORIGIN, "token": TOKEN}).status_code == 200
+        return found
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "reread", reread_then_reconnect)
+        assert http.post(path, json=request).json() == {"error": "CONNECTION_CHANGED"}
+    assert http.post(path, json=request).json() == {"error": "COURSE_SELECTION_CHANGED"}
+    assert db.connection.execute("SELECT count(*) FROM courses").fetchone()[0] == 1
+    assert db.connection.execute("SELECT count(*) FROM canvas_courses").fetchone()[0] == 0
+
+
+def test_canvas_course_clicks_in_real_script() -> None:
+    import shutil
+    import subprocess
+
+    root = Path(__file__).resolve().parents[3]
+    harness = root / "tests/ui/canvas_course_harness.cjs"
+    if not shutil.which("node") or not (harness.parent / "node_modules/jsdom").is_dir():
+        pytest.skip("Node.js and the UI test dependencies are required")
+    subprocess.run(["node", str(harness), str(root / "src/syllva/ui/static")], check=True, timeout=10)

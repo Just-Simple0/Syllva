@@ -841,29 +841,63 @@ async function loadCanvas() {
   }
 }
 
+function renderCanvasCourse(course) {
+  const entry = el("li");
+  entry.appendChild(el("span", course.name + " · " + course.code + " · " + course.term_name));
+  if (!course.linked_course_key && course.create_basis) {
+    const create = el("button", "로컬 과목 만들고 연결", { type: "button" });
+    create.addEventListener("click", async () => {
+      create.disabled = true;
+      try {
+        const result = await api("POST", "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id),
+          { basis: course.create_basis });
+        if (!entry.isConnected) return;
+        if (!result.ok) {
+          const hints = {
+            COURSE_SELECTION_CHANGED: "과목 정보나 학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
+            CONNECTION_CHANGED: "학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
+            LOCAL_COURSE_EXISTS: "이미 만든 로컬 과목이 있습니다. 기존 과목 키로 연결하세요.",
+          };
+          show(hints[result.data.error] || "로컬 과목을 연결할 수 없습니다: " + result.data.error);
+          return;
+        }
+        course.linked_course_key = result.data.course_key;
+        entry.replaceWith(renderCanvasCourse(course));
+        show("과목을 연결했습니다. 지금 동기화를 눌러 첫 수집을 시작하세요.");
+        await loadActivities();
+      } catch {
+        if (entry.isConnected) show("연결 상태를 확인하지 못했습니다. Canvas 과목을 다시 불러오세요.");
+      } finally {
+        create.disabled = false;
+      }
+    });
+    entry.appendChild(create);
+  }
+  const form = el("form");
+  const key = el("input", null, { type: "text", placeholder: "기존 로컬 과목 키" });
+  key.value = course.linked_course_key || "";
+  form.appendChild(key);
+  form.appendChild(el("button", course.linked_course_key ? "연결 변경" : "연결", { type: "submit" }));
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const value = key.value.trim();
+    const result = await api("PUT", "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id),
+      { course_key: value === "" ? null : value });
+    show(result.ok ? (value === "" ? "연결을 해제했습니다." : "과목을 연결했습니다.") : "연결할 수 없습니다: " + result.data.error);
+    if (result.ok) await loadActivities();
+  });
+  entry.appendChild(form);
+  return entry;
+}
+
 function renderCanvasCourses(courses) {
   const list = document.getElementById("canvas-courses");
   clear(list);
   for (const course of courses) {
-    const entry = el("li");
-    entry.appendChild(el("span", course.name + " · " + course.code + " · " + course.term_name));
-    const form = el("form");
-    const key = el("input", null, { type: "text", placeholder: "과목 키" });
-    key.value = course.linked_course_key || "";
-    form.appendChild(key);
-    form.appendChild(el("button", course.linked_course_key ? "연결 변경" : "연결", { type: "submit" }));
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const value = key.value.trim();
-      const result = await api("PUT", "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id),
-        { course_key: value === "" ? null : value });
-      show(result.ok ? (value === "" ? "연결을 해제했습니다." : "과목을 연결했습니다.") : "연결할 수 없습니다: " + result.data.error);
-      if (result.ok) await loadActivities();
-    });
-    entry.appendChild(form);
-    list.appendChild(entry);
+    list.appendChild(renderCanvasCourse(course));
   }
 }
+
 
 const SUBMISSION_LABELS = { NOT_SUBMITTED: "제출 안 함", SUBMITTED: "제출함", LATE_SUBMITTED: "늦게 제출함", EXCUSED: "제출 면제" };
 

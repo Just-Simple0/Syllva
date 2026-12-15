@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from starlette.concurrency import run_in_threadpool
@@ -48,6 +50,13 @@ async def _object(request: Request, keys: set[str]) -> dict[str, Any] | None:
     return value if isinstance(value, dict) and set(value) == keys else None
 
 
+def _selection_basis(profile: str, generation: str, course: Mapping[str, str]) -> str:
+    """Bind the explicit click to the connection and course the user saw."""
+    fields = ("course_id", "name", "code", "term_id", "term_name", "term_starts_on", "term_ends_on")
+    values = [profile, generation, *(course.get(field) for field in fields)]
+    return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
 class Sync(Protocol):
     def start(self) -> bool: ...
 
@@ -84,6 +93,8 @@ class CanvasApi:
             Route("/api/settings/canvas/file-hosts", guarded(self.file_hosts, mutate=True), methods=["PUT"]),
             Route("/api/canvas/courses", guarded(self.courses, mutate=False), methods=["GET"]),
             Route("/api/canvas/courses/{canvas_course_id}", guarded(self.link, mutate=True), methods=["PUT"]),
+            Route("/api/canvas/courses/{canvas_course_id}", guarded(self.create_course, mutate=True),
+                  methods=["POST"]),
             Route("/api/canvas/sync", guarded(self.start_sync, mutate=True), methods=["POST"]),
             Route("/api/canvas/status", guarded(self.sync_status, mutate=False), methods=["GET"]),
             Route("/api/activities", guarded(self.activities, mutate=False), methods=["GET"]),
@@ -119,7 +130,7 @@ class CanvasApi:
         linked = {c["canvas_course_id"]: c["course_key"] for c in status.get("courses", [])}
         return {"courses": [
             {"canvas_course_id": c["course_id"], "name": c["name"], "code": c["code"], "term_name": c["term_name"],
-             "linked_course_key": linked.get(c["course_id"])}
+             "linked_course_key": linked.get(c["course_id"]), "create_basis": _selection_basis(profile, generation, c)}
             for c in found.get("courses", [])
         ]}
 
@@ -145,6 +156,29 @@ class CanvasApi:
                 meta, expected = found[0], (profile, generation)
             self.credentials.link_course(canvas_course_id, course_key, meta, expected=expected)
             return self.credentials.status()
+
+        return JSONResponse(await run_in_threadpool(work))
+
+
+    async def create_course(self, request: Request) -> Response:
+        canvas_course_id = request.path_params["canvas_course_id"]
+        body = await _object(request, {"basis"})
+        if (body is None or not isinstance(body["basis"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", body["basis"])
+                or not re.fullmatch(r"[0-9]{1,64}", canvas_course_id)):
+            return _error(400, "BAD_REQUEST")
+        basis = body["basis"]
+
+        def work() -> dict[str, str]:
+            origin, profile, generation, token = self.credentials.read_connection()
+            found = self.client.reread(origin, token.reveal_token(), [canvas_course_id])
+            if len(found) != 1 or found[0].get("course_id") != canvas_course_id:
+                raise CredentialError("COURSE_UNKNOWN")
+            meta = found[0]
+            if _selection_basis(profile, generation, meta) != basis:
+                raise CredentialError("COURSE_SELECTION_CHANGED")
+            key = self.credentials.create_linked_course(canvas_course_id, meta, expected=(profile, generation))
+            return {"course_key": key}
 
         return JSONResponse(await run_in_threadpool(work))
 

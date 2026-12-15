@@ -5,7 +5,7 @@
 The old standalone KNU LMS scheduler, probe and enrollment scripts are retired. The v2 Core does not read their manifests or YAML, and this change does not remove any saved local files or keychain entries.
 
 1. Open Canvas settings in the desktop app. Enter the institution's Canvas origin and use only the token for the account you own and intend to connect. Do not share the token in the repository, a prompt, or a support message.
-2. From the app, discover courses and link each intended Canvas course to its matching local course.
+2. Choose **Load Canvas courses**. For each course you want, use **Create and link local course** on a fresh install, or enter the key of an existing local course and link it. Creating the link does not start a sync.
 3. Start a sync and check its per-course result before relying on the recap. The first complete sync establishes a baseline; failed or incomplete checks do not change it.
 4. Check the archive totals for supported Canvas attachments. Unchecked, restricted and failed files are not confirmed backups. Keep or upload important originals independently when the report is incomplete.
 
