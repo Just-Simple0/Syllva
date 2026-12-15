@@ -388,6 +388,7 @@ class CanvasCredentials:
             local_id = self._writer.insert(Owner.CATALOG, Actor.UI_USER, "courses", {
                 "course_key": key,
                 "name": meta["name"][:200].strip() or f"Canvas {canvas_course_id}",
+                "infer_display_name": 0,
                 "code": key,  # stable local activity-ID namespace; keep Canvas code on the link
                 "semester": meta["term_name"][:64].strip() or "Canvas",
                 "created_at": self._now(),

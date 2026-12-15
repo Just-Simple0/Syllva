@@ -1218,7 +1218,10 @@ async function requestCanvasSync(interactive) {
       const allUnconfirmed = snapshot && (snapshot.error || (courses.length && courses.every(
         (course) => ["FAILED", "INCOMPLETE"].includes(course.last?.status)
       )));
-      if (!allUnconfirmed) {
+      // An Inbox-only run may fail even with no collection-eligible courses.
+      // Do not rerun a successful course just because its independent Inbox scan failed.
+      const inboxOnlyIncomplete = !courses.length && snapshot?.inbox?.state === "INCOMPLETE";
+      if (!allUnconfirmed && !inboxOnlyIncomplete) {
         known = snapshot !== null && !snapshot.error;
         return;
       }

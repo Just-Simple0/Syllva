@@ -121,8 +121,10 @@ window.fetch = async (url, init) => {
       : reconnectScenario === "prior-mixed" ? ["FAILED", "COMPLETE"]
       : reconnectScenario === "prior-failed-with-fresh" ? ["FAILED", null]
       : reconnectScenario === "prior-incomplete-with-fresh" ? ["INCOMPLETE", null]
-      : reconnectScenario === "fresh-only" ? [null] : ["COMPLETE"];
-    body = { ...body, error: null, courses: results.map((status, index) => ({
+      : ["fresh-only", "fresh-inbox-incomplete"].includes(reconnectScenario) ? [null] : ["COMPLETE"];
+    const incompleteInbox = ["fresh-inbox-incomplete", "complete-inbox-incomplete"].includes(reconnectScenario);
+    body = { ...body, error: null, ...(incompleteInbox ? { inbox: { state: "INCOMPLETE" } } : {}),
+      courses: results.map((status, index) => ({
       ...body.courses[index], auto_eligible: status !== null, last: status ? { status } : null,
     })) };
   }

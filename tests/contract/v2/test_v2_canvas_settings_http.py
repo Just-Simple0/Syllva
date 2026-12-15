@@ -23,6 +23,8 @@ from syllva.canvas.credential import CanvasCredentials
 from syllva.canvas.http import CanvasCheckError, CanvasResponse
 from syllva.canvas.sync import CanvasSync
 from syllva.core import logging as core_logging
+from syllva.intake.v2 import LocalIntake
+from syllva.library.blobs import BlobStore
 from syllva.state.v2.database import Database
 from syllva.ui.canvas import CanvasApi
 from syllva.ui.http import create_app
@@ -280,3 +282,32 @@ def test_canvas_course_clicks_in_real_script() -> None:
     if not shutil.which("node") or not (harness.parent / "node_modules/jsdom").is_dir():
         pytest.skip("Node.js and the UI test dependencies are required")
     subprocess.run(["node", str(harness), str(root / "src/syllva/ui/static")], check=True, timeout=10)
+
+
+
+def test_canvas_display_name_does_not_become_an_implicit_upload_alias(ui) -> None:
+    http, _, _, db, _ = ui
+    db.connection.execute("UPDATE courses SET name='Networks' WHERE course_key='NET'")
+    intake = LocalIntake(db.writer(), BlobStore(db.layout.blobs_dir, db.layout.tmp_dir))
+    resolver = intake._alias_index
+    assert resolver().resolve("Networks") == "NET"
+
+    assert http.put("/api/settings/canvas/token", json={"origin": ORIGIN, "token": TOKEN}).status_code == 200
+    selected = http.get("/api/canvas/courses").json()["courses"]
+    names = ["Networks", "Algorithms"]
+    keys = []
+    for choice, name in zip(selected, names, strict=True):
+        path = "/api/canvas/courses/" + choice["canvas_course_id"]
+        created = http.post(path, json={"basis": choice["create_basis"]})
+        assert created.status_code == 200
+        key = created.json()["course_key"]
+        keys.append(key)
+        assert db.connection.execute("SELECT name, infer_display_name FROM courses WHERE course_key=?", (key,)).fetchone()[:] == (name, 0)
+        assert resolver().resolve(key) == key
+
+    assert resolver().resolve("Networks") == "NET"  # duplicate display name must not disable existing route
+    assert resolver().resolve("Algorithms") is None  # unique display name is not a new route either
+    assert http.delete("/api/settings/canvas").status_code == 200
+    assert resolver().resolve("Networks") == "NET"
+    assert resolver().resolve("Algorithms") is None
+    assert all(resolver().resolve(key) == key for key in keys)

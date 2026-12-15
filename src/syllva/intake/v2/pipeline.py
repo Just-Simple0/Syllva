@@ -774,10 +774,11 @@ class LocalIntake:
 
     def _alias_index(self) -> CourseAliasIndex:
         entries: dict[str, set[str]] = {}
-        for row in self.writer.query("SELECT id, course_key, name, code FROM courses"):
-            entries.setdefault(str(row["course_key"]), set()).update(
-                str(v) for v in (row["course_key"], row["name"], row["code"]) if v
-            )
+        for row in self.writer.query("SELECT course_key, name, code, infer_display_name FROM courses"):
+            aliases = entries.setdefault(str(row["course_key"]), set())
+            aliases.update(str(v) for v in (row["course_key"], row["code"]) if v)
+            if row["infer_display_name"] and row["name"]:
+                aliases.add(str(row["name"]))
         for row in self.writer.query("SELECT c.course_key, a.alias_nfc FROM course_aliases a JOIN courses c ON c.id = a.course_id"):
             entries.setdefault(str(row["course_key"]), set()).add(str(row["alias_nfc"]))
         return CourseAliasIndex.build(entries.items())

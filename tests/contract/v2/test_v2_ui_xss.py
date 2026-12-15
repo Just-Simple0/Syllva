@@ -94,6 +94,7 @@ def test_pdf_archive_changes_are_distinct_from_lms_metadata_and_inert() -> None:
 @pytest.mark.parametrize(("scenario", "count"), [
     ("prior-complete", 1), ("prior-failed", 2), ("prior-mixed", 1),
     ("prior-failed-with-fresh", 2), ("prior-incomplete-with-fresh", 2), ("fresh-only", 1),
+    ("fresh-inbox-incomplete", 2), ("complete-inbox-incomplete", 1),
 ])
 def test_reconnect_retries_only_if_all_eligible_courses_failed(scenario: str, count: int) -> None:
     result = _run(scenario)
