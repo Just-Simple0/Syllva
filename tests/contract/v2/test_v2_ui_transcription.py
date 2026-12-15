@@ -366,3 +366,11 @@ def test_windows_model_path_shape(selected, valid):
     from syllva.core.transcription_models import _windows_folder
 
     assert _windows_folder(selected) is valid
+
+
+def test_runtime_metadata_in_a_default_bundle_is_not_a_transcription_runtime(v2_db, monkeypatch):
+    from syllva.core import transcription_models as stt
+
+    monkeypatch.setattr(stt, "version", lambda _: "1.2.1")
+    monkeypatch.setattr(stt, "find_spec", lambda _: None)
+    assert stt.TranscriptionModels(v2_db.layout.root, env_model=None).snapshot() == (None, "RUNTIME_UNAVAILABLE")

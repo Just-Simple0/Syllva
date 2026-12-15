@@ -10,6 +10,7 @@ import tempfile
 import threading
 from contextlib import AbstractContextManager
 from importlib.metadata import PackageNotFoundError, version
+from importlib.util import find_spec
 from pathlib import Path, PureWindowsPath
 
 from syllva.stt_local import Engine, LocalWhisper, TranscriptionRefused, check_model_files
@@ -23,8 +24,13 @@ MAX_PREFERENCE_BYTES = 32 * 1024
 
 def _available() -> bool:
     try:
-        return version("faster-whisper") == "1.2.1"
-    except (OSError, PackageNotFoundError):
+        # PyInstaller can copy dist-info for an excluded module when tracing a
+        # metadata lookup. Confirm the importable runtime, not metadata alone.
+        return version("faster-whisper") == "1.2.1" and all(
+            find_spec(name) is not None
+            for name in ("faster_whisper", "av", "ctranslate2", "numpy", "onnxruntime", "tokenizers")
+        )
+    except (OSError, ImportError, ValueError, PackageNotFoundError):
         return False
 
 

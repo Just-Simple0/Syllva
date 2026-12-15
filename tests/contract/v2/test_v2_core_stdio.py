@@ -303,13 +303,11 @@ def test_session_end_from_the_shell_ends_that_windows_session(sim: ShellSim) -> 
 
 def test_native_local_speech_model_path_is_private_and_persisted(tmp_path: Path) -> None:
     """Real Core stdio/relay/HTTP entry, no installed model or external traffic."""
-    import importlib.metadata
     import os
 
-    try:
-        runtime = importlib.metadata.version("faster-whisper") == "1.2.1"
-    except importlib.metadata.PackageNotFoundError:
-        runtime = False
+    from syllva.core.transcription_models import _available
+
+    runtime = _available()
     data = tmp_path / "data"
     selected = tmp_path / "합성 모델"
     selected.mkdir()
