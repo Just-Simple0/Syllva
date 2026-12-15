@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from syllva.cli.main import main
+from syllva.core import transcription_selfcheck
 from syllva.core.selfcheck import PDF_TEXT, _tiny_pdf, self_check
 
 pytestmark = pytest.mark.unit
@@ -58,3 +59,14 @@ def test_the_bundle_entry_accepts_the_shell_arguments(monkeypatch: pytest.Monkey
     monkeypatch.setattr(module, "main", lambda args: seen.append(args) or 0)
     assert module.run(["core", "--stdio"]) == 0 and module.run(["--self-check"]) == 0
     assert seen == [["core", "--stdio"], ["core", "--self-check"]]
+
+
+def test_transcription_diagnostic_redacts_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail() -> None:
+        raise RuntimeError("local speech asset path")
+
+    monkeypatch.setattr(transcription_selfcheck, "_check", fail)
+    assert _entry().run(["--self-check-transcription"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "detail": "RuntimeError"}
