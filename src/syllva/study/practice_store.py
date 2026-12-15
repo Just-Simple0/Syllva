@@ -34,6 +34,10 @@ MAX_LOCATORS = 120
 MAX_MOCK_QUESTIONS = 10
 LOCATOR_ORDER = ('material_id', 'unit', 'start', 'end', 'part')
 EXCERPT_LIMIT = 4_000
+# ECMAScript String.trim whitespace/line terminators; form submissions use JS trim.
+_FORM_TRIM = "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680" + "".join(
+    chr(code) for code in range(0x2000, 0x200B)
+) + "\u2028\u2029\u202f\u205f\u3000\ufeff"
 
 
 def _stamp() -> str:
@@ -223,11 +227,16 @@ class PracticeStore:
                     raw = json.loads(draft, object_pairs_hook=unique)
                     if not isinstance(raw, dict) or set(raw) != {"question", "choices", "correct_choice", "explanation"}:
                         raise ValueError
-                    submitted = {**raw, "locator": selected}
-                    _author(current, submitted)
-                    if any(not choice.strip() or "\n" in choice or "\r" in choice
-                           for choice in submitted["choices"]):
+                    choices = raw["choices"]
+                    if not isinstance(choices, list) or any(
+                        not isinstance(choice, str) or "\n" in choice or "\r" in choice
+                        for choice in choices
+                    ):
                         raise ValueError
+                    # Trim without filtering: a missing entry would change the correct answer index.
+                    submitted = {**raw, "choices": [choice.strip(_FORM_TRIM) for choice in choices],
+                                 "locator": selected}
+                    _author(current, submitted)
                     json.dumps(submitted, ensure_ascii=False).encode("utf-8")
                 except (ValueError, RecursionError):
                     raise PracticeRefused("invalid question draft") from None

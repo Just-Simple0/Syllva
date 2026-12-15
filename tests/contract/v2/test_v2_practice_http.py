@@ -81,6 +81,12 @@ def test_local_attempt_has_no_spoilers_and_survives_stale_scope(study, v2_db, mo
     assert main.post(draft_context, json={**preview_request, "basis": "incorrect"}).status_code == 409
     assert main.post(draft_context, json={**preview_request, "draft": '{"question":0,"question":1}'}).status_code == 409
     assert main.post(draft_context, json=preview_request).json()["draft"] == {**ai, "locator": selected}
+    for bad in (["A", "\ufeff", "B"], ["A", "\ufeffA", "B"]):
+        invalid = {**ai, "choices": bad}
+        assert main.post(draft_context, json={**preview_request, "draft": json.dumps(invalid)}).status_code == 409
+    normalized = {**ai, "choices": [" \ufeffA ", "B"]}
+    verified = main.post(draft_context, json={**preview_request, "draft": json.dumps(normalized)}).json()["draft"]
+    assert verified == {**ai, "locator": selected}
     assert main.post(path + "/author", json={**ai, **request, "draft_basis": "incorrect"}).status_code == 409
     assert v2_db.connection.total_changes == before_draft
     question = {"revision": revision, "question": "Where does the explanation begin?", "choices": ["A", "B"],
@@ -219,7 +225,7 @@ def test_local_attempt_has_no_spoilers_and_survives_stale_scope(study, v2_db, mo
     assert {x["outcome"] for x in latest["attempts"]} == {"WRONG", "UNANSWERED"}
 
 
-@pytest.mark.parametrize("scenario", ["acknowledged", "lose-draft-response", "mock"])
+@pytest.mark.parametrize("scenario", ["acknowledged", "lose-draft-response", "revision-change", "mock"])
 def test_practice_desktop_flow_omits_answers_and_fences_delayed_feedback(scenario: str) -> None:
     import os
     import shutil

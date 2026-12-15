@@ -1371,6 +1371,7 @@ function bindPractice() {
     } else {
       author.reset();
       stagedQuestions = [];
+      appliedBasis = null;
     }
     renderStagedQuestions();
     clear(history);
@@ -1446,7 +1447,7 @@ function bindPractice() {
         id: attemptId, answers: new Map(Array.from(choices.querySelectorAll("input:checked"), (input) => [input.name, input.value])),
       },
       authoring: author.hidden ? null : {
-        fields: authorFields.map((key) => get(key).value), staged: stagedQuestions.slice(),
+        fields: authorFields.map((key) => get(key).value), staged: stagedQuestions.slice(), basis: appliedBasis,
         locator: locator.value === "" ? null : snapshot.locators[Number(locator.value)],
       },
     };
@@ -1463,6 +1464,7 @@ function bindPractice() {
     }
     if (saved.authoring && !author.hidden) {
       stagedQuestions = saved.authoring.staged;
+      appliedBasis = saved.authoring.basis;
       renderStagedQuestions();
       for (const [i, field] of authorFields.entries()) get(field).value = saved.authoring.fields[i];
       const selected = saved.authoring.locator;
@@ -1486,6 +1488,8 @@ function bindPractice() {
     if (!noteSourceMutations && previousSourceEpoch === sourceEpoch) sourceUncertain = false;
     const next = result.data;
     if (!next.current || snapshot?.revision !== next.revision) {
+      author.reset();
+      appliedBasis = null;
       stagedQuestions = [];
       clearAttempt();
       clearFeedback();
@@ -1521,8 +1525,8 @@ function bindPractice() {
     const expected = ++turn;
     if (exam.value !== activeExam) {
       retainedInput = null;
-      appliedBasis = null;
     }
+    appliedBasis = null;
     activeExam = exam.value;
     busy = false;
     snapshot = null;
@@ -1601,13 +1605,21 @@ function bindPractice() {
   });
   exam.addEventListener("change", selectExam);
 
+  function normalizeChoices(raw, keepPositions) {
+    if (!Array.isArray(raw) || raw.some((s) => typeof s !== "string" || /[\r\n]/.test(s))) return null;
+    const trimmed = raw.map((s) => s.trim());
+    const result = keepPositions ? trimmed : trimmed.filter(Boolean);
+    if (result.length < 2 || result.length > 8
+      || result.some((s) => !s || Array.from(s).length > 500) || new Set(result).size !== result.length) return null;
+    return result;
+  }
+
   function authorQuestion() {
-    const options = get("options").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const options = normalizeChoices(get("options").value.split(/\r?\n/), appliedBasis !== null);
     const correct = get("correct").valueAsNumber - 1;
     const selected = locator.value === "" ? null : snapshot.locators[Number(locator.value)];
     const question = get("question").value.trim(), explanation = get("explanation").value.trim();
-    if (!question || !explanation || options.length < 2 || options.length > 8
-      || options.some((s) => Array.from(s).length > 500) || new Set(options).size !== options.length
+    if (!question || !explanation || !options
       || !Number.isInteger(correct) || correct < 0 || correct >= options.length || !selected) {
       show("문제, 서로 다른 보기 2~8개, 정답 번호, 해설, 근거 구간을 확인하세요.");
       return null;
@@ -1670,7 +1682,14 @@ function bindPractice() {
         show("초안 형식 또는 현재 확정 범위를 확인하세요.");
         return;
       }
-      const draft = response.data.draft;
+      const returned = response.data.draft;
+      const normalized = normalizeChoices(returned?.choices, true);
+      if (!normalized || !Number.isInteger(returned.correct_choice)
+        || returned.correct_choice < 0 || returned.correct_choice >= normalized.length) {
+        show("빈 보기, 중복 보기 또는 정답 번호를 확인하세요.");
+        return;
+      }
+      const draft = { ...returned, choices: normalized };
       if (!apply) {
         get("draft-result").textContent = JSON.stringify(draft, null, 2);
         get("draft-result").hidden = false;

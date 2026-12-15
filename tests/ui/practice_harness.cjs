@@ -5,6 +5,7 @@ const path = require("node:path");
 const { JSDOM } = require("jsdom");
 
 const staticDir = process.argv[2];
+const revisionChange = process.argv[3] === "revision-change";
 const loseDraftResponse = process.argv[3] === "lose-draft-response";
 const dom = new JSDOM(fs.readFileSync(path.join(staticDir, "index.html"), "utf8"), {
   url: "http://syllva.localhost/#bootstrap", runScripts: "outside-only",
@@ -74,7 +75,7 @@ w.fetch = async (url, init) => {
       failSummary = false;
       return response({}, 502);
     }
-    return response({ current: !stale, revision: stale ? null : 2, authored: !stale && authored, pending,
+    return response({ current: !stale, revision: stale ? null : examRevision, authored: !stale && authored, pending,
       locators: [loc], locators_truncated: true, attempts: history, attempts_truncated: true });
   }
   if (route === "GET " + archived) return response({
@@ -92,8 +93,8 @@ w.fetch = async (url, init) => {
     return response({revision: 2, locator: loc, source_version: 1, excerpt: secret, basis: "example"});
   }
   if (route === "POST " + active + "/author") {
-    assert.deepEqual(body, { revision: 2, question: "Which?", choices: [longChoice, "Second"],
-      correct_choice: 1, explanation: secret, locator: loc, draft_basis: "example" });
+    assert.deepEqual(body, { revision: revisionChange ? 3 : 2, question: "Which?", choices: [longChoice, "Second"],
+      correct_choice: 1, explanation: secret, locator: loc, ...(revisionChange ? {} : {draft_basis: "example"}) });
     authored = true;
     failSummary = true;
     return response({});
@@ -177,7 +178,13 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.ok(get("draft-prompt").value.includes(JSON.stringify(secret)));
     assert.equal(get("draft-preview").querySelector("img"), null);
     assert.equal(authored, false);
-    get("draft-return").value = JSON.stringify({question: "Draft?", choices: ["A", "B"],
+    for (const bad of [["A", "\ufeff", "B"], ["A", "\ufeffA", "B"]]) {
+      get("draft-return").value = JSON.stringify({question: "Draft?", choices: bad, correct_choice: 1, explanation: secret});
+      get("draft-review").click();
+      await tick();
+      assert.equal(get("draft-use").hidden, true, "empty and duplicate normalized choices are refused");
+    }
+    get("draft-return").value = JSON.stringify({question: "Draft?", choices: [" \ufeffA ", "B"],
       correct_choice: 1, explanation: secret});
     get("draft-review").click();
     await tick();
@@ -189,6 +196,8 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     get("draft-use").click();
     await tick();
     assert.equal(get("question").value, "Draft?");
+    assert.equal(get("options").value, "A\nB");
+    assert.equal(get("correct").value, "2");
     assert.equal(authored, false, "fill does not publish");
     get("question").value = "Which?";
     get("options").value = longChoice + "\nSecond";
@@ -246,6 +255,22 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(get("explanation").value, secret);
     assert.equal(get("locator").value, "0");
     assert.equal(examRevision, 2);
+    if (revisionChange) {
+      examRevision = 3;
+      get("load").click();
+      await tick();
+      assert.equal(get("question").value, "");
+      assert.equal(get("options").value, "");
+      get("question").value = "Which?";
+      get("options").value = longChoice + "\nSecond";
+      get("correct").value = "2";
+      get("explanation").value = secret;
+      get("locator").value = "0";
+      submit("author");
+      await tick();
+      assert.equal(authored, true, "new revision manual authoring must not send the old draft basis");
+      return;
+    }
     submit("author");
     await tick();
     assert.match(get("status").textContent, /문제를 저장했습니다.*새로 고치지 못했습니다/);
