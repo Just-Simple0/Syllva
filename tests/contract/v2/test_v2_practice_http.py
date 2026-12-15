@@ -87,6 +87,28 @@ def test_local_attempt_has_no_spoilers_and_survives_stale_scope(study, v2_db, mo
     normalized = {**ai, "choices": [" \ufeffA ", "B"]}
     verified = main.post(draft_context, json={**preview_request, "draft": json.dumps(normalized)}).json()["draft"]
     assert verified == {**ai, "locator": selected}
+
+    def compact(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    large = {**ai, "question": "Q" + "\t" * 1998 + "Q", "explanation": "E" + "\t" * 2998 + "E",
+             "choices": ["A" + "x" * 498 + "A", "B" + "x" * 498 + "B", "C" + "x" * 498 + "C"]}
+    to_limit = 12_000 - len(compact({**large, "locator": selected}))
+    assert 0 < to_limit < 498
+    for extra, expected in ((0, 200), (1, 409)):
+        tabs = to_limit + extra
+        last_choice = "C" + "\t" * tabs + "x" * (498 - tabs) + "C"
+        sized = {**large, "choices": [*large["choices"][:2], last_choice]}
+        raw = compact(sized)
+        assert len(raw.encode("utf-8")) <= 12_000  # The paste itself is admissible in both cases.
+        assert len(compact({**sized, "locator": selected})) == 12_000 + extra
+        result = main.post(draft_context, json={**preview_request, "draft": raw})
+        assert result.status_code == expected
+        if expected == 200:
+            assert result.json()["draft"] == {**sized, "locator": selected}
+        else:
+            assert result.json() == {"error": "PRACTICE_REFUSED"}
+            assert main.post(path + "/author", json={**sized, **request, "draft_basis": basis}).status_code == 409
     assert main.post(path + "/author", json={**ai, **request, "draft_basis": "incorrect"}).status_code == 409
     assert v2_db.connection.total_changes == before_draft
     question = {"revision": revision, "question": "Where does the explanation begin?", "choices": ["A", "B"],

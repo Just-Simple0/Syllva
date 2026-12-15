@@ -109,6 +109,18 @@ def _author(current: CurrentScope, supplied: Any) -> Practice:
     return Practice.author(current, tuple(_parse_question(q, allowed, i) for i, q in enumerate(questions, 1)))
 
 
+def _encode_authored_questions(supplied: Any) -> str:
+    """Validate the exact compact representation stored in practice_sets."""
+    encoded = json.dumps(supplied, ensure_ascii=False, separators=(",", ":"))
+    try:
+        encoded.encode("utf-8", errors="strict")
+    except UnicodeEncodeError:
+        raise PracticeRefused("authored question contains invalid text") from None
+    if len(encoded) > 12_000:
+        raise PracticeRefused("authored question exceeds storage limits")
+    return encoded
+
+
 class PracticeStore:
     def __init__(self, writer: StateWriter, exam_drafts: ExamDrafts):
         self.writer = writer
@@ -237,7 +249,7 @@ class PracticeStore:
                     submitted = {**raw, "choices": [choice.strip(_FORM_TRIM) for choice in choices],
                                  "locator": selected}
                     _author(current, submitted)
-                    json.dumps(submitted, ensure_ascii=False).encode("utf-8")
+                    _encode_authored_questions(submitted)
                 except (ValueError, RecursionError):
                     raise PracticeRefused("invalid question draft") from None
                 result["draft"] = submitted
@@ -270,13 +282,7 @@ class PracticeStore:
                     raise PracticeRefused("drafting source changed")
             if self._set(current) is not None:
                 raise PracticeRefused("this exam revision already has a question")
-            encoded = json.dumps(supplied, ensure_ascii=False, separators=(",", ":"))
-            try:
-                encoded.encode("utf-8", errors="strict")
-            except UnicodeEncodeError:
-                raise PracticeRefused("authored question contains invalid text") from None
-            if len(encoded) > 12_000:
-                raise PracticeRefused("authored question exceeds storage limits")
+            encoded = _encode_authored_questions(supplied)
             self._fence_write(fence, session, session_lease)
             self.writer.insert(Owner.CATALOG, Actor.UI_USER, "practice_sets", {
                 "draft_id": current.proof.draft_id, "gate_id": current.proof.gate_id,
