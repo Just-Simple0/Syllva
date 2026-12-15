@@ -24,6 +24,7 @@ MAX_SECONDS = 120 * 60
 # Separate compressed-input and decoded-time ceilings. Keep below the native relay cap.
 MAX_AUDIO_BYTES = 200 * 1024 * 1024
 WINDOW_SECONDS = 5 * 60
+_WHISPER_TAIL_FRAMES = 3 * (RATE // 50)
 MAX_MODEL_BYTES = 512 * 1024 * 1024
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 MAX_SEGMENTS = 20_000
@@ -411,16 +412,34 @@ class LocalWhisper:
                 waveform /= 32768
                 output, _ = model.transcribe(waveform, language=language if language != "auto" else None,
                                              beam_size=3, vad_filter=True, condition_on_previous_text=False)
-                offset, seconds = start / RATE, (stop - start) / RATE
-                for segment in output:
+                offset = start / RATE
+                remaining = iter(output)
+                for segment in remaining:
                     if active is not None and not active():
                         raise TranscriptionRefused("STT_SESSION_ENDED")
-                    _check_times(segment.start, segment.end, seconds)
-                    yield Segment(offset + segment.start, offset + segment.end, segment.text)
+                    end = _whisper_window_end(segment.start, segment.end, stop - start, remaining)
+                    yield Segment(offset + segment.start, offset + end, segment.text)
         except TranscriptionRefused:
             raise
         except Exception:  # noqa: BLE001 - backend diagnostics can contain text or local paths
             raise TranscriptionRefused("STT_ENGINE_FAILED") from None
+
+
+def _whisper_window_end(start: float, end: float, frames: int, remaining: Iterator[object]) -> float:
+    """Validate one pinned-provider interval before moving it to the recording clock."""
+    seconds = frames / RATE
+    # faster-whisper 1.2.1 may decode the last 20 ms timestamp token in
+    # padding, then restore VAD time to centiseconds. Allow only the first
+    # whole tick beyond the usual 50 ms guard (60 ms = 960 samples).
+    if type(end) in (int, float) and seconds + .05 < end <= (frames + _WHISPER_TAIL_FRAMES) / RATE:
+        exhausted = object()
+        if (type(start) not in (int, float) or not 0 <= start < seconds
+                or start != round(start, 2) or end != round(end, 2)
+                or next(remaining, exhausted) is not exhausted):
+            raise TranscriptionRefused("STT_TIMESTAMPS_INVALID")
+        end = seconds
+    _check_times(start, end, seconds)
+    return end
 
 
 def _check_times(start: float, end: float, seconds: float) -> None:

@@ -684,23 +684,30 @@ function bindAudio() {
     ENV_MODEL_INVALID: "환경 변수로 지정된 모델 폴더를 사용할 수 없습니다.",
     RUNTIME_UNAVAILABLE: "전사 구성 요소가 포함된 Core가 필요합니다. 기본 설치에서는 로컬 전사를 지원하지 않습니다.",
   };
-  async function readModel() {
+  async function readModel(reportFailure = false) {
     const read = ++modelRead;
-    const config = await api("GET", path);
-    if (read === modelRead && config.ok) {
-      form.hidden = !config.data.enabled;
-      max = config.data.max_bytes;
-      seconds = config.data.max_seconds;
-      get("model-status").textContent = modelText[config.data.model_state] || "";
+    const isCurrent = () => read === modelRead;
+    try {
+      const config = await api("GET", path);
+      if (reportFailure && !config.ok) throw new Error("model status unavailable");
+      if (isCurrent() && config.ok) {
+        form.hidden = !config.data.enabled;
+        max = config.data.max_bytes;
+        seconds = config.data.max_seconds;
+        get("model-status").textContent = modelText[config.data.model_state] || "";
+      }
+      return config;
+    } catch (error) {
+      // Job reconciliation still owns its own error recovery. A native model
+      // refresh may update only the latest model status, not the active job.
+      if (!reportFailure) throw error;
+      if (isCurrent()) get("model-status").textContent = "모델 설정의 현재 상태를 확인하지 못했습니다.";
     }
-    return config;
   }
   // The native menu can change the model while an upload, transcription or
   // unsaved draft exists. Update readiness without reconciling that job.
   window.addEventListener("syllva-transcription-model-changed", () => {
-    void readModel().catch(() => {
-      get("model-status").textContent = "모델 설정의 현재 상태를 확인하지 못했습니다.";
-    });
+    void readModel(true);
   });
   function audioError(code) {
     if (code === "AUDIO_TOO_LARGE" || code === "BODY_TOO_LARGE") {
