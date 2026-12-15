@@ -137,7 +137,7 @@ window.fetch = async (url, init) => {
       connection_generation: ["fresh-inbox-connection-changed", "successor-online"].includes(reconnectScenario) ? "d".repeat(32) : fixtureGeneration,
       ...(incompleteInbox ? { inbox: { state: "INCOMPLETE" } } : {}),
       courses: results.map((status, index) => ({
-      ...body.courses[index], auto_eligible: status !== null, last: status ? { status } : null,
+      ...body.courses[index], auto_eligible: status !== null, last: status ? { status, attempt_id: 40 + index } : null,
     })) };
   }
   return { ok: body !== undefined, status: body ? 200 : 404, json: async () => body || { error: "NOT_FOUND" } };

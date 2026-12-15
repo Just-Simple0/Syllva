@@ -103,11 +103,13 @@ def test_reconnect_retries_only_if_all_eligible_courses_failed(scenario: str, co
     endpoint = "/api/canvas/sync?automatic=1"
     actions = [{"url": endpoint, "body": None}]
     if count == 2:
-        body: dict[str, str | bool] = {
+        body: dict[str, str | bool | list[int]] = {
             "expected_generation": ("d" if scenario == "successor-online" else "c") * 32,
         }
         if scenario == "fresh-inbox-incomplete":
             body["inbox_only"] = True
+        elif scenario != "successor-online":
+            body["retry_attempt_ids"] = [40]
         actions.append({"url": endpoint, "body": body})
     assert result["syncActions"] == actions
 

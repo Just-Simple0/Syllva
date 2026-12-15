@@ -59,7 +59,8 @@ def _selection_basis(profile: str, generation: str, course: Mapping[str, str]) -
 
 class Sync(Protocol):
     def start(self, *, automatic: bool = False, expected_generation: str | None = None,
-              inbox_only: bool = False) -> bool: ...
+              inbox_only: bool = False, retry_attempt_ids: tuple[int, ...] | None = None,
+              retry_inbox: bool = False) -> bool: ...
 
     def status(self) -> dict[str, Any]: ...
 
@@ -196,18 +197,30 @@ class CanvasApi:
         if mode not in ([], [("automatic", "1")]):
             return _error(400, "BAD_REQUEST")
         generation: str | None = None
-        inbox_only = False
+        inbox_only = retry_inbox = False
+        retry_attempt_ids: tuple[int, ...] | None = None
         if await request.body():
-            body = await _object(request, {"expected_generation"})
-            if body is None:
-                body = await _object(request, {"expected_generation", "inbox_only"})
-                if body is None or body["inbox_only"] is not True:
-                    return _error(400, "BAD_REQUEST")
-                inbox_only = True
-            if (not mode or not isinstance(body["expected_generation"], str)
-                    or not re.fullmatch(r"[0-9a-f]{32}", body["expected_generation"])):
+            try:
+                body = await request.json()
+            except (ValueError, UnicodeDecodeError):
                 return _error(400, "BAD_REQUEST")
-            generation = body["expected_generation"]
+            if not mode or not isinstance(body, dict):
+                return _error(400, "BAD_REQUEST")
+            generation = body.pop("expected_generation", None)
+            if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+                return _error(400, "BAD_REQUEST")
+            if body == {"inbox_only": True} and body["inbox_only"] is True:
+                inbox_only = True
+            elif set(body) in ({"retry_attempt_ids"}, {"retry_attempt_ids", "retry_inbox"}):
+                ids = body["retry_attempt_ids"]
+                if (not isinstance(ids, list) or not 1 <= len(ids) <= 1000
+                        or any(type(item) is not int or not 0 < item < 2**53 for item in ids)
+                        or len(set(ids)) != len(ids) or body.get("retry_inbox", True) is not True):
+                    return _error(400, "BAD_REQUEST")
+                retry_attempt_ids = tuple(ids)
+                retry_inbox = "retry_inbox" in body
+            elif body:
+                return _error(400, "BAD_REQUEST")
         start = self.sync.start
         if mode:
             if generation is None:
@@ -216,7 +229,9 @@ class CanvasApi:
                 if not profiles:
                     return _error(409, "TOKEN_NOT_SET")
                 generation = str(profiles[0]["generation"])
-            started = await run_in_threadpool(start, automatic=True, expected_generation=generation, inbox_only=inbox_only)
+            started = await run_in_threadpool(start, automatic=True, expected_generation=generation,
+                                              inbox_only=inbox_only, retry_attempt_ids=retry_attempt_ids,
+                                              retry_inbox=retry_inbox)
             if not started:
                 return JSONResponse({"error": "SYNC_RUNNING", "connection_generation": generation}, status_code=409)
             return JSONResponse({"started": True, "connection_generation": generation}, status_code=202)

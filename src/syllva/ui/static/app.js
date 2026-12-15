@@ -1222,19 +1222,23 @@ async function requestCanvasSync(interactive, expectedGeneration) {
       // Fresh or relinked courses may be absent from the busy automatic run.
       // Only established bindings are eligible for the automatic retry.
       const courses = (snapshot?.courses || []).filter((course) => course.auto_eligible === true);
-      const allUnconfirmed = snapshot && (snapshot.error || (courses.length && courses.every(
-        (course) => ["FAILED", "INCOMPLETE"].includes(course.last?.status)
-      )));
-      // An Inbox-only run may fail even with no collection-eligible courses.
-      // Do not rerun a successful course just because its independent Inbox scan failed.
-      const inboxOnlyIncomplete = !courses.length && snapshot?.inbox?.state === "INCOMPLETE";
-      if (!allUnconfirmed && !inboxOnlyIncomplete) {
+      const failed = courses.filter((course) => ["FAILED", "INCOMPLETE"].includes(course.last?.status));
+      const retryCourses = (snapshot?.error || failed.length === courses.length)
+        ? failed.map((course) => course.last.attempt_id).filter((id) => Number.isSafeInteger(id) && id > 0) : [];
+      // Retry an incomplete account Inbox without rerunning a successful course.
+      const retryInbox = snapshot?.inbox?.state === "INCOMPLETE" && (!courses.length || retryCourses.length > 0);
+      if (!retryCourses.length && !retryInbox) {
         known = snapshot !== null && !snapshot.error;
         return generation;
       }
       if (!isConnectionGeneration(generation) || snapshot?.connection_generation !== generation) return generation;
       const retry = { expected_generation: generation };
-      if (inboxOnlyIncomplete) retry.inbox_only = true;
+      if (retryCourses.length) {
+        retry.retry_attempt_ids = retryCourses;
+        if (retryInbox) retry.retry_inbox = true;
+      } else {
+        retry.inbox_only = true;
+      }
       result = await api("POST", endpoint, retry);
     }
     if (!result.ok && result.data.error !== "SYNC_RUNNING") {

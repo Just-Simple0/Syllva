@@ -322,10 +322,11 @@ def test_inbox_only_retry_stays_scoped_after_manual_baseline(env, v2_db, monkeyp
     assert observed["courses"][0]["auto_eligible"] is False
     generation = observed["connection_generation"]
 
-    provider.fail = False
-    [manual] = sync.run()  # finishes between observing the failed Inbox and the queued retry
+    [manual] = sync.run()  # course finishes while Inbox is still incomplete
     assert manual["status"] == "COMPLETE"
     assert sync.status()["courses"][0]["auto_eligible"] is True
+    assert sync.status()["inbox"]["state"] == "INCOMPLETE"
+    provider.fail = False
     collections = len(v2_db.writer().query("SELECT id FROM canvas_collections"))
     provider.calls.clear()
 
@@ -339,6 +340,13 @@ def test_inbox_only_retry_stays_scoped_after_manual_baseline(env, v2_db, monkeyp
         http.headers["X-Syllva-CSRF"] = http.post(
             "/api/session", json={"bootstrap": store.issue_bootstrap("main")},
         ).json()["csrf"]
+        assert http.post("/api/canvas/sync?automatic=1", json={
+            "expected_generation": generation, "inbox_only": True,
+        }).status_code == 202
+        sync.wait(5)
+        assert provider.calls == [1, 2]
+        assert http.get("/api/canvas/status").json()["inbox"]["state"] == "COMPLETE"
+        # A replay after success must not touch even the Inbox.
         assert http.post("/api/canvas/sync?automatic=1", json={
             "expected_generation": generation, "inbox_only": True,
         }).status_code == 202
