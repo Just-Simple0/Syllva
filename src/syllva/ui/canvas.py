@@ -8,8 +8,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 from starlette.concurrency import run_in_threadpool
@@ -48,8 +50,17 @@ async def _object(request: Request, keys: set[str]) -> dict[str, Any] | None:
     return value if isinstance(value, dict) and set(value) == keys else None
 
 
+def _selection_basis(profile: str, generation: str, course: Mapping[str, str]) -> str:
+    """Bind the explicit click to the connection and course the user saw."""
+    fields = ("course_id", "name", "code", "term_id", "term_name", "term_starts_on", "term_ends_on")
+    values = [profile, generation, *(course.get(field) for field in fields)]
+    return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
 class Sync(Protocol):
-    def start(self) -> bool: ...
+    def start(self, *, automatic: bool = False, expected_generation: str | None = None,
+              inbox_only: bool = False, retry_attempt_ids: tuple[int, ...] | None = None,
+              retry_inbox: bool = False) -> bool: ...
 
     def status(self) -> dict[str, Any]: ...
 
@@ -84,6 +95,8 @@ class CanvasApi:
             Route("/api/settings/canvas/file-hosts", guarded(self.file_hosts, mutate=True), methods=["PUT"]),
             Route("/api/canvas/courses", guarded(self.courses, mutate=False), methods=["GET"]),
             Route("/api/canvas/courses/{canvas_course_id}", guarded(self.link, mutate=True), methods=["PUT"]),
+            Route("/api/canvas/courses/{canvas_course_id}", guarded(self.create_course, mutate=True),
+                  methods=["POST"]),
             Route("/api/canvas/sync", guarded(self.start_sync, mutate=True), methods=["POST"]),
             Route("/api/canvas/status", guarded(self.sync_status, mutate=False), methods=["GET"]),
             Route("/api/activities", guarded(self.activities, mutate=False), methods=["GET"]),
@@ -119,7 +132,7 @@ class CanvasApi:
         linked = {c["canvas_course_id"]: c["course_key"] for c in status.get("courses", [])}
         return {"courses": [
             {"canvas_course_id": c["course_id"], "name": c["name"], "code": c["code"], "term_name": c["term_name"],
-             "linked_course_key": linked.get(c["course_id"])}
+             "linked_course_key": linked.get(c["course_id"]), "create_basis": _selection_basis(profile, generation, c)}
             for c in found.get("courses", [])
         ]}
 
@@ -149,6 +162,29 @@ class CanvasApi:
         return JSONResponse(await run_in_threadpool(work))
 
 
+    async def create_course(self, request: Request) -> Response:
+        canvas_course_id = request.path_params["canvas_course_id"]
+        body = await _object(request, {"basis"})
+        if (body is None or not isinstance(body["basis"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", body["basis"])
+                or not re.fullmatch(r"[0-9]{1,64}", canvas_course_id)):
+            return _error(400, "BAD_REQUEST")
+        basis = body["basis"]
+
+        def work() -> dict[str, str]:
+            origin, profile, generation, token = self.credentials.read_connection()
+            found = self.client.reread(origin, token.reveal_token(), [canvas_course_id])
+            if len(found) != 1 or found[0].get("course_id") != canvas_course_id:
+                raise CredentialError("COURSE_UNKNOWN")
+            meta = found[0]
+            if _selection_basis(profile, generation, meta) != basis:
+                raise CredentialError("COURSE_SELECTION_CHANGED")
+            key = self.credentials.create_linked_course(canvas_course_id, meta, expected=(profile, generation))
+            return {"course_key": key}
+
+        return JSONResponse(await run_in_threadpool(work))
+
+
     # -- sync and activities (R3-2) --------------------------------------------------------
 
     async def start_sync(self, request: Request) -> Response:
@@ -157,8 +193,52 @@ class CanvasApi:
         status = await run_in_threadpool(self.credentials.status)
         if not status.get("connected"):
             return _error(409, "TOKEN_NOT_SET")
-        if not await run_in_threadpool(self.sync.start):
-            return _error(409, "SYNC_RUNNING")
+        mode = list(request.query_params.multi_items())
+        if mode not in ([], [("automatic", "1")]):
+            return _error(400, "BAD_REQUEST")
+        generation: str | None = None
+        inbox_only = retry_inbox = False
+        retry_attempt_ids: tuple[int, ...] | None = None
+        if await request.body():
+            try:
+                body = await request.json()
+            except (ValueError, UnicodeDecodeError):
+                return _error(400, "BAD_REQUEST")
+            if not mode or not isinstance(body, dict):
+                return _error(400, "BAD_REQUEST")
+            generation = body.pop("expected_generation", None)
+            if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation):
+                return _error(400, "BAD_REQUEST")
+            if body == {"inbox_only": True} and body["inbox_only"] is True:
+                inbox_only = True
+            elif set(body) in ({"retry_attempt_ids"}, {"retry_attempt_ids", "retry_inbox"}):
+                ids = body["retry_attempt_ids"]
+                if (not isinstance(ids, list) or not 1 <= len(ids) <= 1000
+                        or any(type(item) is not int or not 0 < item < 2**53 for item in ids)
+                        or len(set(ids)) != len(ids) or body.get("retry_inbox", True) is not True):
+                    return _error(400, "BAD_REQUEST")
+                retry_attempt_ids = tuple(ids)
+                retry_inbox = "retry_inbox" in body
+            elif body:
+                return _error(400, "BAD_REQUEST")
+        start = self.sync.start
+        if mode:
+            if generation is None:
+                profiles = await run_in_threadpool(self.credentials.query,
+                    "SELECT generation FROM canvas_profile WHERE id = 1 AND token_state = 'SET'")
+                if not profiles:
+                    return _error(409, "TOKEN_NOT_SET")
+                generation = str(profiles[0]["generation"])
+            started = await run_in_threadpool(start, automatic=True, expected_generation=generation,
+                                              inbox_only=inbox_only, retry_attempt_ids=retry_attempt_ids,
+                                              retry_inbox=retry_inbox)
+            if not started:
+                return JSONResponse({"error": "SYNC_RUNNING", "connection_generation": generation}, status_code=409)
+            return JSONResponse({"started": True, "connection_generation": generation}, status_code=202)
+        else:
+            started = await run_in_threadpool(start)
+            if not started:
+                return _error(409, "SYNC_RUNNING")
         return JSONResponse({"started": True}, status_code=202)
 
     async def sync_status(self, request: Request) -> Response:

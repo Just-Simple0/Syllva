@@ -39,6 +39,14 @@ MAX_BRIEFING_ITEMS = 30
 _BRIEFING_FIELDS = ("title", "module_name", "week", "item_type", "canvas_updated_at", "attachment_json", "linked_assignment_id")
 MAX_ACTIVITY_SEQUENCE = 99
 _CODE = re.compile(r"[A-Z][A-Z0-9]*")
+_SAME_COURSE_BINDING = (
+    "a.canvas_course_id = k.canvas_course_id AND a.link_generation = k.generation "
+    "AND a.profile_generation = p.generation"
+)
+_COMPLETE_BINDING = (
+    "EXISTS (SELECT 1 FROM canvas_collections a WHERE " + _SAME_COURSE_BINDING + " AND a.status = 'COMPLETE')"
+)
+
 COLLECTOR = Actor.CANVAS_COLLECTOR
 
 
@@ -102,13 +110,17 @@ class CanvasSync:
             log_event("CANVAS_SYNC_INTERRUPTED", runs=count, inbox=inbox_count)
         return count
 
-    def start(self) -> bool:
+    def start(self, *, automatic: bool = False, expected_generation: str | None = None,
+              inbox_only: bool = False, retry_attempt_ids: tuple[int, ...] | None = None,
+              retry_inbox: bool = False) -> bool:
         """Run in the background; False when a run is already going."""
 
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return False
-            self._thread = threading.Thread(target=self._background, name="canvas-sync", daemon=True)
+            self._thread = threading.Thread(
+                target=self._background, args=(automatic, expected_generation, inbox_only, retry_attempt_ids, retry_inbox), name="canvas-sync", daemon=True,
+            )
             self._thread.start()
             return True
 
@@ -122,27 +134,34 @@ class CanvasSync:
             thread.join(timeout)
 
     def due_for_auto(self) -> bool:
-        """Opening the app triggers a catch-up for linked courses or account Inbox."""
+        """Opening the app catches up established course baselines or account Inbox."""
 
         if self._open_inbox is not None:
             return self._writer.query_one("SELECT 1 FROM canvas_profile WHERE id = 1 AND token_state = 'SET'") is not None
         return bool(self._writer.query(
             "SELECT 1 FROM canvas_courses k JOIN canvas_profile p "
-            "ON p.id = 1 AND p.token_state = 'SET' LIMIT 1"))
+            "ON p.id = 1 AND p.token_state = 'SET' WHERE " + _COMPLETE_BINDING + " LIMIT 1"))
 
-    def _background(self) -> None:
+    def _background(self, automatic: bool, expected_generation: str | None, inbox_only: bool,
+                    retry_attempt_ids: tuple[int, ...] | None, retry_inbox: bool) -> None:
         try:
-            self.run()
+            self.run(automatic=automatic, expected_generation=expected_generation, inbox_only=inbox_only,
+                     retry_attempt_ids=retry_attempt_ids, retry_inbox=retry_inbox)
         except Exception as exc:  # noqa: BLE001 - a fixed code; the run's rows already say what happened
             log_event("CANVAS_SYNC_CRASHED", error=type(exc).__name__)
 
+    def _connection_generation(self) -> str | None:
+        current = self._writer.query_one("SELECT generation FROM canvas_profile WHERE id = 1 AND token_state = 'SET'")
+        return str(current["generation"]) if current is not None else None
+
     def status(self) -> dict[str, Any]:
+        generation = self._connection_generation()
         running = self.running
         courses = []
         for row in self._writer.query(
                 "SELECT k.canvas_course_id, k.name, c.course_key, "
                 "a.id AS attempt_id, a.status, a.reason, a.started_at, a.finished_at, a.items, "
-                "b.briefing_json, b.archive_expected, "
+                "b.briefing_json, b.archive_expected, (b.id IS NOT NULL) AS auto_eligible, "
                 "d.id AS archive_change_id, d.finished_at AS archive_change_checked, "
                 "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id) AS archive_checked, "
                 "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id AND status IN ('STORED','UNCHANGED')) AS archive_saved, "
@@ -166,7 +185,7 @@ class CanvasSync:
                 "AND h.profile_generation = p.generation AND h.status = 'COMPLETE' AND EXISTS "
                 "(SELECT 1 FROM canvas_files f WHERE f.collection_id = h.id AND f.change_kind IS NOT NULL)) "
                 "ORDER BY k.canvas_course_id"):
-            keys = ("status", "reason", "started_at", "finished_at", "items")
+            keys = ("attempt_id", "status", "reason", "started_at", "finished_at", "items")
             archive = None if row["archive_expected"] is None else {
                 "total": row["archive_expected"], "checked": row["archive_checked"], "saved": row["archive_saved"],
                 "skipped": row["archive_skipped"], "failed": row["archive_failed"],
@@ -182,7 +201,7 @@ class CanvasSync:
                                    "changes": [dict(item) for item in changes]}
             courses.append({"canvas_course_id": row["canvas_course_id"], "name": row["name"], "archive": archive,
                             "archive_changes": archive_changes,
-                            "course_key": row["course_key"],
+                            "course_key": row["course_key"], "auto_eligible": bool(row["auto_eligible"]),
                             "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None,
                             "briefing": json.loads(row["briefing_json"]) if row["briefing_json"] else None,
                             "previous_changes": json.loads(row["previous_changes_json"]) if row["previous_changes_json"] else None})
@@ -191,23 +210,43 @@ class CanvasSync:
             inbox = self._inbox.status()
             if inbox is not None:
                 result["inbox"] = inbox
+        # Do not attach a new generation to outcomes read from an older connection.
+        if generation is not None and generation == self._connection_generation():
+            result["connection_generation"] = generation
         return result
 
     # -- one run -------------------------------------------------------------------------------
 
-    def run(self) -> list[dict[str, Any]]:
-        # The committed RUNNING barrier closes every current calendar before token or provider I/O.
+    def run(self, *, automatic: bool = False, expected_generation: str | None = None,
+            inbox_only: bool = False, retry_attempt_ids: tuple[int, ...] | None = None,
+            retry_inbox: bool = False) -> list[dict[str, Any]]:
+        # Automatic work must never establish the first baseline of the current binding.
+        # Apply the filter in the same transaction as the committed RUNNING barriers, so
+        # a new link made between admission and the worker cannot join a background run.
+        # The barriers close selected calendars before token or provider I/O.
         with self._writer.transaction():
-            links = [dict(r) for r in self._writer.query(
+            if expected_generation is not None and expected_generation != self._connection_generation():
+                return []  # a reconnect retry belongs to its original connection, not its successor
+            links = [] if inbox_only else [dict(r) for r in self._writer.query(
                 "SELECT k.canvas_course_id, k.course_id, c.course_key, c.code, "
                 "k.generation AS link_generation, p.generation AS profile_generation, "
-                "p.profile_id, p.user_id, p.origin, p.file_hosts FROM canvas_courses k "
+                "p.profile_id, p.user_id, p.origin, p.file_hosts, "
+                "last.id AS last_attempt_id, last.status AS last_status FROM canvas_courses k "
                 "JOIN courses c ON c.id = k.course_id "
                 "JOIN canvas_profile p ON p.id = 1 AND p.token_state = 'SET' "
-                "ORDER BY k.canvas_course_id")]
+                "LEFT JOIN canvas_collections last ON last.id = "
+                "(SELECT max(a.id) FROM canvas_collections a WHERE " + _SAME_COURSE_BINDING + ") "
+                "WHERE (? = 0 OR " + _COMPLETE_BINDING + ") ORDER BY k.canvas_course_id", (int(automatic),))]
+            if retry_attempt_ids is not None:
+                # A retry is specific to failed attempts, not all current or newly eligible links.
+                attempts = set(retry_attempt_ids)
+                links = [link for link in links if link["last_attempt_id"] in attempts
+                         and link["last_status"] in ("FAILED", "INCOMPLETE")]
+            scoped = inbox_only or retry_attempt_ids is not None
+            include_inbox = self._open_inbox is not None and (not scoped or inbox_only or retry_inbox)
             barriers = [self._barrier(link) for link in links]
             profile = links[0] if links else None
-            if profile is None and self._open_inbox is not None:
+            if profile is None and include_inbox:
                 connected = self._writer.query_one(
                     "SELECT generation AS profile_generation, profile_id, user_id, origin "
                     "FROM canvas_profile WHERE id = 1 AND token_state = 'SET'")
@@ -218,7 +257,9 @@ class CanvasSync:
             return []
         # Optional Inbox storage must not be part of the committed course
         # barriers or decide whether linked courses can be collected.
-        inbox_started = self._start_inbox(profile)
+        inbox_started = include_inbox and self._start_inbox(profile, only_if_incomplete=scoped)
+        if not links and not inbox_started:
+            return []
         try:
             return self._collect(links, barriers, profile, inbox_started=inbox_started)
         finally:
@@ -256,11 +297,12 @@ class CanvasSync:
                   complete=sum(1 for r in results if r["status"] == "COMPLETE"))
         return results
 
-    def _start_inbox(self, profile: Mapping[str, Any]) -> bool:
+    def _start_inbox(self, profile: Mapping[str, Any], *, only_if_incomplete: bool = False) -> bool:
         if self._open_inbox is None:
             return False
         try:
-            return self._inbox.starting(profile)
+            return (self._inbox.starting(profile, only_if_incomplete=True) if only_if_incomplete
+                    else self._inbox.starting(profile))
         except Exception:  # noqa: BLE001 -- optional storage must not stop course collection
             _log_inbox_failure("CANVAS_INBOX_START_FAILED")
             return False

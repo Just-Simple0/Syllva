@@ -62,6 +62,8 @@ const exams = [];
 routes["GET /api/study/exams"] = { exams, courses: [{ course_key: "NET", name: p(0) }] };
 routes["GET /api/study/exams/materials"] = { materials: [{ material_id: "NET-M01", title: p(1), kind: "LECTURE", source_version: 1 }] };
 const syncRequests = [];
+const syncActions = [];
+const fixtureGeneration = "c".repeat(32);
 const reconnectScenario = process.argv[4];
 if (process.argv[5]) {
   routes["GET /api/canvas/status"].inbox = JSON.parse(process.argv[5]);
@@ -88,8 +90,19 @@ window.fetch = async (url, init) => {
   }
   if (key === "POST /api/canvas/sync") {
     syncRequests.push(init.headers["X-Syllva-CSRF"]);
+    syncActions.push({ url, body: init.body ? JSON.parse(init.body) : null });
+    if (reconnectScenario === "single-online-replaced" && syncRequests.length === 1) {
+      return { ok: true, status: 202, json: async () => ({ started: true, connection_generation: fixtureGeneration }) };
+    }
+    if (reconnectScenario === "successor-online" && syncRequests.length === 1) {
+      await new Promise((resolve) => window.setTimeout(() => {
+        window.dispatchEvent(new window.Event("online"));
+        resolve();
+      }, 0));
+      return { ok: true, status: 202, json: async () => ({ started: true, connection_generation: fixtureGeneration }) };
+    }
     if (reconnectScenario && reconnectScenario !== "success-empty" && syncRequests.length === 1) {
-      return { ok: false, status: 409, json: async () => ({ error: "SYNC_RUNNING" }) };
+      return { ok: false, status: 409, json: async () => ({ error: "SYNC_RUNNING", connection_generation: fixtureGeneration }) };
     }
   }
   if (key === "POST /api/study/sessions/NET-S01/evidence-preview") {
@@ -118,16 +131,22 @@ window.fetch = async (url, init) => {
     }] };
   } else if (key === "GET /api/canvas/status" && reconnectScenario && syncRequests.length === 1) {
     const results = reconnectScenario === "prior-failed" ? ["FAILED"]
-      : reconnectScenario === "prior-mixed" ? ["FAILED", "COMPLETE"] : ["COMPLETE"];
-    body = { ...body, error: null, courses: results.map((status, index) => ({
-      ...body.courses[index], last: { status },
+      : reconnectScenario === "prior-mixed" ? ["FAILED", "COMPLETE"]
+      : reconnectScenario === "prior-failed-with-fresh" ? ["FAILED", null]
+      : reconnectScenario === "prior-incomplete-with-fresh" ? ["INCOMPLETE", null]
+      : ["fresh-only", "fresh-inbox-incomplete", "fresh-inbox-connection-changed"].includes(reconnectScenario) ? [null] : ["COMPLETE"];
+    const incompleteInbox = ["fresh-inbox-incomplete", "fresh-inbox-connection-changed", "complete-inbox-incomplete"].includes(reconnectScenario);
+    body = { ...body, error: null,
+      connection_generation: ["fresh-inbox-connection-changed", "successor-online", "single-online-replaced"].includes(reconnectScenario) ? "d".repeat(32) : fixtureGeneration,
+      ...(incompleteInbox ? { inbox: { state: "INCOMPLETE" } } : {}),
+      courses: results.map((status, index) => ({
+      ...body.courses[index], auto_eligible: status !== null, last: status ? { status, attempt_id: 40 + index } : null,
     })) };
   }
   return { ok: body !== undefined, status: body ? 200 : 404, json: async () => body || { error: "NOT_FOUND" } };
 };
 window.eval(fs.readFileSync(path.join(STATIC, "app.js"), "utf8"));
-window.document.dispatchEvent(new window.Event("DOMContentLoaded"));
-window.dispatchEvent(new window.Event("DOMContentLoaded"));
+// JSDOM emits DOMContentLoaded itself; do not bind handlers twice.
 setTimeout(async () => {
   const doc = window.document;
   const open = doc.querySelector('[data-material="NET-M01"]');
@@ -135,7 +154,9 @@ setTimeout(async () => {
   const load = doc.getElementById("canvas-load");
   if (load) { load.click(); }
   window.dispatchEvent(new window.Event("online"));
-  window.dispatchEvent(new window.Event("online"));
+  if (!["fresh-inbox-connection-changed", "successor-online", "single-online-replaced"].includes(reconnectScenario)) {
+    window.dispatchEvent(new window.Event("online"));
+  }
   await new Promise((r) => setTimeout(r, 50));
   if (reconnectScenario === "success-empty") {
     window.dispatchEvent(new window.Event("online"));
@@ -231,7 +252,7 @@ setTimeout(async () => {
   }
   process.stdout.write(JSON.stringify({
     tags: [...tags].sort(), attrs, text: doc.body.textContent, xss: window.__xss, hash: window.location.hash,
-    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, study, preview, exam, archive,
+    briefing: doc.getElementById("canvas-briefing").textContent, syncRequests, syncActions, study, preview, exam, archive,
     inbox: doc.querySelector('[aria-label="Canvas 받은편지함"]')?.textContent || null,
   }));
 }, 100);

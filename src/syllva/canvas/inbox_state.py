@@ -36,14 +36,18 @@ class InboxState:
     def _where(profile: Mapping[str, Any]) -> dict[str, Any]:
         return {"profile_id": profile["profile_id"], "generation": profile["profile_generation"]}
 
-    def starting(self, profile: Mapping[str, Any]) -> bool:
+    def starting(self, profile: Mapping[str, Any], *, only_if_incomplete: bool = False) -> bool:
         with self._writer.transaction():
             if not self._current(profile):
                 return False
             where = self._where(profile)
-            if self._writer.query_one(
-                    "SELECT 1 FROM canvas_inbox_baselines WHERE profile_id = ? AND generation = ?",
-                    tuple(where.values())) is None:
+            row = self._writer.query_one(
+                "SELECT state FROM canvas_inbox_baselines WHERE profile_id = ? AND generation = ?",
+                tuple(where.values()),
+            )
+            if only_if_incomplete and (row is None or row["state"] != "INCOMPLETE"):
+                return False
+            if row is None:
                 self._writer.insert(Owner.SYSTEM, _ACTOR, _TABLE, {**where, "state": "CHECKING"})
             else:
                 self._writer.update(Owner.SYSTEM, _ACTOR, _TABLE, {"profile_id": where["profile_id"]},

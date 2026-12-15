@@ -550,9 +550,10 @@ def test_return_briefing_applies_nothing_when_course_is_unlinked_mid_fetch(linke
 
 def test_briefing_does_not_reuse_baseline_after_same_timestamp_relink(linked: Database) -> None:
     sync = make_sync(linked, Canvas({A: ([assignment(1)], None)}))
-    assert sync.due_for_auto()
+    assert not sync.due_for_auto()
+    assert sync.run(automatic=True) == []
     assert sync.run()[0]["status"] == "COMPLETE"
-    assert sync.due_for_auto()  # a new app start catches up even within six hours
+    assert sync.due_for_auto()  # startup can catch up after a complete manual baseline
     assert sync.status()["courses"][0]["briefing"] is not None
     settings = _settings(linked)
     settings.link_course(CID, None, {})
@@ -604,3 +605,43 @@ def test_main_006_upgrade_reuses_scope_as_briefing_baseline(tmp_path: Path, monk
             ("Revised", "SUBMITTED", gate_id),
         ]
         assert rows(db, "SELECT gate_id, used_by FROM human_gate_uses") == [(gate_id, "activities:NET-A01")]
+
+
+def test_automatic_retry_uses_only_unsuperseded_failed_course_attempts(linked: Database) -> None:
+    # Course 1234 is established; an automatic attempt then fails.
+    good_feed = Canvas({A: ([assignment(1)], None)})
+    good = make_sync(linked, good_feed)
+    assert good.run()[0]["status"] == "COMPLETE"
+    bad = make_sync(linked, Canvas({A: (b"bad json", None)}))
+    assert bad.run(automatic=True)[0]["status"] == "INCOMPLETE"
+    failed = bad.status()["courses"][0]["last"]["attempt_id"]
+
+    # Another course is fresh when the UI observes the failed attempt.
+    linked.connection.execute(
+        "INSERT INTO courses(course_key,name,code,semester,created_at) VALUES ('ALG','Algorithms','ALG','2026-2',?)",
+        (NOW,),
+    )
+    settings = _settings(linked)
+    settings.link_course("5678", "ALG", {"name": "Algorithms"})
+    good_feed.calls.clear()
+    assert [r["status"] for r in good.run(automatic=True, retry_attempt_ids=(failed,))] == ["COMPLETE"]
+    assert not any("5678" in url for url in good_feed.calls)
+    assert next(c for c in good.status()["courses"] if c["canvas_course_id"] == "5678")["last"] is None
+
+    # A manual success for the fresh course or original course does not expand a late retry.
+    assert len(good.run()) == 2
+    before = rows(linked, "SELECT id, status FROM canvas_collections")
+    good_feed.calls.clear()
+    assert good.run(automatic=True, retry_attempt_ids=(failed,)) == []
+    assert not good_feed.calls and rows(linked, "SELECT id, status FROM canvas_collections") == before
+
+    # An old failure also has no authority over a successor link for the same remote course.
+    assert bad.run(automatic=True)[0]["status"] == "INCOMPLETE"
+    old_binding_failure = bad.status()["courses"][0]["last"]["attempt_id"]
+    settings.link_course(CID, None, {})
+    settings.link_course(CID, "NET", {"name": "Networks"})
+    assert len(good.run()) == 2
+    before = rows(linked, "SELECT id, status FROM canvas_collections")
+    good_feed.calls.clear()
+    assert good.run(automatic=True, retry_attempt_ids=(old_binding_failure,)) == []
+    assert not good_feed.calls and rows(linked, "SELECT id, status FROM canvas_collections") == before

@@ -6,6 +6,10 @@ Only the official [List conversations](https://developerdocs.instructure.com/ser
 
 The first complete scan establishes the comparison point without counting old items. A later scan compares the latest visible set, last-message timestamp and message count, including muted conversations with an unchanged timestamp. A partial scan does not replace the last complete baseline. A subsequent quiet scan still shows the last meaningful change summary separately. Only local thread IDs, timestamps and counts are retained; subjects, previews and participants are not persisted or returned by the UI API. Changing or forgetting the credential retires the baseline.
 
+A retry of a previously captured sync is pinned to that connection and cannot carry old failures across a credential replacement. If an additional network-online event is queued while a check is busy, it may instead start a fresh check of the connection current when the queue drains, without carrying the previous run's retry scope.
+
+Replacing a token for the same account can retain the course links, but automatic checks skip those courses until a manual collection completes on the new connection. After replacing the token, choose **지금 동기화** and check the results for your linked courses. Inbox can already be checked independently; it does not confirm course collection or restore the recording calendar.
+
 Validation uses synthetic Canvas fixtures. No institutional deployment or account has been checked.
 
 ## Recovering an existing local library

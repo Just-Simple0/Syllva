@@ -81,7 +81,7 @@ IMMUTABLE_COLUMNS: dict[str, frozenset[str]] = {
     "activities": frozenset({"activity_id", "course_id", "origin", "canvas_assignment_id",
                               "canvas_profile_id", "canvas_course_id"}),
     "user_notes": frozenset({"note_id"}),
-    "courses": frozenset({"course_key"}),
+    "courses": frozenset({"course_key", "infer_display_name"}),
     "sessions": frozenset({"session_id"}),
     "session_coverage": frozenset({"id", "session_id", "material_id", "source_version_id", "unit",
                                    "first_at", "last_at", "created_at"}),
