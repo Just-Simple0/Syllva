@@ -80,7 +80,12 @@ dist-stt/syllva-core/syllva-core --self-check-transcription
 The diagnostic tests the frozen dependencies, bundled voice-activity detector,
 and synthetic AAC and MP3 decoding. It does not use a speech model or check Korean
 accuracy. This builds the Core sidecar only, not a signed desktop installer.
-Speech inference still requires an explicitly configured, compatible local model.
+Speech inference still requires an existing, compatible local model. In the desktop app, select it
+with **전사 → 로컬 모델 폴더 선택…** (Transcription → Choose local model folder). This checks the
+required files without loading the speech weights. The saved path applies to new transcriptions
+without a restart. Use **전사 → 모델 설정 해제…** to forget the path without deleting the model
+or affecting active jobs and drafts. The developer `SYLLVA_STT_MODEL_DIR` override, if set,
+takes precedence and locks the menu setting until it is unset.
 
 The separate Apple Silicon CI job also assembles a temporary unsigned
 `Syllva.app` and executes its release Shell without opening a window:
@@ -92,6 +97,7 @@ python scripts/smoke_macos_transcription_app.py shell/target/release/syllva-shel
 
 The smoke checks the bundled sidecar path with a deliberately unusable debug
 override, the Shell's actual stdio handshake and loopback relay, the explicit
-no-model refusal, and clean Core exit. It uses empty temporary data and home
+no-model refusal, the rejection of renderer-based selection, setting and clearing a synthetic
+folder through the same native transport, and clean Core exit. It uses empty temporary data and home
 directories. This is not Finder launch, an interactive WebView test, an
 installer, distribution signing, notarization, or speech inference.

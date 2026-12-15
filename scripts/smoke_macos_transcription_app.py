@@ -86,7 +86,7 @@ def main() -> None:
                 terminate_group(smoke.pid)
                 smoke.communicate(timeout=10)
                 raise SystemExit("release Shell smoke timed out") from None
-            expected = "unsigned release Shell: bundled Core ready, relay authenticated, transcription disabled without model, clean shutdown"
+            expected = "unsigned release Shell: bundled Core ready, relay authenticated, model setup and clear verified, clean shutdown"
             if smoke.returncode or stdout.strip() != expected:
                 terminate_group(smoke.pid)
                 raise SystemExit("release Shell smoke did not verify completion")

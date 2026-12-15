@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import io
+import json
 import secrets
 import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -17,6 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from syllva.core.transcription_models import MAX_PREFERENCE_BYTES, TranscriptionModels
 from syllva.stt_local import (
     AUDIO_SUFFIXES,
     LANGUAGES,
@@ -31,6 +34,8 @@ from syllva.ui.library import LibraryApi, _candidate, _error, clean_filename
 from syllva.ui.sessions import Session
 
 AUDIO_PATH = "/api/transcription"
+NATIVE_MODEL_PATH = "/api/desktop/transcription-model"
+NATIVE_MODEL_HEADER = "x-syllva-native-transcription-model"
 PREVIEW_CHARS = 12_000
 DRAFT_TTL = 30 * 60
 
@@ -48,10 +53,14 @@ class _Job:
 
 
 class TranscriptionApi:
-    def __init__(self, library: LibraryApi, alive: Callable[[str], bool], engine: Engine | None):
+    def __init__(
+        self, library: LibraryApi, alive: Callable[[str], bool], engine: Engine | None,
+        *, models: TranscriptionModels | None = None,
+    ):
         self._library = library
         self._alive = alive
         self._engine = engine
+        self._models = models
         self._lock = threading.Lock()
         self._job: _Job | None = None
 
@@ -89,14 +98,17 @@ class TranscriptionApi:
         with self._lock:
             self._prune()
             job = self._job
-            return JSONResponse({"enabled": self._engine is not None, "max_bytes": MAX_AUDIO_BYTES,
-                                 "max_seconds": MAX_SECONDS,
+            engine, state = self._model()
+            return JSONResponse({"enabled": engine is not None, "max_bytes": MAX_AUDIO_BYTES,
+                                 "max_seconds": MAX_SECONDS, "model_state": state,
                                  "job_id": job.job_id if job and job.owner == session.session_id else None})
 
+    def _model(self) -> tuple[Engine | None, str]:
+        if self._models is not None:
+            return self._models.snapshot()
+        return self._engine, "READY" if self._engine is not None else "RUNTIME_UNAVAILABLE"
+
     async def start(self, request: Request, session: Session) -> Response:
-        engine = self._engine
-        if engine is None:
-            return _error(503, "STT_UNAVAILABLE")
         name = clean_filename(request.headers.get("x-syllva-filename"))
         if name is None or Path(name).suffix.lower() not in AUDIO_SUFFIXES:
             return _error(400, "AUDIO_FORMAT_UNSUPPORTED")
@@ -107,8 +119,13 @@ class TranscriptionApi:
             return _error(415, "AUDIO_FORMAT_UNSUPPORTED")
         with self._lock:
             self._prune()
+            engine, _ = self._model()
+            # The captured engine is carried through upload, decode and inference.
+            # Settings changes never mutate it or a pending draft.
             if self._job is not None:
                 return _error(409, "STT_BUSY")
+            if engine is None:
+                return _error(503, "STT_UNAVAILABLE")
             if not self._alive(session.session_id):
                 return _error(401, "NO_SESSION")
             job = self._job = _Job(secrets.token_urlsafe(18), session.session_id, name, language)
@@ -187,8 +204,11 @@ class TranscriptionApi:
             with self._lock:
                 self._job = None
 
-    def routes(self, current: Callable[[Request], Session | None],
-               mutation_ok: Callable[[Request, Session], bool]) -> list[Route]:
+    def routes(
+        self, current: Callable[[Request], Session | None],
+        mutation_ok: Callable[[Request, Session], bool],
+        *, native_lease: Callable[[str], AbstractContextManager[bool]] | None = None,
+    ) -> list[Route]:
         def guarded(handler: Callable[[Request, Session], Awaitable[Response]], mutate: bool
                     ) -> Callable[[Request], Awaitable[Response]]:
             async def endpoint(request: Request) -> Response:
@@ -201,10 +221,48 @@ class TranscriptionApi:
             return endpoint
 
         job = AUDIO_PATH + "/{job_id}"
-        return [
+        routes = [
             Route(AUDIO_PATH, guarded(self.available, False), methods=["GET"]),
             Route(AUDIO_PATH, guarded(self.start, True), methods=["POST"]),
             Route(job, guarded(self.status, False), methods=["GET"]),
             Route(job, guarded(self.discard, True), methods=["DELETE"]),
             Route(job + "/import", guarded(self.import_draft, True), methods=["POST"]),
         ]
+
+        models = self._models
+        if native_lease is None or models is None:
+            return routes
+
+        async def choose_model(request: Request) -> Response:
+            if request.headers.getlist(NATIVE_MODEL_HEADER) != ["1"] or "origin" in request.headers:
+                return _error(403, "NATIVE_REQUIRED")
+            session = current(request)
+            if session is None or session.window_label != "main":
+                return _error(401, "NO_SESSION")
+            raw = await request.body()
+            if len(raw) > MAX_PREFERENCE_BYTES:
+                return _error(413, "BODY_TOO_LARGE")
+            try:
+                body = json.loads(raw)
+                if not isinstance(body, dict) or set(body) != {"path"}:
+                    return _error(400, "BAD_REQUEST")
+                selected = body["path"]
+                if selected is not None and not isinstance(selected, str):
+                    return _error(400, "BAD_REQUEST")
+            except (ValueError, RecursionError):
+                return _error(400, "BAD_REQUEST")
+
+            def work() -> Response:
+                if not self._alive(session.session_id):
+                    return _error(401, "NO_SESSION")
+                try:
+                    models.change(selected, native_lease(session.session_id))
+                except TranscriptionRefused as exc:
+                    status = 401 if exc.code == "NO_SESSION" else 409
+                    return _error(status, exc.code)
+                return JSONResponse({"ok": True})
+
+            return await run_in_threadpool(work)
+
+        routes.append(Route(NATIVE_MODEL_PATH, choose_model, methods=["POST"]))
+        return routes

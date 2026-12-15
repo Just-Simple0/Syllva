@@ -14,6 +14,8 @@ syllva transcribe lecture.mp3 --model-dir /path/to/local/model --output lecture.
 syllva intake add lecture.md --course NET
 ```
 
+데스크톱에서는 **전사 → 로컬 모델 폴더 선택…**에서 기기의 폴더를 고른다. 모델의 필수 파일과 크기, 전처리 설정을 확인하지만 인식 모델 자체는 전사할 때 처음 읽는다. 앱은 선택한 경로만 앱 데이터에 보관한다. 모델이 이동하거나 삭제됐다면 다시 선택한다. 취소는 기존 선택을 유지한다. 설정을 바꾸거나 해제해도 이미 시작한 작업과 초안은 그대로이며, 다음 전사부터 새 설정을 적용한다. 환경 변수와 CLI의 기존 명시적 모델 지정은 이 선택과 독립적이다.
+
 모델은 `model.bin`, `config.json`, `tokenizer.json`, `vocabulary.json` 또는 `vocabulary.txt`가 모두 있어야 한다. 파일럿은 모델 가중치 512 MiB까지 허용한다. [고정 버전 1.2.1](https://pypi.org/project/faster-whisper/1.2.1/)의 [생성자](https://github.com/SYSTRAN/faster-whisper/blob/v1.2.1/faster_whisper/transcribe.py)는 토크나이저가 없으면 원격 기본값으로 돌아갈 수 있으므로, 먼저 모든 필수 파일을 확인하고 토크나이저와 모델을 바이트로 넘긴다. 전처리 파일이 없어도 고정 기본값을 바이트로 제공한다. 파일이 있는 경우에는 16 kHz 입력과 맞지 않는 시간축 설정을 거부한다.
 
 합성 MP3·WAV·AAC M4A 및 대체 엔진으로 CLI와 데스크톱 경로의 파일 경계, 타임스탬프, 기존 가져오기를 검증한다. 실제 발화 정확도, Apple Silicon 실행, 무음 반복률, 용어 힌트의 효과는 검증 결과 없이 주장하지 않는다. 용어 힌트는 기본 입력과 분리하고, 같은 샘플을 힌트 전후로 비교한 뒤 적용 여부를 결정한다.

@@ -299,3 +299,57 @@ def test_session_end_from_the_shell_ends_that_windows_session(sim: ShellSim) -> 
         assert http.get("/api/session").status_code == 401
     sim.send({"t": "session.end", "window_label": "Bad!"})
     assert sim.recv()["code"] == "BAD_WINDOW_LABEL"
+
+
+def test_native_local_speech_model_path_is_private_and_persisted(tmp_path: Path) -> None:
+    """Real Core stdio/relay/HTTP entry, no installed model or external traffic."""
+    import importlib.metadata
+    import os
+
+    try:
+        runtime = importlib.metadata.version("faster-whisper") == "1.2.1"
+    except importlib.metadata.PackageNotFoundError:
+        runtime = False
+    data = tmp_path / "data"
+    selected = tmp_path / "합성 모델"
+    selected.mkdir()
+    for name in ("config.json", "tokenizer.json", "vocabulary.txt", "model.bin"):
+        (selected / name).write_bytes(b"synthetic preflight stub")
+    for restart in (False, True):
+        server = ShellSim(data, secret=SENTINEL)
+        try:
+            ready = server.hello()
+            url = f"http://127.0.0.1:{ready['port']}"
+            with httpx.Client(base_url=url, trust_env=False, headers=relay_headers(SENTINEL)) as client:
+                assert client.post("/api/session", json={"bootstrap": ready["bootstrap"]}).status_code == 200
+                state = client.get("/api/transcription").json()
+                expected = "RUNTIME_UNAVAILABLE" if not runtime else "SAVED_MODEL" if restart else "MODEL_NOT_SET"
+                assert state["model_state"] == expected and state["enabled"] is (runtime and restart)
+                assert str(selected) not in json.dumps(state, ensure_ascii=False)
+                endpoint = "/api/desktop/transcription-model"
+                native = {"X-Syllva-Native-Transcription-Model": "1"}
+                setting = data / "transcription-model.json"
+                if restart:
+                    assert client.post(endpoint, json={"path": None}, headers=native).json() == {"ok": True}
+                    assert client.get("/api/transcription").json()["enabled"] is False and not setting.exists()
+                else:
+                    # WebView uses the relay and authenticated session, but cannot pass the native header.
+                    assert client.post(endpoint, json={"path": str(selected)}).json() == {"error": "NATIVE_REQUIRED"}
+                    assert client.post(endpoint, json={"path": str(selected)}, headers={
+                        **native, "Origin": "syllva://localhost",
+                    }).json() == {"error": "NATIVE_REQUIRED"}
+                    response = client.post(endpoint, json={"path": str(selected)}, headers=native)
+                    if runtime:
+                        assert response.json() == {"ok": True}
+                        assert json.loads(setting.read_text(encoding="utf-8")) == str(selected)
+                        if os.name != "nt":
+                            assert setting.stat().st_mode & 0o077 == 0
+                    else:
+                        assert response.json() == {"error": "RUNTIME_UNAVAILABLE"}
+                        assert not setting.exists()
+        finally:
+            server.stop()
+        assert str(selected) not in server.stderr.decode("utf-8", "replace")
+        if not runtime:
+            break
+    assert (selected / "model.bin").read_bytes() == b"synthetic preflight stub"

@@ -26,7 +26,7 @@ impl Drop for Release {
 /// rfd resolves the AppKit parent when creating the future, not on its first
 /// poll. Acquire the live window and start the sheet on the UI thread, then
 /// await its already-started future off-thread.
-async fn native_dialog<T, F, D>(app: &AppHandle, open: F) -> Option<T>
+pub(crate) async fn native_dialog<T, F, D>(app: &AppHandle, open: F) -> Option<T>
 where
     F: FnOnce(&WebviewWindow) -> D + Send + 'static,
     D: Future<Output = T> + Send + 'static,

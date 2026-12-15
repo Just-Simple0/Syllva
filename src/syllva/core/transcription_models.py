@@ -1,0 +1,165 @@
+"""Local model selection; only the native desktop can change the preference."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import stat
+import tempfile
+import threading
+from contextlib import AbstractContextManager
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path, PureWindowsPath
+
+from syllva.stt_local import Engine, LocalWhisper, TranscriptionRefused, check_model_files
+
+MAX_PATH_CHARS = 4096
+_WINDOWS_EXTENDED_PREFIX = chr(92) * 2 + "?" + chr(92)
+_WINDOWS_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])", re.IGNORECASE)
+# Escaped JSON may be longer than the native string (including Windows separators).
+MAX_PREFERENCE_BYTES = 32 * 1024
+
+
+def _available() -> bool:
+    try:
+        return version("faster-whisper") == "1.2.1"
+    except (OSError, PackageNotFoundError):
+        return False
+
+
+def _windows_folder(raw: str) -> bool:
+    ordinary = raw[4:] if raw.startswith(_WINDOWS_EXTENDED_PREFIX) else raw
+    # No UNC shares, DOS devices, ADS or drive-relative paths. Preserve the
+    # extended-length prefix when opening the validated path on Windows.
+    return (
+        re.match(r"^[a-zA-Z]:[\\/]", ordinary) is not None
+        and ":" not in ordinary[2:]
+        and all(not part.endswith((".", " ")) and not _WINDOWS_DEVICE.fullmatch(part.split(".")[0].rstrip())
+                for part in PureWindowsPath(ordinary).parts[1:])
+    )
+
+
+def _local_path(raw: str) -> Path:
+    # Do not convert to a URL, expand shell syntax, or accept a Windows
+    # network/device namespace. The native picker supplies the actual spelling.
+    if not 0 < len(raw) <= MAX_PATH_CHARS or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise TranscriptionRefused("MODEL_PATH_UNSUPPORTED")
+    try:
+        raw.encode("utf-8")  # refuse ill-formed Unicode, never lossy-replace it
+    except UnicodeError:
+        raise TranscriptionRefused("MODEL_PATH_UNSUPPORTED") from None
+    if os.name == "nt" and not _windows_folder(raw):
+        raise TranscriptionRefused("MODEL_PATH_UNSUPPORTED")
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts or (os.name != "nt" and raw.startswith("//")):
+        raise TranscriptionRefused("MODEL_PATH_UNSUPPORTED")
+    return path
+
+
+class TranscriptionModels:
+    def __init__(self, root: Path, *, env_model: str | None) -> None:
+        self._path = root / "transcription-model.json"
+        self._lock = threading.Lock()
+        self._attempt = 0
+        self._env = bool(env_model)
+        self._runtime = _available()
+        self._engine: Engine | None = None
+        self._state = "RUNTIME_UNAVAILABLE"
+        if not self._runtime:
+            return
+        if env_model:
+            # Keep the developer override and its existing admission semantics.
+            self._state = "ENV_MODEL_INVALID"
+            path = Path(env_model)
+            try:
+                if path.is_absolute() and path.is_dir():
+                    self._engine, self._state = LocalWhisper(path), "ENV_MODEL"
+            except (OSError, ValueError):
+                pass
+            return
+        self._state = "MODEL_NOT_SET"
+        try:
+            saved = self._load()
+            if saved is not None:
+                path = _local_path(saved)
+                check_model_files(path)
+                self._engine, self._state = LocalWhisper(path), "SAVED_MODEL"
+        except (OSError, ValueError, TypeError, RecursionError, TranscriptionRefused):
+            self._state = "SAVED_MODEL_INVALID"
+
+    def snapshot(self) -> tuple[Engine | None, str]:
+        with self._lock:
+            return self._engine, self._state
+
+    def _load(self) -> str | None:
+        try:
+            before = self._path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("invalid model preference")
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with open(self._path, "rb", opener=lambda name, _: os.open(name, flags)) as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or not os.path.samestat(before, info) or not 0 < info.st_size <= MAX_PREFERENCE_BYTES:
+                raise ValueError("invalid model preference")
+            data = source.read(MAX_PREFERENCE_BYTES + 1)
+        if len(data) > MAX_PREFERENCE_BYTES:
+            raise ValueError("invalid model preference")
+        value = json.loads(data)
+        if not isinstance(value, str):
+            raise TypeError("invalid model preference")
+        return value
+
+    def _save(self, selected: Path | None) -> None:
+        if selected is None:
+            self._path.unlink(missing_ok=True)
+            return
+        staging = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self._path.parent / "tmp", prefix=".stt-model-", delete=False) as stream:
+                staging = stream.name
+                stream.write(json.dumps(str(selected), ensure_ascii=False).encode("utf-8"))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(staging, self._path)
+            staging = None
+        finally:
+            if staging is not None:
+                Path(staging).unlink(missing_ok=True)
+
+    def change(self, raw: str | None, lease: AbstractContextManager[bool]) -> None:
+        if self._env:
+            raise TranscriptionRefused("ENV_MODEL_OVERRIDE")
+        if raw is not None and not self._runtime:
+            raise TranscriptionRefused("RUNTIME_UNAVAILABLE")
+
+        with self._lock:
+            self._attempt += 1
+            attempt = self._attempt
+        # Preflight disk I/O before taking the short session lease. A revoked
+        # window must not save its selection when the picker or check finishes.
+        selected = None
+        replacement: Engine | None = None
+        if raw is not None:
+            selected = _local_path(raw)
+            try:
+                check_model_files(selected)
+            except (OSError, ValueError):
+                raise TranscriptionRefused("MODEL_ASSET_INVALID") from None
+            replacement = LocalWhisper(selected)
+        with self._lock, lease as live:
+            if not live:
+                raise TranscriptionRefused("NO_SESSION")
+            # A slow preflight can outlive the native request timeout. Only the
+            # newest model-setting attempt may publish, even in that case.
+            if attempt != self._attempt:
+                raise TranscriptionRefused("MODEL_SELECTION_SUPERSEDED")
+            try:
+                self._save(selected)
+            except OSError:
+                raise TranscriptionRefused("MODEL_SETTINGS_UNWRITABLE") from None
+            self._engine = replacement
+            self._state = ("SAVED_MODEL" if replacement is not None else
+                           "MODEL_NOT_SET" if self._runtime else "RUNTIME_UNAVAILABLE")

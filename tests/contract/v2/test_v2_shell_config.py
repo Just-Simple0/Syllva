@@ -85,3 +85,13 @@ def test_core_origins_match_the_shell_urls() -> None:
     assert "syllva://localhost/bootstrap#" in main and "http://syllva.localhost/bootstrap#" in main
     assert APP_ORIGINS["linux"] == APP_ORIGINS["darwin"] == ("syllva://localhost",)
     assert APP_ORIGINS["win32"] == ("http://syllva.localhost",)
+
+
+def test_native_transcription_picker_does_not_expand_renderer_authority() -> None:
+    picker = _src("transcription_menu.rs")
+    assert "event.id() == transcription_menu::CHOOSE" in _src("main.rs")
+    assert ".pick_folder()" in picker and "folder.path().to_str()" in picker
+    assert "A cancelled picker never sends a preference request" in picker
+    assert ".set_can_create_directories(false)" in picker
+    assert "try_proxy_from_env(false)" in picker and ".redirects(0)" in picker
+    assert "x-syllva-native-transcription-model" not in (SHELL / "proto/src/relay.rs").read_text(encoding="utf-8")
