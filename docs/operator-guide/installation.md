@@ -78,7 +78,7 @@ dist-stt/syllva-core/syllva-core --self-check-transcription
 ```
 
 The diagnostic tests the frozen dependencies, bundled voice-activity detector,
-and synthetic AAC decoding. It does not use a speech model or check Korean
+and synthetic AAC and MP3 decoding. It does not use a speech model or check Korean
 accuracy. This builds the Core sidecar only, not a signed desktop installer.
 Speech inference still requires an explicitly configured, compatible local model.
 

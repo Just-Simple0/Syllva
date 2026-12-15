@@ -21,6 +21,7 @@ from syllva.stt_local import (
     AUDIO_SUFFIXES,
     LANGUAGES,
     MAX_AUDIO_BYTES,
+    MAX_SECONDS,
     Engine,
     TranscriptionRefused,
     read_audio_stream,
@@ -70,7 +71,7 @@ class TranscriptionApi:
             with spool:
                 recording = read_audio_stream(spool, Path(job.name).suffix.lower())
             if self._alive(job.owner):
-                draft = render(recording, engine, language=job.language)
+                draft = render(recording, engine, language=job.language, active=lambda: self._alive(job.owner))
         except TranscriptionRefused as exc:
             error = exc.code
         except Exception:  # noqa: BLE001 - provider diagnostics may contain transcript or paths
@@ -89,6 +90,7 @@ class TranscriptionApi:
             self._prune()
             job = self._job
             return JSONResponse({"enabled": self._engine is not None, "max_bytes": MAX_AUDIO_BYTES,
+                                 "max_seconds": MAX_SECONDS,
                                  "job_id": job.job_id if job and job.owner == session.session_id else None})
 
     async def start(self, request: Request, session: Session) -> Response:

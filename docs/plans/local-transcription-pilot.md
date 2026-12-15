@@ -1,15 +1,19 @@
 # 기존 음성 파일 전사: 오프라인 CLI 파일럿
 
-녹음·마이크·실시간 자막을 추가하지 않는다. 사용자가 지정한 로컬 16 kHz, 16-bit PCM 모노 WAV 또는 단일 AAC 오디오 트랙의 M4A(최대 90분)를 읽어 새 타임스탬프 Markdown을 만든다. 원본과 기존 출력 파일은 바꾸지 않는다. Markdown은 기존 가져오기 경로로 넣을 수 있다. Alt에서 내보낸 파일도 이 AAC M4A 형식이면 변환 없이 선택할 수 있다. 지원되는 AAC M4A를 로컬에서 16 kHz 모노 PCM으로 변환하며, 실제 Alt 파일과 한국어 강의 인식률은 별도로 검증해야 한다.
+마이크 녹음·실시간 자막을 추가하지 않는다. 사용자가 선택한 기존 MP3, AAC M4A 또는 16 kHz·16비트 모노 PCM WAV에서 새 타임스탬프 Markdown을 만든다. 원본과 기존 출력 파일은 바꾸지 않는다. 데스크톱은 초안의 앞 12,000자만 미리 보고, 명시적으로 가져온 전체 전사문만 과목·날짜 확인 목록에 넣는다. 음성은 라이브러리에 보관하지 않는다.
+
+- 파일 **200 MiB 이하**와 디코딩 결과 **7,200초 이하**가 동시에 적용된다. 2시간 기준 128 kbps MP3는 약 110 MiB, 256 kbps는 약 220 MiB, 320 kbps는 약 275 MiB다. WAV는 약 109분부터 크기 제한에 걸릴 수 있다. 컨테이너의 표시 길이가 아니라 인코더 패딩을 포함할 수 있는 실제 출력 길이를 검사한다.
+- 압축 파일은 단일 모노·스테레오 오디오 트랙만 받는다. MP3는 연속된 MPEG Layer III 프레임과 선택적인 선두 ID3v2·후미 ID3v1 태그를 검사한다. 표지 영상 트랙, 손상된 프레임 길이, 자유 비트레이트(free format) 등은 지원하지 않는다. 형식 검사는 녹음의 원본 무결성 보증이 아니다.
+- 16 kHz 모노 16비트 PCM은 최대 230,400,000바이트를 메모리에 둔다. 모델은 작업당 한 번만 준비하며, 실수 배열 변환과 음성 구간 감지·전사는 최대 5분씩 수행한다. 구간은 중복 없이 이어지고 무음도 원본 기준 시각에 포함한다. 자동 언어 감지는 구간별로 작동하며 구간 경계의 발화는 나뉠 수 있다. 어느 구간이든 실패하면 일부 결과만 저장하지 않는다. 사용 중인 세션이 끝나면 다음 구간을 시작하지 않고 결과를 버린다.
 
 이 파일럿에는 사용자가 준비한 다국어 CTranslate2 모델 디렉터리와 선택 설치가 필요하다. 자동 모델 다운로드와 음성 전송은 하지 않는다.
 
 ```bash
 pip install -e '.[transcription]'
-syllva transcribe lecture.wav --model-dir /path/to/local/model --output lecture.md --language ko
+syllva transcribe lecture.mp3 --model-dir /path/to/local/model --output lecture.md --language ko
 syllva intake add lecture.md --course NET
 ```
 
 모델은 `model.bin`, `config.json`, `tokenizer.json`, `vocabulary.json` 또는 `vocabulary.txt`가 모두 있어야 한다. 파일럿은 모델 가중치 512 MiB까지 허용한다. [고정 버전 1.2.1](https://pypi.org/project/faster-whisper/1.2.1/)의 [생성자](https://github.com/SYSTRAN/faster-whisper/blob/v1.2.1/faster_whisper/transcribe.py)는 토크나이저가 없으면 원격 기본값으로 돌아갈 수 있으므로, 먼저 모든 필수 파일을 확인하고 토크나이저와 모델을 바이트로 넘긴다. 전처리 파일이 없어도 고정 기본값을 바이트로 제공한다. 파일이 있는 경우에는 16 kHz 입력과 맞지 않는 시간축 설정을 거부한다.
 
-합성 WAV·AAC M4A 및 대체 엔진으로 CLI와 데스크톱 경로의 파일 경계, 타임스탬프, 기존 가져오기를 검증한다. 실제 발화 정확도, Apple Silicon 실행, 무음 반복률, 용어 힌트의 효과는 검증 결과 없이 주장하지 않는다. 용어 힌트는 기본 입력과 분리하고, 같은 샘플을 힌트 전후로 비교한 뒤 적용 여부를 결정한다.
+합성 MP3·WAV·AAC M4A 및 대체 엔진으로 CLI와 데스크톱 경로의 파일 경계, 타임스탬프, 기존 가져오기를 검증한다. 실제 발화 정확도, Apple Silicon 실행, 무음 반복률, 용어 힌트의 효과는 검증 결과 없이 주장하지 않는다. 용어 힌트는 기본 입력과 분리하고, 같은 샘플을 힌트 전후로 비교한 뒤 적용 여부를 결정한다.

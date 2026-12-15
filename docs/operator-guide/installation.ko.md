@@ -68,7 +68,7 @@ python -m compileall -q src
 
 기본 Core 번들에는 로컬 전사 의존성이 없습니다. Apple Silicon과 Python 3.12
 환경에서 [전사용 Core 빌드 명령](installation.md#optional-apple-silicon-transcription-sidecar-developer-build)을
-사용하세요. 진단은 번들에 포함된 의존성, 음성 구간 감지, 합성 AAC 디코딩을
+사용하세요. 진단은 번들에 포함된 의존성, 음성 구간 감지, 합성 AAC·MP3 디코딩을
 확인합니다. 한국어 인식 품질이나 서명된 데스크탑 설치판의 동작을 확인하는
 검사는 아닙니다. 실제 전사는 호환되는 로컬 음성 모델을 별도로 지정해야 합니다.
 

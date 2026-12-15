@@ -6,15 +6,24 @@ import io
 import json
 import sys
 import wave
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from syllva import stt_local
 from syllva.cli.main import main
 from syllva.intake.v2 import LocalIntake
 from syllva.library.blobs import BlobStore
-from syllva.stt_local import LocalWhisper, RATE, Recording, Segment, TranscriptionRefused, read_wav, render, transcribe_file
+from syllva.stt_local import (
+    RATE,
+    LocalWhisper,
+    Recording,
+    Segment,
+    TranscriptionRefused,
+    read_wav,
+    render,
+    transcribe_file,
+)
 
 
 class Engine:
@@ -131,10 +140,19 @@ def test_pinned_provider_gets_local_bytes_not_paths_or_remote_ids(tmp_path, monk
             assert divisor == 32768
             return self
 
-    monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace(float32=array, frombuffer=lambda *_a, **_k: FloatArray()))
+    windows, models = [], []
+
+    def frombuffer(pcm, *, dtype):
+        assert dtype == "<i2"
+        windows.append((len(pcm) // 2, pcm[0]))
+        return FloatArray()
+
+    monkeypatch.setitem(sys.modules, "numpy", SimpleNamespace(float32=array, frombuffer=frombuffer))
+    replies = [[Segment(0, 1, "Synthetic output")]]
 
     class Model:
         def __init__(self, model_name, **options):
+            models.append(model_name)
             assert model_name == "syllva-local-snapshot"
             assert options["local_files_only"] is True
             assert sorted(options["files"]) == [
@@ -147,10 +165,30 @@ def test_pinned_provider_gets_local_bytes_not_paths_or_remote_ids(tmp_path, monk
 
         def transcribe(self, audio, **options):
             assert isinstance(audio, FloatArray) and options["language"] == "ko" and options["vad_filter"]
-            return iter([Segment(0, 1, "Synthetic output")]), None
+            return iter(replies.pop(0)), None
 
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=Model))
-    assert render(Recording(b"\x00\x00" * RATE, RATE), LocalWhisper(tmp_path)) == "[00:00:00] Synthetic output\n"
+    assert 0 < stt_local.WINDOW_SECONDS <= 300
+    engine = LocalWhisper(tmp_path)
+    assert render(Recording(bytes(2 * RATE), RATE), engine) == "[00:00:00] Synthetic output\n"
+
+    monkeypatch.setattr(stt_local, "WINDOW_SECONDS", 1)
+    raw = b"\x01\x00" * RATE + bytes(2 * RATE) + b"\x02\x00" * (RATE // 2)
+    recording = Recording(raw, 2 * RATE + RATE // 2)
+    replies.extend([[Segment(0, 1, "처음")], [], [Segment(.2, .5, "마지막")]])
+    assert render(recording, engine) == "[00:00:00] 처음\n[00:00:02] 마지막\n"
+    assert windows == [(RATE, 0), (RATE, 1), (RATE, 0), (RATE // 2, 2)] and len(models) == 2
+
+    # Times valid on the full timeline but outside this particular window must fail.
+    for bad in (Segment(-.1, .1, "negative"), Segment(.5, 1.1, "overrun")):
+        replies.extend([[Segment(0, .5, "처음")], [bad]])
+        with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+            render(recording, engine)
+
+    # Revoked session in a silent window: no later inference, no partial draft.
+    replies.extend([[Segment(0, .5, "처음")], []])
+    with pytest.raises(TranscriptionRefused, match="STT_SESSION_ENDED"):
+        render(recording, engine, active=lambda: bool(replies))
 
 
 def test_late_destination_conflict_does_not_overwrite(tmp_path):

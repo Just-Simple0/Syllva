@@ -37,7 +37,14 @@ def _check() -> None:
         container.mux(stream.encode(None))
     decoded = read_audio_stream(io.BytesIO(target.getvalue()), ".m4a")
     if not RATE <= decoded.frames < RATE + 500 or not any(decoded.pcm):
-        raise RuntimeError("unexpected decoded audio")
+        raise RuntimeError("unexpected decoded AAC")
+
+    # MPEG-2 Layer III, 64 kbps, 16 kHz mono, 576 silent samples per frame.
+    # A synthetic stream avoids requiring an encoder in the end-user bundle.
+    silent_mp3 = (b"\xff\xf3\x88\xc0" + bytes(284)) * 25
+    decoded = read_audio_stream(io.BytesIO(silent_mp3), ".mp3")
+    if decoded.frames != 25 * 576 or decoded.pcm != bytes(25 * 576 * 2):
+        raise RuntimeError("unexpected decoded MP3")
 
 
 def self_check() -> dict[str, bool | str]:
@@ -45,4 +52,4 @@ def self_check() -> dict[str, bool | str]:
         _check()
     except Exception as exc:  # noqa: BLE001 - report no user data or local paths
         return {"ok": False, "detail": type(exc).__name__}
-    return {"ok": True, "detail": "CPU int8, tokenizer, local VAD and AAC decode"}
+    return {"ok": True, "detail": "CPU int8, tokenizer, local VAD, AAC and MP3 decode"}

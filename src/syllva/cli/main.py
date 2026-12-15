@@ -181,8 +181,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(handler=_intake_simple(name))
     intake.add_parser("run", help="recover, classify and process what is pending").set_defaults(handler=_intake_run)
 
-    speech = sub.add_parser("transcribe", help="convert an existing WAV or AAC M4A into timestamped Markdown offline")
-    speech.add_argument("recording", type=Path, help="local WAV (16 kHz, 16-bit PCM, mono) or AAC M4A")
+    speech = sub.add_parser("transcribe", help="convert an existing WAV, AAC M4A or MP3 into timestamped Markdown offline")
+    speech.add_argument("recording", type=Path, help="local WAV (16 kHz, 16-bit PCM, mono), AAC M4A or MP3; both 200 MiB and 120 min limits apply")
     speech.add_argument("--model-dir", required=True, type=Path, help="existing local multilingual CTranslate2 model")
     speech.add_argument("--output", required=True, type=Path, help="new Markdown file (never overwritten)")
     speech.add_argument("--language", choices=("ko", "en", "auto"), default="ko")
