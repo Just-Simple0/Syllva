@@ -1,4 +1,4 @@
-# Local practice: one manually authored multiple-choice question
+# Local practice: authoring multiple-choice questions
 
 Select an exam that has a current, explicitly confirmed scope. Enter one
 question with choices, an answer and an explanation, and choose one exact part
@@ -35,10 +35,26 @@ newer database intact rather than treating the old build as a lossless rollback.
 
 On a confirmed exam without a saved practice set, use **문항 추가** to stage
 questions and **문제 세트 저장** to save them together. The local pilot
-accepts up to ten manually authored questions within the existing set
-storage limit. Every question needs its own exact source selection from
-the confirmed exam. One saved set per revision is still the rule;
-existing one-question sets and submissions are not replaced or rewritten.
+accepts up to ten questions within the existing set storage limit. Every
+question needs its own exact source selection from the confirmed exam.
+One saved set per revision is still the rule; existing one-question sets
+and submissions are not replaced or rewritten.
+
+Manual entries can be mixed with drafts pasted one at a time. Preview the
+selected excerpt, review the returned JSON, explicitly fill the empty form,
+check the wording and answer, then stage that question. Staging is local to
+the editor until the separate save. If saving is refused, use **꺼내서 수정**
+to move a question back to the form or remove it and review a new draft.
+Editing does not transfer a draft to another source.
+
+For `POST /api/study/practice/{exam}/author`, one question still uses the
+flat form with `revision` and an optional `draft_basis`. A batch is exactly
+`{revision, questions: [...]}` (2–10 items); only the reviewed items carry
+their own `draft_basis` alongside their exact `locator`. A batch-wide basis
+is invalid. Each supplied basis must match the current session, confirmation
+and source chunk in the same transaction before any insert. Bases are not
+stored. They guard reviewed source selection, not the provenance of manually
+entered text. The learner projection is unchanged.
 
 Choices can be left blank. A submission grades the whole set atomically
 and records question outcomes separately. The desktop shows the score,

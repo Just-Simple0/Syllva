@@ -1598,25 +1598,65 @@ function bindPractice() {
     feedback.hidden = false;
   }
 
+  function sameLocator(left, right) {
+    return ["material_id", "unit", "start", "end", "part"].every((key) => left[key] === right[key]);
+  }
+
+  function editorEmpty() {
+    return authorFields.every((key) => get(key).value === "");
+  }
+
+  function fillEditor(question, reviewed) {
+    get("question").value = question.question;
+    get("options").value = question.choices.join("\n");
+    get("correct").value = String(question.correct_choice + 1);
+    get("explanation").value = question.explanation;
+    appliedDraft = reviewed;
+  }
+
+  function resetEditor() {
+    appliedDraft = null;
+    clearDraftContext();
+    author.reset();
+  }
+
   function renderStagedQuestions() {
     const list = get("staged");
     clear(list);
     for (const [index, item] of stagedQuestions.entries()) {
-      const li = el("li", item.question);
+      const li = el("li", (item.draft_basis ? "[검토한 초안] " : "") + item.question + " · " + locatorLabel(item.locator));
+      const edit = el("button", "꺼내서 수정", { type: "button" });
+      edit.addEventListener("click", () => {
+        if (!canAuthor()) return;
+        if (!editorEmpty() || draftPacket) {
+          show("입력 중인 문항을 먼저 추가하거나 입력란을 비우세요.");
+          return;
+        }
+        const selected = snapshot.locators.findIndex((loc) => sameLocator(loc, item.locator));
+        if (selected < 0) {
+          show("이 문항의 근거를 현재 범위에서 찾을 수 없습니다.");
+          return;
+        }
+        locator.value = String(selected);
+        fillEditor(item, item.draft_basis ? { locator: item.locator, basis: item.draft_basis } : null);
+        stagedQuestions.splice(index, 1);
+        renderStagedQuestions();
+        show("문항을 입력란으로 옮겼습니다. 다시 추가하면 맨 뒤에 놓입니다.");
+      });
       const remove = el("button", "삭제", { type: "button" });
       remove.addEventListener("click", () => {
         if (busy) return;
         stagedQuestions.splice(index, 1);
         renderStagedQuestions();
       });
-      li.appendChild(remove);
+      li.append(edit, remove);
       list.appendChild(li);
     }
     get("stage").disabled = stagedQuestions.length >= 10;
   }
 
   let sourceEpoch = 0, sourceUncertain = false;
-  let draftTurn = 0, draftPacket = null, draftReviewed = null, appliedBasis = null;
+  let draftTurn = 0, draftPacket = null, draftReviewed = null, appliedDraft = null;
   function clearDraftContext() {
     ++draftTurn;
     draftPacket = null;
@@ -1660,7 +1700,7 @@ function bindPractice() {
     } else {
       author.reset();
       stagedQuestions = [];
-      appliedBasis = null;
+      appliedDraft = null;
     }
     renderStagedQuestions();
     clear(history);
@@ -1736,7 +1776,7 @@ function bindPractice() {
         id: attemptId, answers: new Map(Array.from(choices.querySelectorAll("input:checked"), (input) => [input.name, input.value])),
       },
       authoring: author.hidden ? null : {
-        fields: authorFields.map((key) => get(key).value), staged: stagedQuestions.slice(), basis: appliedBasis,
+        fields: authorFields.map((key) => get(key).value), staged: stagedQuestions.slice(), reviewed: appliedDraft,
         locator: locator.value === "" ? null : snapshot.locators[Number(locator.value)],
       },
     };
@@ -1753,13 +1793,12 @@ function bindPractice() {
     }
     if (saved.authoring && !author.hidden) {
       stagedQuestions = saved.authoring.staged;
-      appliedBasis = saved.authoring.basis;
+      appliedDraft = saved.authoring.reviewed;
       renderStagedQuestions();
       for (const [i, field] of authorFields.entries()) get(field).value = saved.authoring.fields[i];
       const selected = saved.authoring.locator;
       if (selected) {
-        const index = snapshot.locators.findIndex((item) => ["material_id", "unit", "start", "end", "part"]
-          .every((key) => item[key] === selected[key]));
+        const index = snapshot.locators.findIndex((item) => sameLocator(item, selected));
         if (index >= 0) locator.value = String(index);
       }
     }
@@ -1778,7 +1817,7 @@ function bindPractice() {
     const next = result.data;
     if (!next.current || snapshot?.revision !== next.revision) {
       author.reset();
-      appliedBasis = null;
+      appliedDraft = null;
       stagedQuestions = [];
       clearAttempt();
       clearFeedback();
@@ -1815,7 +1854,7 @@ function bindPractice() {
     if (exam.value !== activeExam) {
       retainedInput = null;
     }
-    appliedBasis = null;
+    appliedDraft = null;
     activeExam = exam.value;
     busy = false;
     snapshot = null;
@@ -1904,7 +1943,7 @@ function bindPractice() {
   }
 
   function authorQuestion() {
-    const options = normalizeChoices(get("options").value.split(/\r?\n/), appliedBasis !== null);
+    const options = normalizeChoices(get("options").value.split(/\r?\n/), appliedDraft !== null);
     const correct = get("correct").valueAsNumber - 1;
     const selected = locator.value === "" ? null : snapshot.locators[Number(locator.value)];
     const question = get("question").value.trim(), explanation = get("explanation").value.trim();
@@ -1913,7 +1952,12 @@ function bindPractice() {
       show("문제, 서로 다른 보기 2~8개, 정답 번호, 해설, 근거 구간을 확인하세요.");
       return null;
     }
+    if (appliedDraft && !sameLocator(selected, appliedDraft.locator)) {
+      show("검토한 초안의 원래 근거를 다시 선택하거나 입력란을 비우고 새 초안을 검토하세요.");
+      return null;
+    }
     return { question, choices: options, correct_choice: correct, explanation: explanation,
+      ...(appliedDraft ? { draft_basis: appliedDraft.basis } : {}),
       locator: { material_id: selected.material_id, unit: selected.unit, start: selected.start,
         end: selected.end, part: selected.part } };
   }
@@ -1922,9 +1966,12 @@ function bindPractice() {
     return !busy && snapshot?.current && !snapshot.authored && !author.hidden && !attemptId;
   }
 
+  get("clear-editor").addEventListener("click", () => {
+    if (canAuthor()) resetEditor();
+  });
   locator.addEventListener("change", () => {
     clearDraftContext();
-    if (!stagedQuestions.length && authorFields.every((key) => get(key).value === "")) appliedBasis = null;
+    if (editorEmpty()) appliedDraft = null;
   });
   get("draft-context").addEventListener("click", () => {
     if (!canAuthor() || noteSourceMutations || sourceUncertain || locator.value === "") return;
@@ -1937,6 +1984,7 @@ function bindPractice() {
       if (!isCurrent(expected) || draftRequest !== draftTurn || locator.value !== index) return;
       if (!result.ok) throw new Error("draft context refused");
       const data = result.data;
+      if (typeof data.basis !== "string" || !data.basis) throw new Error("missing draft basis");
       draftPacket = { revision, locator: selected, basis: data.basis };
       get("draft-prompt").value = [
         "아래 인용 자료만 근거로 한국어 객관식 문제 한 개를 작성해 주세요.",
@@ -1956,8 +2004,11 @@ function bindPractice() {
     if (!canAuthor() || noteSourceMutations || sourceUncertain || !draftPacket) return;
     const raw = get("draft-return").value;
     if (!raw.trim() || (apply && draftReviewed !== raw)) return;
-    const noManualInput = () => !stagedQuestions.length && !authorFields.some((key) => get(key).value !== "");
-    if (apply && !noManualInput()) {
+    if (apply && stagedQuestions.length >= 10) {
+      show("문제 세트는 최대 10문항까지 저장할 수 있습니다.");
+      return;
+    }
+    if (apply && !editorEmpty()) {
       show("입력 중인 문항을 덮어쓰지 않았습니다. 빈 입력란에서만 초안을 채울 수 있습니다.");
       return;
     }
@@ -1986,17 +2037,13 @@ function bindPractice() {
         draftReviewed = raw;
         return;
       }
-      if (!noManualInput()) {
+      if (!editorEmpty()) {
         show("검토 중 입력한 문항을 덮어쓰지 않았습니다.");
         return;
       }
-      get("question").value = draft.question;
-      get("options").value = draft.choices.join("\n");
-      get("correct").value = String(draft.correct_choice + 1);
-      get("explanation").value = draft.explanation;
-      appliedBasis = packet.basis;
+      fillEditor(draft, packet);
       clearDraftContext();
-      show("초안을 입력란에 채웠습니다. 내용과 정답을 확인한 뒤 직접 저장하세요.");
+      show("내용과 정답을 확인하세요. 다른 문항과 묶으려면 문항 추가를 누르세요.");
     });
   }
   get("draft-review").addEventListener("click", () => reviewReturnedDraft(false));
@@ -2004,15 +2051,10 @@ function bindPractice() {
 
   get("stage").addEventListener("click", () => {
     if (!canAuthor() || stagedQuestions.length >= 10) return;
-    if (appliedBasis) {
-      show("검토한 AI 초안은 한 문항씩 저장하세요.");
-      return;
-    }
     const question = authorQuestion();
     if (!question) return;
     stagedQuestions.push(question);
-    clearDraftContext();
-    author.reset();
+    resetEditor();
     renderStagedQuestions();
     show(stagedQuestions.length + "문항을 추가했습니다. 아직 저장하지 않았습니다.");
   });
@@ -2021,6 +2063,10 @@ function bindPractice() {
     event.preventDefault();
     if (!canAuthor()) return;
     const questions = stagedQuestions.slice();
+    if (questions.length && appliedDraft) {
+      show("검토한 초안은 문항 추가를 누른 뒤 세트로 저장하세요.");
+      return;
+    }
     if (authorFields.some((key) => get(key).value.trim()) || locator.value !== "" || !questions.length) {
       const entered = authorQuestion();
       if (!entered) return;
@@ -2032,15 +2078,17 @@ function bindPractice() {
     }
     void run(async (expected) => {
       const result = await api("POST", base() + "/author", {
-        revision: snapshot.revision, ...(appliedBasis ? { draft_basis: appliedBasis } : {}),
+        revision: snapshot.revision,
         ...(questions.length === 1 ? questions[0] : { questions }),
       });
       if (!isCurrent(expected)) return;
-      if (!result.ok) throw new Error("author refused");
+      if (!result.ok) {
+        show("저장을 확인하지 못했습니다. 입력한 문항은 그대로입니다. 확정 범위와 각 문항의 근거, 분량을 확인하세요.");
+        return;
+      }
       stagedQuestions = [];
-      appliedBasis = null;
-      clearDraftContext();
-      author.reset();
+      renderStagedQuestions();
+      resetEditor();
       author.hidden = true;
       snapshot = { ...snapshot, authored: true };
       await refreshAfterWrite(expected, "문제를 저장했습니다.");

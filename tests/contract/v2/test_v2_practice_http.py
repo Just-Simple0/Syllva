@@ -247,7 +247,7 @@ def test_local_attempt_has_no_spoilers_and_survives_stale_scope(study, v2_db, mo
     assert {x["outcome"] for x in latest["attempts"]} == {"WRONG", "UNANSWERED"}
 
 
-@pytest.mark.parametrize("scenario", ["acknowledged", "lose-draft-response", "revision-change", "mock"])
+@pytest.mark.parametrize("scenario", ["acknowledged", "lose-draft-response", "revision-change", "mock", "mixed", "reviewed"])
 def test_practice_desktop_flow_omits_answers_and_fences_delayed_feedback(scenario: str) -> None:
     import os
     import shutil
@@ -256,7 +256,8 @@ def test_practice_desktop_flow_omits_answers_and_fences_delayed_feedback(scenari
 
     root = Path(__file__).resolve().parents[3]
     node = shutil.which("node")
-    harness = root / "tests/ui" / ("mock_exam_harness.cjs" if scenario == "mock" else "practice_harness.cjs")
+    mock = scenario in {"mock", "mixed", "reviewed"}
+    harness = root / "tests/ui" / ("mock_exam_harness.cjs" if mock else "practice_harness.cjs")
     if node is None or not (harness.parent / "node_modules/jsdom").is_dir():
         if os.environ.get("CI"):
             pytest.fail("practice desktop regression requires node and jsdom")
@@ -264,7 +265,8 @@ def test_practice_desktop_flow_omits_answers_and_fences_delayed_feedback(scenari
     subprocess.run([node, str(harness), str(root / "src/syllva/ui/static"), scenario], check=True, timeout=10)
 
 
-def test_mock_exam_grades_three_questions_and_fences_stale_feedback(study, v2_db, monkeypatch):  # noqa: F811 - fixture injection
+@pytest.fixture
+def confirmed_mock(study, v2_db):  # noqa: F811 - fixture injection
     intake, coverage, _, chapter, other = study
     coverage.record("NET-S01", chapter, 1, "PAGE", 1, 2)
     coverage.record("NET-S02", chapter, 1, "PAGE", 3, 3)
@@ -278,10 +280,12 @@ def test_mock_exam_grades_three_questions_and_fences_stale_feedback(study, v2_db
     secret = bytes(range(32))
     gate = GateService(v2_db.writer(), lambda _: True, secret=Secret(secret), shell_version="test",
                        exam_target=lambda writer, key: ExamDrafts(writer, intake.blobs).confirmation_target(key))
-    nonce = gate.begin("synthetic", "main", "CONFIRM_EXAM_SCOPE", exam, {"exam_id": exam, "material_ids": [chapter]})
-    signature = base64.urlsafe_b64encode(mac.compute(
-        secret, nonce, str(gate.view(nonce, "main")["request_hash"]))).decode().rstrip("=")
-    assert gate.confirm(nonce, "main", signature)["status"] == "COMMITTED"
+
+    def confirm():
+        nonce = gate.begin("synthetic", "main", "CONFIRM_EXAM_SCOPE", exam, {"exam_id": exam, "material_ids": [chapter]})
+        signature = base64.urlsafe_b64encode(mac.compute(
+            secret, nonce, str(gate.view(nonce, "main")["request_hash"]))).decode().rstrip("=")
+        assert gate.confirm(nonce, "main", signature)["status"] == "COMMITTED"
 
     def fresh(label="main"):
         sessions = SessionStore()
@@ -292,6 +296,71 @@ def test_mock_exam_grades_three_questions_and_fences_stale_feedback(study, v2_db
             "/api/session", json={"bootstrap": sessions.issue_bootstrap(label)}).json()["csrf"]
         return client
 
+    confirm()
+    return exam, revision, drafts, draft, confirm, fresh, other
+
+
+@pytest.mark.parametrize("two_reviewed", [False, True], ids=["manual-and-reviewed", "two-reviewed"])
+def test_mock_seal_checks_each_reviewed_basis_before_writing(confirmed_mock, v2_db, two_reviewed):
+    exam, revision, drafts, draft, confirm, fresh, _ = confirmed_mock
+    client = fresh()
+    path = "/api/study/practice/" + exam
+    first, second, _ = sorted(client.get(path).json()["locators"], key=lambda loc: loc["start"])
+    author = path + "/author"
+
+    def reviewed(loc):
+        context = {"revision": revision, "locator": loc}
+        basis = client.post(path + "/draft-context", json=context).json()["basis"]
+        text = {"question": f"Page {loc['start']}?", "choices": ["A", "B"], "correct_choice": 1,
+                "explanation": "Private explanation"}
+        result = client.post(path + "/draft-context", json={**context, "basis": basis, "draft": json.dumps(text)})
+        return {**result.json()["draft"], "draft_basis": basis}
+
+    # Same session and locator, but the earlier revision's native confirmation is obsolete.
+    old_second = reviewed(second)
+    _, revision = drafts.save({**draft, "exam_id": exam, "expected_revision": revision, "notice_revision": "Revised"})
+    confirm()
+    before = v2_db.connection.total_changes
+    q1 = reviewed(first) if two_reviewed else {
+        "question": "Manual?", "choices": ["No", "Yes"], "correct_choice": 0,
+        "explanation": "Private explanation", "locator": first,
+    }
+    q2 = {**reviewed(second), "question": "Human edit?"}
+    assert old_second["draft_basis"] != q2["draft_basis"]
+    body = {"revision": revision, "questions": [q1, q2]}
+    for invalid in (
+        {**body, "questions": [q1, old_second]},
+        {**body, "questions": [q1, {**q2, "locator": first}]},
+        {**body, "questions": [q1, {**q2, "basis": q2["draft_basis"]}]},
+        {**body, "draft_basis": q2["draft_basis"]},
+        {**body, "questions": [q2]},
+        {**body, "questions": [q2] * 11},
+        {**body, "questions": [q1, None]},
+    ):
+        assert client.post(author, json=invalid).status_code == 409
+    for malformed in (None, False, [], {}, "", 1):
+        bad = {**body, "questions": [q1, {**q2, "draft_basis": malformed}]}
+        assert client.post(author, json=bad).status_code == 409
+    duplicate = json.dumps(body).replace('"draft_basis":', '"draft_basis": null, "draft_basis":')
+    assert client.post(author, content=duplicate, headers={"Content-Type": "application/json"}).status_code == 400
+    assert fresh("secondary").post(author, json=body).status_code == 409
+    assert v2_db.connection.total_changes == before
+    assert v2_db.connection.execute("SELECT count(*) FROM practice_sets").fetchone()[0] == 0
+    assert client.post(author, json=body).status_code == 201
+    assert client.post(author, json=body).status_code == 409
+    stored = v2_db.connection.execute("SELECT question_json FROM practice_sets").fetchone()[0]
+    assert json.loads(stored) == [{k: v for k, v in q.items() if k != "draft_basis"} for q in (q1, q2)]
+    start = client.post(path + "/start", json={"revision": revision, "retry_of": None}).json()
+    assert set(start) == {"attempt_id", "prompts"}
+    assert start["prompts"] == [
+        {"question_id": f"Q{i}", "text": q["question"], "choices": q["choices"]}
+        for i, q in enumerate((q1, q2), 1)
+    ]
+    assert client.get(path).json()["pending"] == start
+
+
+def test_mock_exam_grades_three_questions_and_fences_stale_feedback(confirmed_mock, v2_db, monkeypatch):
+    exam, revision, drafts, draft, _, fresh, other = confirmed_mock
     main = fresh()
     path = "/api/study/practice/" + exam
     locators = sorted(main.get(path).json()["locators"], key=lambda loc: loc["start"])
