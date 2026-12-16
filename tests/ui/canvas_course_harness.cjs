@@ -20,6 +20,13 @@ let delayNextList = false;
 const settings = { connected: true, display_name: "Original", origin: "https://canvas.example.edu",
                    courses: [{ canvas_course_id: "5678", course_key: "NET" }] };
 let connection = settings;
+const inventory = {
+  canvas_course_id: "5678", name: "Other", course_key: "NET", last: { status: "COMPLETE" },
+  archive: { saved: 1, total: 1, checked: 1 }, external_tool_count: 2,
+  briefing: { since: null, through: "2026-12-01T00:00:00Z", count: 0, changes: [] },
+};
+let acceptManual = false;
+let readStatus = () => route({ running: false, courses: [inventory] });
 w.fetch = async (url, init) => {
   calls.push([url, init]);
   if (url === "/api/session") return route({ csrf: "test-csrf", window_label: "main" });
@@ -46,9 +53,14 @@ w.fetch = async (url, init) => {
     return new Promise(resolve => delayed.push(resolve));
   }
   if (url === "/api/canvas/sync?automatic=1") return route({ started: true }, 202);
-  if (url === "/api/canvas/sync") return route({ error: "SYNC_RUNNING" }, 409);
-  if (url === "/api/canvas/status") return route({ running: false, courses: [] });
-  if (url === "/api/activities") return route({ activities: [] });
+  if (url === "/api/canvas/sync") {
+    return acceptManual ? route({ started: true }, 202) : route({ error: "SYNC_RUNNING" }, 409);
+  }
+  if (url === "/api/canvas/status") return readStatus();
+  if (url === "/api/activities") return route({ activities: [{
+    activity_id: "NET-A01", course_name: "Other", title: "Synthetic assignment", submission_status: "SUBMITTED",
+  }] });
+  if (url === "/api/gate/begin") return route({ nonce_id: "synthetic-submission" });
   if (url === "/api/library/items") return route({ items: [] });
   if (url === "/api/intake/candidates") return route({ candidates: [] });
   return route({ error: "NOT_FOUND" }, 404);
@@ -57,6 +69,11 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
 (async () => {
   try {
     await tick();
+    const briefing = () => doc.getElementById("canvas-briefing").textContent;
+    const external = /외부 도구 항목 2건 · Canvas 목록만 확인 · 원본 미보관/;
+    assert.match(briefing(), /첫 수집 기준/);
+    assert.match(briefing(), /첨부 원본 보관 1\/1건/);
+    assert.match(briefing(), external);
     const list = doc.getElementById("canvas-courses");
     const buttons = () => list.querySelectorAll('button[type="button"]');
     doc.getElementById("canvas-load").click();
@@ -82,24 +99,123 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
       ["/api/canvas/courses/1234", "POST", { basis: "a".repeat(64) }, "test-csrf"],
       ["/api/canvas/courses/5678", "PUT", { course_key: "NET" }, "test-csrf"],
     ]);
+    inventory.briefing.since = inventory.briefing.through;
     delayed[0](route({ course_key: "CV01" }));
     await tick();
     assert.equal(buttons().length, 1);
+    assert.match(briefing(), /변경이 없습니다/);
+    assert.match(briefing(), /첨부 원본 보관 1\/1건/);
+    assert.match(briefing(), external);
+    // A relink must retire the previous count even if refreshing the new scope fails.
+    readStatus = () => { throw new Error("status unavailable"); };
     delayed[1](route({ courses: [{ canvas_course_id: "5678", course_key: "NET" }] }));
     await tick();
+    assert.doesNotMatch(briefing(), /외부 도구 항목|첨부 원본 보관/);
     assert.equal(buttons().length, 0);
     assert.deepEqual(Array.from(list.querySelectorAll("input"), n => n.value), ["CV01", "NET"]);
     assert.equal(doc.getElementById("canvas-load").disabled, false);
     assert.equal(calls.filter(([url]) => url.startsWith("/api/canvas/sync")).length, 0);
     assert.match(doc.getElementById("status").textContent, /지금 동기화/);
+    readStatus = () => route({ running: false, courses: [{ ...inventory, last: { status: "INCOMPLETE" } }] });
     w.dispatchEvent(new w.Event("online"));
     await tick();
     assert.equal(calls.filter(([url]) => url === "/api/canvas/sync").length, 0);
     assert.equal(calls.filter(([url]) => url === "/api/canvas/sync?automatic=1").length, 1);
+    assert.match(briefing(), /마지막 완료 기준 · 첨부 원본 보관 1\/1건/);
+    assert.doesNotMatch(briefing(), /외부 도구 항목/);
+    readStatus = () => route({ running: false, courses: [{ ...inventory, external_tool_count: null }] });
     doc.getElementById("canvas-sync").click();
     await tick();
     assert.match(doc.getElementById("status").textContent, /끝난 뒤 지금 동기화를 다시 눌러/);
 
+    assert.doesNotMatch(briefing(), /외부 도구 항목/);
+    // The first run already finished server-side, but its terminal GET is in flight
+    // when the server admits a second sync. Only the post-admission read is current.
+    acceptManual = true;
+    const sync = doc.getElementById("canvas-sync");
+    let releaseOld;
+    readStatus = () => new Promise(resolve => { releaseOld = resolve; });
+    sync.click();
+    await tick();
+    assert.equal(typeof releaseOld, "function");
+    readStatus = () => route({ running: false, courses: [{
+      ...inventory, last: { status: "FAILED" }, external_tool_count: null,
+    }] });
+    sync.click();
+    await tick();
+    releaseOld(route({ running: false, courses: [inventory] }));
+    await tick();
+    assert.match(briefing(), /최근 확인 미완료/);
+    assert.match(briefing(), /마지막 완료 기준 · 첨부 원본 보관 1\/1건/);
+    assert.doesNotMatch(briefing(), /외부 도구 항목/);
+
+    // Keep the app's poll scheduling while making its two-second backoff test-fast.
+    const setTimeout = w.setTimeout.bind(w);
+    w.setTimeout = (resolve, ms) => setTimeout(resolve, ms === 2000 ? 1 : ms);
+    const syncWrites = () => calls.filter(([url]) => url === "/api/canvas/sync").length;
+
+    async function pollWith(read, expectedReads, check) {
+      let reads = 0;
+      const writes = syncWrites();
+      readStatus = async () => read(++reads);
+      sync.click();
+      for (let i = 0; i < 5; i++) await tick();
+      assert.equal(syncWrites(), writes + 1);
+      assert.equal(reads, expectedReads);
+      check();
+    }
+
+    // Recover from a server error and a rejected transport without another sync write.
+    await pollWith(read => {
+      if (read === 1) return route({ error: "UNAVAILABLE" }, 503);
+      if (read === 2) throw new Error("synthetic transport rejection");
+      return route({ running: false, courses: [inventory] });
+    }, 3, () => assert.match(briefing(), external));
+
+    await pollWith(read => read === 1 ? route({ error: "UNAVAILABLE" }, 503)
+      : route({ running: false, courses: [{ ...inventory, last: { status: "FAILED" }, external_tool_count: null }] }),
+    2, () => {
+      assert.match(briefing(), /최근 확인 미완료/);
+      assert.match(briefing(), /마지막 완료 기준 · 첨부 원본 보관 1\/1건/);
+      assert.doesNotMatch(briefing(), external);
+    });
+
+    await pollWith(() => route({ error: "UNAVAILABLE" }, 503), 3, () => {
+      assert.match(briefing(), /Canvas 확인 상태를 불러오지 못했습니다/);
+      assert.doesNotMatch(briefing(), external);
+    });
+    await pollWith(() => route({ error: "NOT_AUTHORIZED" }, 401), 1, () => {
+      assert.match(briefing(), /Canvas 확인 상태를 불러오지 못했습니다/);
+      assert.doesNotMatch(briefing(), external);
+    });
+
+    // A regular activity refresh can supersede a running poll read without replacing
+    // the poll. The original poll must continue to a terminal read after that refresh.
+    w.__TAURI__ = { core: { invoke: async (command, args) => {
+      assert.equal(command, "confirm_gate");
+      assert.equal(args.nonceId, "synthetic-submission");
+      return { status: "COMMITTED" };
+    } } };
+    let reads = 0, releasePoll;
+    const polling = { running: true, courses: [{ ...inventory, last: { status: "RUNNING" } }] };
+    readStatus = () => {
+      reads++;
+      if (reads === 1) return new Promise(resolve => { releasePoll = resolve; });
+      return reads === 2 ? route(polling) : route({ running: false, courses: [inventory] });
+    };
+    sync.click();
+    await tick();
+    assert.equal(reads, 1);
+    doc.querySelector("#activity-list button").click();
+    await tick();
+    assert.equal(reads, 2);
+    assert.match(briefing(), /Canvas를 확인하는 중/);
+    releasePoll(route(polling));
+    await tick();
+    assert.equal(reads, 3);
+    assert.match(briefing(), external);
+
+    readStatus = () => route({ running: false, courses: [] });
     const load = doc.getElementById("canvas-load");
     const forget = doc.getElementById("canvas-forget");
     const connect = doc.getElementById("canvas-form");
@@ -152,6 +268,29 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     await tick();
     assert.match(notice.textContent, /지금 동기화를 눌러 연결된 과목의 수집 결과를 확인/);
     assert.doesNotMatch(notice.textContent, /과목 불러오기/);
+
+    // A connection change actually retires the old poll rather than letting
+    // its superseded response trigger another read or restore the old count.
+    let releaseRetired, replacementReads = 0;
+    readStatus = () => new Promise(resolve => { releaseRetired = resolve; });
+    sync.click();
+    await tick();
+    assert.equal(typeof releaseRetired, "function");
+    readStatus = () => {
+      replacementReads++;
+      if (replacementReads === 1) return route({ running: false, courses: [] });
+      if (replacementReads === 2) return route({ running: true, courses: [] });
+      return route({ running: false, courses: [{ ...inventory, archive: null, external_tool_count: 3 }] });
+    };
+    await changeConnection();
+    await tick();
+    assert.equal(replacementReads, 3);  // replacement's own poll, not the retired waiter
+    assert.match(briefing(), /외부 도구 항목 3건/);
+    releaseRetired(route({ running: false, courses: [inventory] }));
+    await tick();
+    assert.equal(replacementReads, 3);
+    assert.match(briefing(), /외부 도구 항목 3건/);
+    assert.doesNotMatch(briefing(), /외부 도구 항목 2건|첨부 원본 보관/);
   } finally {
     dom.window.close();
   }

@@ -162,6 +162,13 @@ class CanvasSync:
                 "SELECT k.canvas_course_id, k.name, c.course_key, "
                 "a.id AS attempt_id, a.status, a.reason, a.started_at, a.finished_at, a.items, "
                 "b.briefing_json, b.archive_expected, (b.id IS NOT NULL) AS auto_eligible, "
+                # The mirror survives a relink. Count only when this binding's latest
+                # attempt committed it; a retained older briefing is not current proof.
+                # Expose confirmed entries only; absence is not an all-clear.
+                "CASE WHEN a.id = b.id THEN (SELECT nullif(count(*), 0) FROM canvas_items i "
+                "WHERE i.canvas_profile_id = p.profile_id AND i.canvas_course_id = k.canvas_course_id "
+                "AND i.kind = 'MODULE_ITEM' AND i.active = 1 AND i.item_type = 'ExternalTool') "
+                "END AS external_tool_count, "
                 "d.id AS archive_change_id, d.finished_at AS archive_change_checked, "
                 "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id) AS archive_checked, "
                 "(SELECT count(*) FROM canvas_files WHERE collection_id = b.id AND status IN ('STORED','UNCHANGED')) AS archive_saved, "
@@ -200,7 +207,7 @@ class CanvasSync:
                                    "previous": row["archive_change_id"] != row["attempt_id"],
                                    "changes": [dict(item) for item in changes]}
             courses.append({"canvas_course_id": row["canvas_course_id"], "name": row["name"], "archive": archive,
-                            "archive_changes": archive_changes,
+                            "external_tool_count": row["external_tool_count"], "archive_changes": archive_changes,
                             "course_key": row["course_key"], "auto_eligible": bool(row["auto_eligible"]),
                             "last": {k: row[k] for k in keys} if row["attempt_id"] is not None else None,
                             "briefing": json.loads(row["briefing_json"]) if row["briefing_json"] else None,

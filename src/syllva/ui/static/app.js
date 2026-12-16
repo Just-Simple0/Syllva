@@ -905,6 +905,7 @@ async function changeCanvasConnection(method, endpoint, body, success, failure) 
   if (canvasConnectionChanging) return;
   canvasConnectionChanging = true;
   // A settings action retires the old list, including in-flight responses.
+  retireCanvasBriefing();
   canvasCourseView = { loading: false, writes: 0 };
   renderCanvasCourses([]);
   updateCanvasCourseLoad();
@@ -924,6 +925,7 @@ async function changeCanvasConnection(method, endpoint, body, success, failure) 
     for (const control of controls) control.disabled = false;
     updateCanvasCourseLoad();
   }
+  retireCanvasBriefing();
   await loadActivities();
 }
 
@@ -954,6 +956,7 @@ function renderCanvasCourse(course) {
       const result = await api(method, "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id), body);
       if (!current()) return;
       if (!result.ok) {
+        if (result.status >= 500 || result.data.error === "CONNECTION_CHANGED") retireCanvasBriefing();
         const hints = {
           COURSE_SELECTION_CHANGED: "과목 정보나 학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
           CONNECTION_CHANGED: "학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
@@ -966,10 +969,14 @@ function renderCanvasCourse(course) {
         : result.data.courses.find((item) => item.canvas_course_id === course.canvas_course_id)?.course_key;
       course.linked_course_key = saved || null;
       applied = true;
+      retireCanvasBriefing();
       show(saved ? "과목을 연결했습니다. 지금 동기화를 눌러 수집을 시작하세요." : "연결을 해제했습니다.");
       await loadActivities();
     } catch {
-      if (!applied && current()) show("연결 상태를 확인하지 못했습니다. Canvas 과목을 다시 불러오세요.");
+      if (!applied && current()) {
+        retireCanvasBriefing();
+        show("연결 상태를 확인하지 못했습니다. Canvas 과목을 다시 불러오세요.");
+      }
     } finally {
       busy = false;
       view.writes -= 1;
@@ -1145,13 +1152,18 @@ function renderBriefing(status) {
       card.appendChild(el("p", "이전에 확인된 변경 " + previous.count + "건: " + previous.since + " → " + previous.through));
       appendBriefingChanges(card, previous);
     }
+    const current = !status.running && !status.error && last?.status === "COMPLETE";
     const archive = course.archive;
     if (archive && archive.total) {
       const pending = archive.total - archive.checked;
-      card.appendChild(el("p", "첨부 원본 보관 " + archive.saved + "/" + archive.total + "건"
+      card.appendChild(el("p", (current ? "" : "마지막 완료 기준 · ") + "첨부 원본 보관 " + archive.saved + "/" + archive.total + "건"
         + (archive.skipped ? " · 지원하지 않거나 제한됨 " + archive.skipped + "건" : "")
         + (archive.failed ? " · 확인 실패 " + archive.failed + "건" : "")
         + (pending > 0 ? " · 아직 확인하지 않음 " + pending + "건" : "")));
+    }
+    const external = course.external_tool_count;
+    if (current && Number.isSafeInteger(external) && external > 0) {
+      card.appendChild(el("p", "외부 도구 항목 " + external + "건 · Canvas 목록만 확인 · 원본 미보관"));
     }
     const files = course.archive_changes;
     if (files?.changes?.length) {
@@ -1216,16 +1228,29 @@ function appendBriefingChanges(card, briefing) {
 }
 
 let canvasReadSequence = 0;
+const RETRY_CANVAS_STATUS = Symbol();
+const SUPERSEDED_CANVAS_STATUS = Symbol();
+const CANVAS_STATUS_MAX_RETRIES = 2;
 
-async function loadActivities() {
+function retireCanvasBriefing() {
+  // A late read or a failed refresh must not restore another binding's inventory.
+  ++canvasReadSequence;
+  if (canvasRefresh) canvasRefresh.retired = true;
+  clear(document.getElementById("canvas-briefing"));
+}
+
+async function loadActivities({ polling = false, retryStatus = false } = {}) {
   const sequence = ++canvasReadSequence;
-  const [activities, status] = await Promise.all([api("GET", "/api/activities"), api("GET", "/api/canvas/status")]);
-  if (sequence !== canvasReadSequence) return status.ok ? status.data : null;
-  if (activities.ok) {
+  const [activities, status] = await Promise.all([
+    api("GET", "/api/activities").catch(() => null), api("GET", "/api/canvas/status").catch(() => null),
+  ]);
+  if (sequence !== canvasReadSequence) return polling ? SUPERSEDED_CANVAS_STATUS : null;
+  if (activities?.ok) {
     renderActivities(activities.data.activities || []);
   }
-  if (!status.ok) {
+  if (!status?.ok || typeof status.data?.running !== "boolean" || !Array.isArray(status.data?.courses)) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
+    if (retryStatus && (!status || status.status >= 500)) return RETRY_CANVAS_STATUS;
     observeNoteCanvasStatus(null);
     return null;
   }
@@ -1251,7 +1276,7 @@ function observeNoteCanvasStatus(snapshot) {
     if (!observedNoteSync) observedNoteSync = beginNoteSourceMutation();
     // A standalone status read can discover a run without an existing poll loop.
     queueMicrotask(() => {
-      if (observedNoteSync && !canvasRefresh) void pollCanvas().catch(() => {});
+      if (observedNoteSync && (!canvasRefresh || canvasRefresh.retired)) void pollCanvas().catch(() => {});
     });
   } else if (observedNoteSync) {
     observedNoteSync(!snapshot.error);
@@ -1265,22 +1290,48 @@ function observeNoteCanvasStatus(snapshot) {
 
 let canvasRefresh = null;
 
-function pollCanvas() {
-  if (!canvasRefresh) {
-    canvasRefresh = (async () => {
-      for (let i = 0; i < 60; i++) {
-        const snapshot = await loadActivities();
-        if (!snapshot || !snapshot.running) {
-          return snapshot;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 2000));
+function pollCanvas({ fresh = false } = {}) {
+  const prior = canvasRefresh && !canvasRefresh.retired ? canvasRefresh : null;
+  if (prior && !fresh) return prior.promise;
+  // A sync response can arrive while the preceding run's terminal GET is still
+  // pending. Read again after admission; older callers follow the newer poll.
+  if (fresh) retireCanvasBriefing();
+  const poll = {};
+  poll.promise = (async () => {
+    let readFailures = 0;
+    for (let i = 0; i < 60; i++) {
+      if (poll.successor) return poll.successor;
+      if (poll.retired) return null;
+      // A brief loss of the status GET does not settle a run or resubmit a sync.
+      const snapshot = await loadActivities({ polling: true, retryStatus: readFailures < CANVAS_STATUS_MAX_RETRIES });
+      if (poll.successor) return poll.successor;
+      if (poll.retired) return null;
+      if (snapshot === RETRY_CANVAS_STATUS) {
+        readFailures++;
+      } else if (snapshot !== SUPERSEDED_CANVAS_STATUS) {
+        // An unrelated activity refresh may own rendering, but not this poll.
+        readFailures = 0;
+        if (!snapshot || !snapshot.running) return snapshot;
       }
-      observeNoteCanvasStatus(null);
-      return null;
-    })().catch((error) => { observeNoteCanvasStatus(null); throw error; })
-      .finally(() => { canvasRefresh = null; });
-  }
-  return canvasRefresh;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    if (poll.successor) return poll.successor;
+    if (!poll.retired) observeNoteCanvasStatus(null);
+    return null;
+  })().catch((error) => {
+    if (poll.successor) return poll.successor;
+    if (poll.retired) return null;
+    observeNoteCanvasStatus(null);
+    throw error;
+  }).finally(() => {
+    if (canvasRefresh === poll) {
+      canvasRefresh = null;
+      if (poll.retired) observeNoteCanvasStatus(null);
+    }
+  });
+  if (prior) prior.successor = poll.promise;
+  canvasRefresh = poll;
+  return poll.promise;
 }
 
 function isConnectionGeneration(value) {
@@ -1298,7 +1349,7 @@ async function requestCanvasSync(interactive, expectedGeneration) {
       generation = result.data.connection_generation;
     }
     if (!interactive && !result.ok && result.data.error === "SYNC_RUNNING") {
-      const snapshot = await pollCanvas();
+      const snapshot = await pollCanvas({ fresh: true });
       // Keep a concurrent briefing, and never let a retry cross a connection change.
       // Fresh or relinked courses may be absent from the busy automatic run.
       // Only established bindings are eligible for the automatic retry.
@@ -1333,7 +1384,7 @@ async function requestCanvasSync(interactive, expectedGeneration) {
       show(result.ok ? "동기화를 시작했습니다."
         : "동기화가 이미 진행 중입니다. 끝난 뒤 지금 동기화를 다시 눌러 주세요.");
     }
-    const snapshot = await pollCanvas();
+    const snapshot = await pollCanvas({ fresh: true });
     known = snapshot !== null && !snapshot.error;
   } catch (error) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
