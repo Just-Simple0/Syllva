@@ -56,8 +56,22 @@ async function exchange(token) {
   state.window = result.data.window_label;
 }
 
-function renderReview(candidates) {
+function pendingTranscript(c) {
+  return c?.state === "NEEDS_REVIEW" && typeof c.candidate_id === "string" && c.candidate_id.trim() !== "" &&
+    c.suggested_kind === "TRANSCRIPT" && !c.replaces_material_id && !c.duplicate_of &&
+    Array.isArray(c.blockers) && c.blockers.includes("LOCAL_TRANSCRIPT_REVIEW");
+}
+
+function transcriptRow(candidates, id) {
+  if (!id || !Array.isArray(candidates)) return null;
+  const matches = candidates.filter((c) => c?.candidate_id === id);
+  return matches.length === 1 && pendingTranscript(matches[0]) ? matches[0] : null;
+}
+
+function renderReview(candidates, transcriptId) {
   const list = document.getElementById("review-list");
+  const target = transcriptRow(candidates, transcriptId);
+  let targetCourse = null;
   clear(list);
   for (const c of candidates) {
     const item = el("li");
@@ -93,6 +107,7 @@ function renderReview(candidates) {
     } else if (c.state === "NEEDS_REVIEW") {
       const form = el("form");
       const course = el("input", null, { type: "text", placeholder: "과목 키" });
+      if (c === target) targetCourse = course;
       course.value = c.suggested_course_key || "";
       const kind = el("input", null, { type: "text", placeholder: "종류" });
       kind.value = c.suggested_kind || "";
@@ -123,6 +138,7 @@ function renderReview(candidates) {
     }
     list.appendChild(item);
   }
+  return targetCourse;
 }
 
 function renderLibrary(items) {
@@ -639,13 +655,17 @@ function bindExamDrafts() {
   });
 }
 
-async function refresh() {
+let reviewSequence = 0;
+async function refresh(transcriptId) {
+  const turn = ++reviewSequence;
+  document.getElementById("audio-review")?.remove();
   const [library, review] = await Promise.all([api("GET", "/api/library/items"), api("GET", "/api/intake/candidates")]);
+  if (turn !== reviewSequence) return;
   if (library.ok) {
     renderLibrary(library.data.items || []);
   }
   if (review.ok) {
-    renderReview(review.data.candidates || []);
+    return renderReview(review.data.candidates || [], transcriptId);
   }
 }
 
@@ -837,6 +857,36 @@ function bindAudio() {
       busy = false;
     }
   });
+  async function showImport(candidate) {
+    const id = pendingTranscript(candidate) ? candidate.candidate_id : null;
+    const message = id ? "전사문을 가져왔습니다. 과목과 수업 날짜를 직접 확인하세요."
+      : candidate?.state === "DUPLICATE" ? "같은 내용의 전사문이 이미 있습니다. 확인 목록을 살펴보세요."
+      : "가져오기 결과를 확인 목록에서 확인하세요.";
+    setStatus(message);
+    // A failed queue read does not make a successful import uncertain or justify replaying it.
+    const course = await refresh(id).catch(() => null);
+    if (!id) return;
+    const unavailable = "전사문을 가져왔지만 해당 항목을 열 수 없습니다. 확인 목록을 살펴보세요.";
+    if (!course?.isConnected) {
+      setStatus(unavailable);
+      return;
+    }
+    const jump = el("button", "가져온 전사문 확인", { type: "button" });
+    jump.id = "audio-review";
+    jump.addEventListener("click", async () => {
+      jump.disabled = true;
+      // Recheck without rerendering the queue: other forms may contain unsaved input.
+      const review = await api("GET", "/api/intake/candidates").catch(() => null);
+      if (!jump.isConnected) return;
+      if (!course.isConnected || !review?.ok || !transcriptRow(review.data?.candidates, id)) {
+        setStatus(unavailable);
+        return;
+      }
+      jump.disabled = false;
+      course.focus();
+    });
+    status.append(" ", jump);
+  }
   async function finish(commit) {
     if (!job || busy) return;
     busy = true;
@@ -850,7 +900,11 @@ function bindAudio() {
         return;
       }
       if (result.ok || result.status === 404 || result.status === 401) clearJob();
-      setStatus(result.ok ? (commit ? "가져오기 결과: " + result.data.state : "초안을 버렸습니다.")
+      if (commit && result.ok) {
+        await showImport(result.data);
+        return;
+      }
+      setStatus(result.ok ? "초안을 버렸습니다."
         : "완료하지 못했습니다: " + result.data.error);
       if (commit) await refresh();
     } catch {

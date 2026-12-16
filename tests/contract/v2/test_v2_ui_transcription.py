@@ -113,6 +113,7 @@ def test_background_preview_import_stays_session_bound(audio) -> None:
     item = primary.post(loc + "/import").json()
     assert item["state"] == "NEEDS_REVIEW" and item["suggested_kind"] == "TRANSCRIPT"
     assert "LOCAL_TRANSCRIPT_REVIEW" in item["blockers"]
+    assert item["candidate_id"] and primary.get("/api/intake/candidates").json()["candidates"] == [item]
     assert primary.post(loc + "/import").status_code == 404
     assert provider.calls == 1
     assert db.connection.execute("SELECT COUNT(*) FROM source_files").fetchone()[0] == 1

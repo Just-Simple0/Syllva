@@ -19,6 +19,10 @@ const modelReplies = [];
 const modelChanged = () => w.dispatchEvent(new w.Event("syllva-transcription-model-changed"));
 let owned = false, enabled = false, deletes = 0, imports = 0, importReads = 0;
 const route = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+const target = { candidate_id: "INT-002", name: "same.md", state: "NEEDS_REVIEW",
+  suggested_kind: "TRANSCRIPT", blockers: ["LOCAL_TRANSCRIPT_REVIEW"] };
+const sibling = { ...target, candidate_id: "INT-001" };
+let importReply = null, reviewReply = route({ candidates: [sibling, target] });
 w.fetch = async (url, init) => {
   calls.push([url, init]);
   if (url === "/api/session") return route({ window_label: "main", csrf: "test-csrf" });
@@ -36,7 +40,7 @@ w.fetch = async (url, init) => {
     deletes += 1;
     throw new Error("not dispatched");
   }
-  if (url === "/api/transcription/synthetic" && imports) {
+  if (url === "/api/transcription/synthetic" && imports && !importReply) {
     importReads += 1;
     if (importReads === 1) return route({ state: "IMPORTING" });
     owned = false;
@@ -45,10 +49,14 @@ w.fetch = async (url, init) => {
   if (url === "/api/transcription/synthetic") return route({ state: "READY", preview, truncated: true });
   if (url === "/api/transcription/synthetic/import") {
     imports += 1;
+    if (importReply) {
+      owned = false;
+      return importReply;
+    }
     return route({ error: "CORE_UNREACHABLE" }, 502);
   }
   if (url === "/api/library/items") return route({ items: [] });
-  if (url === "/api/intake/candidates") return route({ candidates: [] });
+  if (url === "/api/intake/candidates") return reviewReply;
   return route({ error: "NOT_FOUND" }, 404);
 };
 w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
@@ -119,6 +127,75 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(node("preview-panel").hidden, true);
     assert.equal(node("run").disabled, false);
     assert.match(node("status").textContent, /확인 목록/);
+    // A lost response cannot identify the new candidate, even if the list contains a likely match.
+    assert.equal(node("review"), null);
+
+    enabled = true;
+    modelChanged();
+    await tick();
+    async function importDraft(candidate, listReply) {
+      importReply = route(candidate);
+      reviewReply = listReply;
+      node("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+      await tick();
+      assert.equal(node("review"), null);
+      assert.equal(node("preview-panel").hidden, false);
+      const before = imports;
+      node("import").click();
+      await tick();
+      assert.equal(imports, before + 1);
+      assert.equal(node("preview-panel").hidden, true);
+    }
+    const sameNames = route({ candidates: [sibling, target] });
+    await importDraft(target, sameNames);
+    const [other, imported] = doc.querySelectorAll("#review-list form");
+    const course = imported.querySelector("input");
+    other.querySelector("input").value = "KEEP";
+    assert.notEqual(doc.activeElement, course);
+    assert.match(node("status").textContent, /과목.*날짜/);
+    assert.doesNotMatch(node("status").textContent, /NEEDS_REVIEW/);
+    assert.equal(node("review").textContent, "가져온 전사문 확인");
+    node("review").click();
+    await tick();
+    assert.equal(doc.activeElement, course);
+    assert.equal(other.querySelector("input").value, "KEEP");
+    assert.deepEqual([...imported.querySelectorAll("input")].map((n) => n.value), ["", "TRANSCRIPT", ""]);
+    // Another window already handled the candidate. Do not redirect by name.
+    other.querySelector("input").focus();
+    reviewReply = route({ candidates: [sibling] });
+    node("review").click();
+    await tick();
+    assert.equal(node("review"), null);
+    assert.equal(doc.activeElement, other.querySelector("input"));
+    // A late read for a previous import cannot move focus during a new job.
+    await importDraft(target, sameNames);
+    let release;
+    reviewReply = new Promise((resolve) => { release = resolve; });
+    node("review").click();
+    node("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    node("file").focus();
+    release(sameNames);
+    await tick();
+    assert.equal(doc.activeElement, node("file"));
+    assert.equal(node("review"), null);
+    reviewReply = sameNames;
+    importReply = route({ ...target, state: "DUPLICATE" });
+    node("import").click();
+    await tick();
+    assert.equal(node("review"), null);
+    for (const [candidate, list] of [
+      [{ ...target, state: "DUPLICATE" }, sameNames],
+      [{ ...target, candidate_id: null }, sameNames],
+      [target, route({ candidates: [sibling] })],
+      [target, route({ candidates: [{ ...target, state: "DUPLICATE" }] })],
+      [target, route({ candidates: [target, target] })],
+      [target, route({ error: "CORE_UNREACHABLE" }, 502)],
+    ]) {
+      await importDraft(candidate, list);
+      assert.equal(node("review"), null);
+      assert.match(node("status").textContent, /확인 목록/);
+    }
+    assert.ok(calls.every(([url, init]) => init.method === "GET" || url.startsWith("/api/transcription")));
   } finally {
     dom.window.close();
   }
