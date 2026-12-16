@@ -146,6 +146,46 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.match(briefing(), /마지막 완료 기준 · 첨부 원본 보관 1\/1건/);
     assert.doesNotMatch(briefing(), /외부 도구 항목/);
 
+    // Keep the app's poll scheduling while making its two-second backoff test-fast.
+    const setTimeout = w.setTimeout.bind(w);
+    w.setTimeout = (resolve, ms) => setTimeout(resolve, ms === 2000 ? 1 : ms);
+    const syncWrites = () => calls.filter(([url]) => url === "/api/canvas/sync").length;
+
+    async function pollWith(read, expectedReads, check) {
+      let reads = 0;
+      const writes = syncWrites();
+      readStatus = async () => read(++reads);
+      sync.click();
+      for (let i = 0; i < 5; i++) await tick();
+      assert.equal(syncWrites(), writes + 1);
+      assert.equal(reads, expectedReads);
+      check();
+    }
+
+    // Recover from a server error and a rejected transport without another sync write.
+    await pollWith(read => {
+      if (read === 1) return route({ error: "UNAVAILABLE" }, 503);
+      if (read === 2) throw new Error("synthetic transport rejection");
+      return route({ running: false, courses: [inventory] });
+    }, 3, () => assert.match(briefing(), external));
+
+    await pollWith(read => read === 1 ? route({ error: "UNAVAILABLE" }, 503)
+      : route({ running: false, courses: [{ ...inventory, last: { status: "FAILED" }, external_tool_count: null }] }),
+    2, () => {
+      assert.match(briefing(), /최근 확인 미완료/);
+      assert.match(briefing(), /마지막 완료 기준 · 첨부 원본 보관 1\/1건/);
+      assert.doesNotMatch(briefing(), external);
+    });
+
+    await pollWith(() => route({ error: "UNAVAILABLE" }, 503), 3, () => {
+      assert.match(briefing(), /Canvas 확인 상태를 불러오지 못했습니다/);
+      assert.doesNotMatch(briefing(), external);
+    });
+    await pollWith(() => route({ error: "NOT_AUTHORIZED" }, 401), 1, () => {
+      assert.match(briefing(), /Canvas 확인 상태를 불러오지 못했습니다/);
+      assert.doesNotMatch(briefing(), external);
+    });
+
     readStatus = () => route({ running: false, courses: [] });
     const load = doc.getElementById("canvas-load");
     const forget = doc.getElementById("canvas-forget");

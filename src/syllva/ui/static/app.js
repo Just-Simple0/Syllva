@@ -1228,6 +1228,8 @@ function appendBriefingChanges(card, briefing) {
 }
 
 let canvasReadSequence = 0;
+const RETRY_CANVAS_STATUS = Symbol();
+const CANVAS_STATUS_MAX_RETRIES = 2;
 
 function retireCanvasBriefing() {
   // A late read or a failed refresh must not restore another binding's inventory.
@@ -1235,15 +1237,18 @@ function retireCanvasBriefing() {
   clear(document.getElementById("canvas-briefing"));
 }
 
-async function loadActivities() {
+async function loadActivities({ retryStatus = false } = {}) {
   const sequence = ++canvasReadSequence;
-  const [activities, status] = await Promise.all([api("GET", "/api/activities"), api("GET", "/api/canvas/status")]);
-  if (sequence !== canvasReadSequence) return status.ok ? status.data : null;
-  if (activities.ok) {
+  const [activities, status] = await Promise.all([
+    api("GET", "/api/activities").catch(() => null), api("GET", "/api/canvas/status").catch(() => null),
+  ]);
+  if (sequence !== canvasReadSequence) return null;
+  if (activities?.ok) {
     renderActivities(activities.data.activities || []);
   }
-  if (!status.ok) {
+  if (!status?.ok || typeof status.data?.running !== "boolean" || !Array.isArray(status.data?.courses)) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
+    if (retryStatus && (!status || status.status >= 500)) return RETRY_CANVAS_STATUS;
     observeNoteCanvasStatus(null);
     return null;
   }
@@ -1290,11 +1295,18 @@ function pollCanvas({ fresh = false } = {}) {
   if (fresh) retireCanvasBriefing();
   const poll = {};
   poll.promise = (async () => {
+    let readFailures = 0;
     for (let i = 0; i < 60; i++) {
       if (poll.successor) return poll.successor;
-      const snapshot = await loadActivities();
+      // A brief loss of the status GET does not settle a run or resubmit a sync.
+      const snapshot = await loadActivities({ retryStatus: readFailures < CANVAS_STATUS_MAX_RETRIES });
       if (poll.successor) return poll.successor;
-      if (!snapshot || !snapshot.running) return snapshot;
+      if (snapshot === RETRY_CANVAS_STATUS) {
+        readFailures++;
+      } else {
+        readFailures = 0;
+        if (!snapshot || !snapshot.running) return snapshot;
+      }
       await new Promise((resolve) => setTimeout(resolve, 2000));
     }
     if (poll.successor) return poll.successor;
