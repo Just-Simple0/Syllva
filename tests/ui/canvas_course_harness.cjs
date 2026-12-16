@@ -57,7 +57,10 @@ w.fetch = async (url, init) => {
     return acceptManual ? route({ started: true }, 202) : route({ error: "SYNC_RUNNING" }, 409);
   }
   if (url === "/api/canvas/status") return readStatus();
-  if (url === "/api/activities") return route({ activities: [] });
+  if (url === "/api/activities") return route({ activities: [{
+    activity_id: "NET-A01", course_name: "Other", title: "Synthetic assignment", submission_status: "SUBMITTED",
+  }] });
+  if (url === "/api/gate/begin") return route({ nonce_id: "synthetic-submission" });
   if (url === "/api/library/items") return route({ items: [] });
   if (url === "/api/intake/candidates") return route({ candidates: [] });
   return route({ error: "NOT_FOUND" }, 404);
@@ -186,6 +189,32 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
       assert.doesNotMatch(briefing(), external);
     });
 
+    // A regular activity refresh can supersede a running poll read without replacing
+    // the poll. The original poll must continue to a terminal read after that refresh.
+    w.__TAURI__ = { core: { invoke: async (command, args) => {
+      assert.equal(command, "confirm_gate");
+      assert.equal(args.nonceId, "synthetic-submission");
+      return { status: "COMMITTED" };
+    } } };
+    let reads = 0, releasePoll;
+    const polling = { running: true, courses: [{ ...inventory, last: { status: "RUNNING" } }] };
+    readStatus = () => {
+      reads++;
+      if (reads === 1) return new Promise(resolve => { releasePoll = resolve; });
+      return reads === 2 ? route(polling) : route({ running: false, courses: [inventory] });
+    };
+    sync.click();
+    await tick();
+    assert.equal(reads, 1);
+    doc.querySelector("#activity-list button").click();
+    await tick();
+    assert.equal(reads, 2);
+    assert.match(briefing(), /Canvas를 확인하는 중/);
+    releasePoll(route(polling));
+    await tick();
+    assert.equal(reads, 3);
+    assert.match(briefing(), external);
+
     readStatus = () => route({ running: false, courses: [] });
     const load = doc.getElementById("canvas-load");
     const forget = doc.getElementById("canvas-forget");
@@ -239,6 +268,29 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     await tick();
     assert.match(notice.textContent, /지금 동기화를 눌러 연결된 과목의 수집 결과를 확인/);
     assert.doesNotMatch(notice.textContent, /과목 불러오기/);
+
+    // A connection change actually retires the old poll rather than letting
+    // its superseded response trigger another read or restore the old count.
+    let releaseRetired, replacementReads = 0;
+    readStatus = () => new Promise(resolve => { releaseRetired = resolve; });
+    sync.click();
+    await tick();
+    assert.equal(typeof releaseRetired, "function");
+    readStatus = () => {
+      replacementReads++;
+      if (replacementReads === 1) return route({ running: false, courses: [] });
+      if (replacementReads === 2) return route({ running: true, courses: [] });
+      return route({ running: false, courses: [{ ...inventory, archive: null, external_tool_count: 3 }] });
+    };
+    await changeConnection();
+    await tick();
+    assert.equal(replacementReads, 3);  // replacement's own poll, not the retired waiter
+    assert.match(briefing(), /외부 도구 항목 3건/);
+    releaseRetired(route({ running: false, courses: [inventory] }));
+    await tick();
+    assert.equal(replacementReads, 3);
+    assert.match(briefing(), /외부 도구 항목 3건/);
+    assert.doesNotMatch(briefing(), /외부 도구 항목 2건|첨부 원본 보관/);
   } finally {
     dom.window.close();
   }

@@ -1229,20 +1229,22 @@ function appendBriefingChanges(card, briefing) {
 
 let canvasReadSequence = 0;
 const RETRY_CANVAS_STATUS = Symbol();
+const SUPERSEDED_CANVAS_STATUS = Symbol();
 const CANVAS_STATUS_MAX_RETRIES = 2;
 
 function retireCanvasBriefing() {
   // A late read or a failed refresh must not restore another binding's inventory.
   ++canvasReadSequence;
+  if (canvasRefresh) canvasRefresh.retired = true;
   clear(document.getElementById("canvas-briefing"));
 }
 
-async function loadActivities({ retryStatus = false } = {}) {
+async function loadActivities({ polling = false, retryStatus = false } = {}) {
   const sequence = ++canvasReadSequence;
   const [activities, status] = await Promise.all([
     api("GET", "/api/activities").catch(() => null), api("GET", "/api/canvas/status").catch(() => null),
   ]);
-  if (sequence !== canvasReadSequence) return null;
+  if (sequence !== canvasReadSequence) return polling ? SUPERSEDED_CANVAS_STATUS : null;
   if (activities?.ok) {
     renderActivities(activities.data.activities || []);
   }
@@ -1274,7 +1276,7 @@ function observeNoteCanvasStatus(snapshot) {
     if (!observedNoteSync) observedNoteSync = beginNoteSourceMutation();
     // A standalone status read can discover a run without an existing poll loop.
     queueMicrotask(() => {
-      if (observedNoteSync && !canvasRefresh) void pollCanvas().catch(() => {});
+      if (observedNoteSync && (!canvasRefresh || canvasRefresh.retired)) void pollCanvas().catch(() => {});
     });
   } else if (observedNoteSync) {
     observedNoteSync(!snapshot.error);
@@ -1289,7 +1291,8 @@ function observeNoteCanvasStatus(snapshot) {
 let canvasRefresh = null;
 
 function pollCanvas({ fresh = false } = {}) {
-  if (canvasRefresh && !fresh) return canvasRefresh.promise;
+  const prior = canvasRefresh && !canvasRefresh.retired ? canvasRefresh : null;
+  if (prior && !fresh) return prior.promise;
   // A sync response can arrive while the preceding run's terminal GET is still
   // pending. Read again after admission; older callers follow the newer poll.
   if (fresh) retireCanvasBriefing();
@@ -1298,28 +1301,35 @@ function pollCanvas({ fresh = false } = {}) {
     let readFailures = 0;
     for (let i = 0; i < 60; i++) {
       if (poll.successor) return poll.successor;
+      if (poll.retired) return null;
       // A brief loss of the status GET does not settle a run or resubmit a sync.
-      const snapshot = await loadActivities({ retryStatus: readFailures < CANVAS_STATUS_MAX_RETRIES });
+      const snapshot = await loadActivities({ polling: true, retryStatus: readFailures < CANVAS_STATUS_MAX_RETRIES });
       if (poll.successor) return poll.successor;
+      if (poll.retired) return null;
       if (snapshot === RETRY_CANVAS_STATUS) {
         readFailures++;
-      } else {
+      } else if (snapshot !== SUPERSEDED_CANVAS_STATUS) {
+        // An unrelated activity refresh may own rendering, but not this poll.
         readFailures = 0;
         if (!snapshot || !snapshot.running) return snapshot;
       }
       await new Promise((resolve) => setTimeout(resolve, 2000));
     }
     if (poll.successor) return poll.successor;
-    observeNoteCanvasStatus(null);
+    if (!poll.retired) observeNoteCanvasStatus(null);
     return null;
   })().catch((error) => {
     if (poll.successor) return poll.successor;
+    if (poll.retired) return null;
     observeNoteCanvasStatus(null);
     throw error;
   }).finally(() => {
-    if (canvasRefresh === poll) canvasRefresh = null;
+    if (canvasRefresh === poll) {
+      canvasRefresh = null;
+      if (poll.retired) observeNoteCanvasStatus(null);
+    }
   });
-  if (canvasRefresh) canvasRefresh.successor = poll.promise;
+  if (prior) prior.successor = poll.promise;
   canvasRefresh = poll;
   return poll.promise;
 }
