@@ -84,7 +84,8 @@ def _ordered_locators(current: CurrentScope) -> list[Locator]:
     return sorted(current.indexed_locators, key=lambda x: (x.source.material_id, x.unit, x.start, x.end, x.part or 0))
 
 
-def _parse_question(body: Any, allowed: dict[tuple, Locator], number: int) -> AuthoredQuestion:
+def _parse_question(body: Any, allowed: dict[tuple[str, str, int, int, int | None], Locator],
+                    number: int) -> AuthoredQuestion:
     expected = {"question", "choices", "correct_choice", "explanation", "locator"}
     if not isinstance(body, dict) or set(body) != expected or not isinstance(body["choices"], list):
         raise PracticeRefused("invalid practice question")
@@ -100,13 +101,24 @@ def _parse_question(body: Any, allowed: dict[tuple, Locator], number: int) -> Au
                             body["correct_choice"], body["explanation"], evidence)
 
 
-def _author(current: CurrentScope, supplied: Any) -> Practice:
+def parse_practice_json(raw: bytes | str) -> Any:
+    """Never let a second basis, question list or locator shadow the first."""
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError
+        return values
+
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def _parse_questions(current: CurrentScope, supplied: Any) -> tuple[AuthoredQuestion, ...]:
     questions = supplied if isinstance(supplied, list) else [supplied]
     if isinstance(supplied, list) and not 2 <= len(questions) <= MAX_MOCK_QUESTIONS:
         raise PracticeRefused("invalid mock exam size")
     allowed = {(loc.source.material_id, loc.unit, loc.start, loc.end, loc.part): loc
                for loc in _ordered_locators(current)[:MAX_LOCATORS]}
-    return Practice.author(current, tuple(_parse_question(q, allowed, i) for i, q in enumerate(questions, 1)))
+    return tuple(_parse_question(q, allowed, i) for i, q in enumerate(questions, 1))
 
 
 def _encode_authored_questions(supplied: Any) -> str:
@@ -141,7 +153,7 @@ class PracticeStore:
 
     @staticmethod
     def _practice(current: CurrentScope, value: str) -> Practice:
-        return _author(current, json.loads(value))
+        return Practice.author(current, _parse_questions(current, json.loads(value)))
 
     def _pending(self, set_id: int, window: str) -> Any:
         return self.writer.query_one(
@@ -231,12 +243,7 @@ class PracticeStore:
                     draft = body["draft"]
                     if not isinstance(draft, str) or len(draft.encode("utf-8")) > 12_000:
                         raise ValueError
-                    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                        values = dict(pairs)
-                        if len(values) != len(pairs):
-                            raise ValueError
-                        return values
-                    raw = json.loads(draft, object_pairs_hook=unique)
+                    raw = parse_practice_json(draft)
                     if not isinstance(raw, dict) or set(raw) != {"question", "choices", "correct_choice", "explanation"}:
                         raise ValueError
                     choices = raw["choices"]
@@ -248,7 +255,7 @@ class PracticeStore:
                     # Trim without filtering: a missing entry would change the correct answer index.
                     submitted = {**raw, "choices": [choice.strip(_FORM_TRIM) for choice in choices],
                                  "locator": selected}
-                    _author(current, submitted)
+                    Practice.author(current, _parse_questions(current, submitted))
                     _encode_authored_questions(submitted)
                 except (ValueError, RecursionError):
                     raise PracticeRefused("invalid question draft") from None
@@ -267,18 +274,25 @@ class PracticeStore:
             if not session_alive(session):
                 raise PracticeRefused("practice session is no longer active")
             current = self._current(exam, body["revision"])
-            supplied: Any = {k: v for k, v in body.items() if k not in {"revision", "draft_basis"}}
-            if set(supplied) == {"questions"}:
-                supplied = supplied["questions"]
-                if not isinstance(supplied, list):
+            batch = "questions" in body
+            if batch:
+                incoming = body["questions"]
+                if (set(body) != {"revision", "questions"} or not isinstance(incoming, list)
+                        or not 2 <= len(incoming) <= MAX_MOCK_QUESTIONS):
                     raise PracticeRefused("invalid mock exam")
-            _author(current, supplied)
-            if "draft_basis" in body:
-                if not isinstance(supplied, dict):
-                    raise PracticeRefused("one reviewed draft at a time")
-                match = next((loc for loc in _ordered_locators(current)[:MAX_LOCATORS]
-                              if _wire_locator(loc) == supplied["locator"]), None)
-                if match is None or body["draft_basis"] != self._draft_basis(current, session, match):
+            else:
+                incoming = [{k: v for k, v in body.items() if k != "revision"}]
+
+            # A basis is transient, per question, and never part of the sealed set.
+            if not all(isinstance(item, dict) for item in incoming):
+                raise PracticeRefused("invalid practice question")
+            clean = [{k: v for k, v in item.items() if k != "draft_basis"} for item in incoming]
+            supplied = clean if batch else clean[0]
+            parsed = _parse_questions(current, supplied)
+            Practice.author(current, parsed)
+            for item, question in zip(incoming, parsed, strict=True):
+                if ("draft_basis" in item
+                        and item["draft_basis"] != self._draft_basis(current, session, question.evidence)):
                     raise PracticeRefused("drafting source changed")
             if self._set(current) is not None:
                 raise PracticeRefused("this exam revision already has a question")

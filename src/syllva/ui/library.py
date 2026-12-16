@@ -39,7 +39,7 @@ from syllva.state.v2.ownership import Actor, Owner
 from syllva.study.consolidated_notes import ConsolidatedNotes
 from syllva.study.coverage import SessionCoverage
 from syllva.study.exam_drafts import ExamDrafts
-from syllva.study.practice_store import PracticeStore
+from syllva.study.practice_store import PracticeStore, parse_practice_json
 from syllva.ui.archive_export import ArchiveExport, chunks
 
 CLASSIFY_KEYS = {"course_key", "kind", "role", "session_id", "new_session_held_on"}
@@ -294,7 +294,7 @@ class LibraryApi:
 
     async def practice_draft_context(self, request: Request, session: Any, lease: PracticeLease) -> Response:
         try:
-            body = await request.json()
+            body = parse_practice_json(await request.body())
         except (ValueError, RecursionError):
             return _error(400, "BAD_REQUEST")
         return JSONResponse(await run_in_threadpool(
@@ -305,7 +305,7 @@ class LibraryApi:
     async def practice_author(self, request: Request, session: Any,
                              session_alive: Callable[[str], bool], session_lease: PracticeLease) -> Response:
         try:
-            body = await request.json()
+            body = parse_practice_json(await request.body())
         except (ValueError, RecursionError):
             return _error(400, "BAD_REQUEST")
         await run_in_threadpool(self.practice_store.author, request.path_params["key"], body,
