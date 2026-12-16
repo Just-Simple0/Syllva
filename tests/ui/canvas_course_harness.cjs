@@ -25,6 +25,7 @@ const inventory = {
   archive: { saved: 1, total: 1, checked: 1 }, external_tool_count: 2,
   briefing: { since: null, through: "2026-12-01T00:00:00Z", count: 0, changes: [] },
 };
+let acceptManual = false;
 let readStatus = () => route({ running: false, courses: [inventory] });
 w.fetch = async (url, init) => {
   calls.push([url, init]);
@@ -52,7 +53,9 @@ w.fetch = async (url, init) => {
     return new Promise(resolve => delayed.push(resolve));
   }
   if (url === "/api/canvas/sync?automatic=1") return route({ started: true }, 202);
-  if (url === "/api/canvas/sync") return route({ error: "SYNC_RUNNING" }, 409);
+  if (url === "/api/canvas/sync") {
+    return acceptManual ? route({ started: true }, 202) : route({ error: "SYNC_RUNNING" }, 409);
+  }
   if (url === "/api/canvas/status") return readStatus();
   if (url === "/api/activities") return route({ activities: [] });
   if (url === "/api/library/items") return route({ items: [] });
@@ -123,6 +126,26 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.match(doc.getElementById("status").textContent, /끝난 뒤 지금 동기화를 다시 눌러/);
 
     assert.doesNotMatch(briefing(), /외부 도구 항목/);
+    // The first run already finished server-side, but its terminal GET is in flight
+    // when the server admits a second sync. Only the post-admission read is current.
+    acceptManual = true;
+    const sync = doc.getElementById("canvas-sync");
+    let releaseOld;
+    readStatus = () => new Promise(resolve => { releaseOld = resolve; });
+    sync.click();
+    await tick();
+    assert.equal(typeof releaseOld, "function");
+    readStatus = () => route({ running: false, courses: [{
+      ...inventory, last: { status: "FAILED" }, external_tool_count: null,
+    }] });
+    sync.click();
+    await tick();
+    releaseOld(route({ running: false, courses: [inventory] }));
+    await tick();
+    assert.match(briefing(), /최근 확인 미완료/);
+    assert.match(briefing(), /마지막 완료 기준 · 첨부 원본 보관 1\/1건/);
+    assert.doesNotMatch(briefing(), /외부 도구 항목/);
+
     readStatus = () => route({ running: false, courses: [] });
     const load = doc.getElementById("canvas-load");
     const forget = doc.getElementById("canvas-forget");

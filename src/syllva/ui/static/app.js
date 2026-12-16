@@ -1283,22 +1283,33 @@ function observeNoteCanvasStatus(snapshot) {
 
 let canvasRefresh = null;
 
-function pollCanvas() {
-  if (!canvasRefresh) {
-    canvasRefresh = (async () => {
-      for (let i = 0; i < 60; i++) {
-        const snapshot = await loadActivities();
-        if (!snapshot || !snapshot.running) {
-          return snapshot;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-      }
-      observeNoteCanvasStatus(null);
-      return null;
-    })().catch((error) => { observeNoteCanvasStatus(null); throw error; })
-      .finally(() => { canvasRefresh = null; });
-  }
-  return canvasRefresh;
+function pollCanvas({ fresh = false } = {}) {
+  if (canvasRefresh && !fresh) return canvasRefresh.promise;
+  // A sync response can arrive while the preceding run's terminal GET is still
+  // pending. Read again after admission; older callers follow the newer poll.
+  if (fresh) retireCanvasBriefing();
+  const poll = {};
+  poll.promise = (async () => {
+    for (let i = 0; i < 60; i++) {
+      if (poll.successor) return poll.successor;
+      const snapshot = await loadActivities();
+      if (poll.successor) return poll.successor;
+      if (!snapshot || !snapshot.running) return snapshot;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+    if (poll.successor) return poll.successor;
+    observeNoteCanvasStatus(null);
+    return null;
+  })().catch((error) => {
+    if (poll.successor) return poll.successor;
+    observeNoteCanvasStatus(null);
+    throw error;
+  }).finally(() => {
+    if (canvasRefresh === poll) canvasRefresh = null;
+  });
+  if (canvasRefresh) canvasRefresh.successor = poll.promise;
+  canvasRefresh = poll;
+  return poll.promise;
 }
 
 function isConnectionGeneration(value) {
@@ -1316,7 +1327,7 @@ async function requestCanvasSync(interactive, expectedGeneration) {
       generation = result.data.connection_generation;
     }
     if (!interactive && !result.ok && result.data.error === "SYNC_RUNNING") {
-      const snapshot = await pollCanvas();
+      const snapshot = await pollCanvas({ fresh: true });
       // Keep a concurrent briefing, and never let a retry cross a connection change.
       // Fresh or relinked courses may be absent from the busy automatic run.
       // Only established bindings are eligible for the automatic retry.
@@ -1351,7 +1362,7 @@ async function requestCanvasSync(interactive, expectedGeneration) {
       show(result.ok ? "동기화를 시작했습니다."
         : "동기화가 이미 진행 중입니다. 끝난 뒤 지금 동기화를 다시 눌러 주세요.");
     }
-    const snapshot = await pollCanvas();
+    const snapshot = await pollCanvas({ fresh: true });
     known = snapshot !== null && !snapshot.error;
   } catch (error) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
