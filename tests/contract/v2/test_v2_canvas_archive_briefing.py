@@ -1,10 +1,69 @@
 """Offline return briefing distinguishes PDF content changes from course metadata."""
 
+import json
+
 import pytest
-from test_v2_canvas_attachments import Reader, listing, setup
-from test_v2_canvas_collect import CID, linked, rows  # noqa: F401 - fixture import
+from test_v2_canvas_attachments import DATA, Reader, listing, setup
+from test_v2_canvas_collect import (
+    CID,
+    A,
+    Canvas,
+    M,
+    _settings,
+    item,
+    link,
+    linked,  # noqa: F401 - fixture import
+    make_sync,
+    module,
+    rows,
+)
 
 pytestmark = pytest.mark.contract
+
+
+def test_external_tools_are_current_listing_entries_not_archived_files(linked):  # noqa: F811 - fixture injection
+    entries = [item(1), item(2, "Tool", "ExternalTool"), item(3, "Tool", "ExternalTool"),
+               item(4, "Link", "ExternalUrl")]
+    canvas = Canvas({M: ([module(7, "1주차", entries)], None)})
+    reader = Reader()
+    sync, _, blobs = setup(linked, canvas, reader)
+    assert sync.status()["courses"][0]["external_tool_count"] is None
+    for first in (True, False):
+        assert sync.run()[0]["status"] == "COMPLETE"
+        restarted, _, _ = setup(linked, canvas, reader)
+        course = restarted.status()["courses"][0]
+        assert (course["briefing"]["since"] is None) is first
+        assert course["briefing"]["count"] == 0
+        assert course["archive"] == {"total": 1, "checked": 1, "saved": 1, "skipped": 0, "failed": 0}
+        assert course["external_tool_count"] == 2
+        assert "SECRETVERIFIER" not in json.dumps(course)
+    assert {file_id for _, _, file_id in reader.calls} == {"901"}
+    [(digest,)] = rows(linked, "SELECT blob_sha256 FROM source_versions")
+    with blobs.open(digest) as f:
+        assert f.read() == DATA
+
+    for failure, status in ((make_sync(linked, Canvas({A: ([], link(A, 3))})), "INCOMPLETE"),
+                            (make_sync(linked, Canvas(), verify_error="INVALID_CREDENTIAL"), "FAILED")):
+        assert failure.run()[0]["status"] == status
+        course = sync.status()["courses"][0]
+        assert course["archive"]["saved"] == 1  # last complete, not the current attempt
+        assert course["external_tool_count"] is None
+
+    canvas.routes[M] = ([module(7, "1주차", entries[:2])], None)
+    assert sync.run()[0]["status"] == "COMPLETE"
+    assert sync.status()["courses"][0]["external_tool_count"] == 1
+    assert rows(linked, "SELECT active FROM canvas_items WHERE item_type='ExternalTool' ORDER BY resource_id") == [(1,), (0,)]
+
+    # Same account, course IDs and timestamp; the active mirror row outlives the old binding.
+    settings = _settings(linked)
+    settings.link_course(CID, None, {})
+    assert sync.status()["courses"] == []
+    settings.link_course(CID, "NET", {"name": "Networks"})
+    assert sync.status()["courses"][0]["external_tool_count"] is None
+    assert sync.run()[0]["status"] == "COMPLETE"
+    assert sync.status()["courses"][0]["external_tool_count"] == 1
+    linked.connection.execute("UPDATE canvas_profile SET token_set_at = token_set_at")
+    assert sync.status()["courses"][0]["external_tool_count"] is None
 
 
 def test_pdf_archive_briefing_detects_changed_bytes_not_metadata_or_repair(linked):  # noqa: F811 - fixture injection

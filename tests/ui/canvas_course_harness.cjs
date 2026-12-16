@@ -20,6 +20,12 @@ let delayNextList = false;
 const settings = { connected: true, display_name: "Original", origin: "https://canvas.example.edu",
                    courses: [{ canvas_course_id: "5678", course_key: "NET" }] };
 let connection = settings;
+const inventory = {
+  canvas_course_id: "5678", name: "Other", course_key: "NET", last: { status: "COMPLETE" },
+  archive: { saved: 1, total: 1, checked: 1 }, external_tool_count: 2,
+  briefing: { since: null, through: "2026-12-01T00:00:00Z", count: 0, changes: [] },
+};
+let readStatus = () => route({ running: false, courses: [inventory] });
 w.fetch = async (url, init) => {
   calls.push([url, init]);
   if (url === "/api/session") return route({ csrf: "test-csrf", window_label: "main" });
@@ -47,7 +53,7 @@ w.fetch = async (url, init) => {
   }
   if (url === "/api/canvas/sync?automatic=1") return route({ started: true }, 202);
   if (url === "/api/canvas/sync") return route({ error: "SYNC_RUNNING" }, 409);
-  if (url === "/api/canvas/status") return route({ running: false, courses: [] });
+  if (url === "/api/canvas/status") return readStatus();
   if (url === "/api/activities") return route({ activities: [] });
   if (url === "/api/library/items") return route({ items: [] });
   if (url === "/api/intake/candidates") return route({ candidates: [] });
@@ -57,6 +63,11 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
 (async () => {
   try {
     await tick();
+    const briefing = () => doc.getElementById("canvas-briefing").textContent;
+    const external = /외부 도구 항목 2건 · Canvas 목록만 확인 · 원본 미보관/;
+    assert.match(briefing(), /첫 수집 기준/);
+    assert.match(briefing(), /첨부 원본 보관 1\/1건/);
+    assert.match(briefing(), external);
     const list = doc.getElementById("canvas-courses");
     const buttons = () => list.querySelectorAll('button[type="button"]');
     doc.getElementById("canvas-load").click();
@@ -82,24 +93,37 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
       ["/api/canvas/courses/1234", "POST", { basis: "a".repeat(64) }, "test-csrf"],
       ["/api/canvas/courses/5678", "PUT", { course_key: "NET" }, "test-csrf"],
     ]);
+    inventory.briefing.since = inventory.briefing.through;
     delayed[0](route({ course_key: "CV01" }));
     await tick();
     assert.equal(buttons().length, 1);
+    assert.match(briefing(), /변경이 없습니다/);
+    assert.match(briefing(), /첨부 원본 보관 1\/1건/);
+    assert.match(briefing(), external);
+    // A relink must retire the previous count even if refreshing the new scope fails.
+    readStatus = () => { throw new Error("status unavailable"); };
     delayed[1](route({ courses: [{ canvas_course_id: "5678", course_key: "NET" }] }));
     await tick();
+    assert.doesNotMatch(briefing(), /외부 도구 항목|첨부 원본 보관/);
     assert.equal(buttons().length, 0);
     assert.deepEqual(Array.from(list.querySelectorAll("input"), n => n.value), ["CV01", "NET"]);
     assert.equal(doc.getElementById("canvas-load").disabled, false);
     assert.equal(calls.filter(([url]) => url.startsWith("/api/canvas/sync")).length, 0);
     assert.match(doc.getElementById("status").textContent, /지금 동기화/);
+    readStatus = () => route({ running: false, courses: [{ ...inventory, last: { status: "INCOMPLETE" } }] });
     w.dispatchEvent(new w.Event("online"));
     await tick();
     assert.equal(calls.filter(([url]) => url === "/api/canvas/sync").length, 0);
     assert.equal(calls.filter(([url]) => url === "/api/canvas/sync?automatic=1").length, 1);
+    assert.match(briefing(), /마지막 완료 기준 · 첨부 원본 보관 1\/1건/);
+    assert.doesNotMatch(briefing(), /외부 도구 항목/);
+    readStatus = () => route({ running: false, courses: [{ ...inventory, external_tool_count: null }] });
     doc.getElementById("canvas-sync").click();
     await tick();
     assert.match(doc.getElementById("status").textContent, /끝난 뒤 지금 동기화를 다시 눌러/);
 
+    assert.doesNotMatch(briefing(), /외부 도구 항목/);
+    readStatus = () => route({ running: false, courses: [] });
     const load = doc.getElementById("canvas-load");
     const forget = doc.getElementById("canvas-forget");
     const connect = doc.getElementById("canvas-form");

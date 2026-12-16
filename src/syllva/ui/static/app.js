@@ -905,6 +905,7 @@ async function changeCanvasConnection(method, endpoint, body, success, failure) 
   if (canvasConnectionChanging) return;
   canvasConnectionChanging = true;
   // A settings action retires the old list, including in-flight responses.
+  retireCanvasBriefing();
   canvasCourseView = { loading: false, writes: 0 };
   renderCanvasCourses([]);
   updateCanvasCourseLoad();
@@ -924,6 +925,7 @@ async function changeCanvasConnection(method, endpoint, body, success, failure) 
     for (const control of controls) control.disabled = false;
     updateCanvasCourseLoad();
   }
+  retireCanvasBriefing();
   await loadActivities();
 }
 
@@ -954,6 +956,7 @@ function renderCanvasCourse(course) {
       const result = await api(method, "/api/canvas/courses/" + encodeURIComponent(course.canvas_course_id), body);
       if (!current()) return;
       if (!result.ok) {
+        if (result.status >= 500 || result.data.error === "CONNECTION_CHANGED") retireCanvasBriefing();
         const hints = {
           COURSE_SELECTION_CHANGED: "과목 정보나 학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
           CONNECTION_CHANGED: "학교 연결이 바뀌었습니다. Canvas 과목을 다시 불러오세요.",
@@ -966,10 +969,14 @@ function renderCanvasCourse(course) {
         : result.data.courses.find((item) => item.canvas_course_id === course.canvas_course_id)?.course_key;
       course.linked_course_key = saved || null;
       applied = true;
+      retireCanvasBriefing();
       show(saved ? "과목을 연결했습니다. 지금 동기화를 눌러 수집을 시작하세요." : "연결을 해제했습니다.");
       await loadActivities();
     } catch {
-      if (!applied && current()) show("연결 상태를 확인하지 못했습니다. Canvas 과목을 다시 불러오세요.");
+      if (!applied && current()) {
+        retireCanvasBriefing();
+        show("연결 상태를 확인하지 못했습니다. Canvas 과목을 다시 불러오세요.");
+      }
     } finally {
       busy = false;
       view.writes -= 1;
@@ -1145,13 +1152,18 @@ function renderBriefing(status) {
       card.appendChild(el("p", "이전에 확인된 변경 " + previous.count + "건: " + previous.since + " → " + previous.through));
       appendBriefingChanges(card, previous);
     }
+    const current = !status.running && !status.error && last?.status === "COMPLETE";
     const archive = course.archive;
     if (archive && archive.total) {
       const pending = archive.total - archive.checked;
-      card.appendChild(el("p", "첨부 원본 보관 " + archive.saved + "/" + archive.total + "건"
+      card.appendChild(el("p", (current ? "" : "마지막 완료 기준 · ") + "첨부 원본 보관 " + archive.saved + "/" + archive.total + "건"
         + (archive.skipped ? " · 지원하지 않거나 제한됨 " + archive.skipped + "건" : "")
         + (archive.failed ? " · 확인 실패 " + archive.failed + "건" : "")
         + (pending > 0 ? " · 아직 확인하지 않음 " + pending + "건" : "")));
+    }
+    const external = course.external_tool_count;
+    if (current && Number.isSafeInteger(external) && external > 0) {
+      card.appendChild(el("p", "외부 도구 항목 " + external + "건 · Canvas 목록만 확인 · 원본 미보관"));
     }
     const files = course.archive_changes;
     if (files?.changes?.length) {
@@ -1216,6 +1228,12 @@ function appendBriefingChanges(card, briefing) {
 }
 
 let canvasReadSequence = 0;
+
+function retireCanvasBriefing() {
+  // A late read or a failed refresh must not restore another binding's inventory.
+  ++canvasReadSequence;
+  clear(document.getElementById("canvas-briefing"));
+}
 
 async function loadActivities() {
   const sequence = ++canvasReadSequence;
