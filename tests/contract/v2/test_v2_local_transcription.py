@@ -126,7 +126,7 @@ def test_missing_tokenizer_never_imports_or_falls_back_to_model_hub(tmp_path, mo
         list(LocalWhisper(tmp_path).segments(Recording(b"", 3 * RATE), language="ko"))
 
 
-def _synthetic_provider(tmp_path, monkeypatch):
+def _synthetic_provider(tmp_path, monkeypatch, *, info=None):
     import importlib.metadata
 
     for name in ["tokenizer.json", "config.json", "model.bin", "vocabulary.json"]:
@@ -166,7 +166,7 @@ def _synthetic_provider(tmp_path, monkeypatch):
 
         def transcribe(self, audio, **options):
             assert isinstance(audio, FloatArray) and options["language"] == "ko" and options["vad_filter"]
-            return iter(replies.pop(0)), None
+            return iter(replies.pop(0)), info
 
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=Model))
     return LocalWhisper(tmp_path), replies, windows, models
@@ -245,6 +245,98 @@ def test_pinned_tail_is_not_a_general_timestamp_tolerance(tmp_path, monkeypatch)
     replies.append([Segment(.5, 1.06, "partial")])
     partial = Recording(recording.pcm + bytes(2), RATE + 1)
     assert list(engine.segments(partial, language="ko")) == [Segment(.5, partial.seconds, "partial")]
+
+
+def test_pinned_vad_tail_must_fit_before_centisecond_rounding(tmp_path, monkeypatch):
+    info = SimpleNamespace(duration_after_vad=1.0015)
+    engine, replies, _, _ = _synthetic_provider(tmp_path, monkeypatch, info=info)
+    # A VAD cut of 256 frames shifts the final 1.06 s token to 1.076 s:
+    # 58.5 ms past the PCM, displayed as 1.08 s (62.5 ms past it).
+    frames = 16_280
+    recording = Recording(bytes(2 * frames), frames)
+    first, tail = Segment(.02, .52, "하나"), Segment(.52, 1.08, "둘")
+    replies.append([first, tail])
+    assert list(engine.segments(recording, language="ko")) == [
+        first, Segment(.52, recording.seconds, "둘"),
+    ]
+    replies.append([first, tail])
+    assert render(recording, engine) == "[00:00:00] 하나 둘\n"
+
+    for bad in (
+        [Segment(.52, 1.09, "later")], [Segment(.52, 1.079, "off grid")],
+        [Segment(.521, 1.08, "off grid")], [Segment(1.02, 1.08, "late")],
+        [tail, Segment(.6, .7, "not last")], [Segment(.6, .7, "reversed"), tail],
+    ):
+        replies.append(bad)
+        with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+            render(recording, engine)
+    with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+        render(recording, SimpleNamespace(segments=lambda *a, **kw: [first, tail]))
+
+    replies.append([first, tail])
+    active = iter([True, True, False])
+    with pytest.raises(TranscriptionRefused, match="STT_SESSION_ENDED"):
+        render(recording, engine, active=lambda: next(active))
+
+    # An absent or untrimmed VAD clock cannot justify a rounded extension.
+    for value in (None, recording.seconds, True, math.nan, math.inf, 1.001501):
+        info.duration_after_vad = value
+        replies.append([tail])
+        with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+            render(recording, engine)
+
+    # Holding the VAD cut fixed, 1.076 s is exactly at the raw limit
+    # for 16,256 frames. One sample less fails even though both round up.
+    info.duration_after_vad = 1.0
+    replies.append([tail])
+    assert render(Recording(bytes(2 * 16_256), 16_256), engine) == "[00:00:00] 둘\n"
+    info.duration_after_vad = (RATE - 1) / RATE
+    replies.append([tail])
+    with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+        render(Recording(bytes(2 * 16_255), 16_255), engine)
+
+
+def test_pinned_vad_half_centisecond_display_bound(tmp_path, monkeypatch):
+    info = SimpleNamespace(duration_after_vad=4160 / RATE)
+    engine, replies, _, _ = _synthetic_provider(tmp_path, monkeypatch, info=info)
+    # SpeechTimestampsMap rounds the sum, not the combined frame count:
+    # .32 + .025 can display as .35 even though round(5520 / RATE, 2) is .34.
+    assert round(16 * .02 + 400 / RATE, 2) == .35
+    for cut in (399, 400, 401):
+        frames = 4160 + cut
+        recording = Recording(bytes(2 * frames), frames)
+        replies.append([Segment(.1, .35, "끝")])
+        if cut < 400:
+            with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+                render(recording, engine)
+        else:
+            assert list(engine.segments(recording, language="ko")) == [
+                Segment(.1, recording.seconds, "끝"),
+            ]
+        replies.append([Segment(.1, .36, "later")])
+        with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+            render(recording, engine)
+
+
+def test_upstream_vad_rounds_before_tail_validation(tmp_path, monkeypatch):
+    pytest.importorskip("faster_whisper")
+    from faster_whisper.transcribe import restore_speech_timestamps
+
+    info = SimpleNamespace(duration_after_vad=1.0)
+    engine, replies, _, _ = _synthetic_provider(tmp_path, monkeypatch, info=info)
+    for cut, displayed in ((256, 1.08), (512, 1.09)):  # 1.076 rounds up; 1.092 rounds down.
+        frames = RATE + cut
+        recording = Recording(bytes(2 * frames), frames)
+        raw = SimpleNamespace(start=.5, end=1.06, words=None, text="합성")
+        restored, = restore_speech_timestamps([raw], [{"start": cut, "end": frames}], RATE)
+        assert restored.end == displayed
+        replies.append([restored])
+        assert list(engine.segments(recording, language="ko")) == [
+            Segment(restored.start, recording.seconds, "합성"),
+        ]
+        replies.append([Segment(restored.start, round(displayed + .01, 2), "later")])
+        with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
+            render(recording, engine)
 
 
 def test_upstream_whisper_timestamp_token_in_padded_tail(tmp_path, monkeypatch):
