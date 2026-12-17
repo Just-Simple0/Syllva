@@ -24,7 +24,8 @@ MAX_SECONDS = 120 * 60
 # Separate compressed-input and decoded-time ceilings. Keep below the native relay cap.
 MAX_AUDIO_BYTES = 200 * 1024 * 1024
 WINDOW_SECONDS = 5 * 60
-_WHISPER_TAIL_FRAMES = 3 * (RATE // 50)
+_WHISPER_TICK_FRAMES = RATE // 50
+_WHISPER_TAIL_FRAMES = 3 * _WHISPER_TICK_FRAMES
 MAX_MODEL_BYTES = 512 * 1024 * 1024
 MAX_METADATA_BYTES = 16 * 1024 * 1024
 MAX_SEGMENTS = 20_000
@@ -410,14 +411,14 @@ class LocalWhisper:
                 stop = min(start + width, recording.frames)
                 waveform = np.frombuffer(pcm[start * 2:stop * 2], dtype="<i2").astype(np.float32)
                 waveform /= 32768
-                output, _ = model.transcribe(waveform, language=language if language != "auto" else None,
-                                             beam_size=3, vad_filter=True, condition_on_previous_text=False)
+                output, info = model.transcribe(waveform, language=language if language != "auto" else None,
+                                                beam_size=3, vad_filter=True, condition_on_previous_text=False)
                 offset = start / RATE
                 remaining = iter(output)
                 for segment in remaining:
                     if active is not None and not active():
                         raise TranscriptionRefused("STT_SESSION_ENDED")
-                    end = _whisper_window_end(segment.start, segment.end, stop - start, remaining)
+                    end = _whisper_window_end(segment.start, segment.end, stop - start, remaining, info)
                     yield Segment(offset + segment.start, offset + end, segment.text)
         except TranscriptionRefused:
             raise
@@ -425,13 +426,35 @@ class LocalWhisper:
             raise TranscriptionRefused("STT_ENGINE_FAILED") from None
 
 
-def _whisper_window_end(start: float, end: float, frames: int, remaining: Iterator[object]) -> float:
+def _whisper_tail_limit(frames: int, info: object) -> float:
+    """Upper bound for a terminal timestamp from faster-whisper 1.2.1."""
+    exact = (frames + _WHISPER_TAIL_FRAMES) / RATE
+    duration = getattr(info, "duration_after_vad", None)
+    if type(duration) is not float or not 0 < duration < frames / RATE:
+        return exact
+    speech = round(duration * RATE)
+    if duration != speech / RATE:
+        return exact
+
+    # Timestamp tokens are 20 ms apart on the compressed speech clock.
+    # SpeechTimestampsMap adds preceding silence, then rounds to 2 decimals.
+    # Total removed samples bound that silence from above (some may trail).
+    # Round only the last feasible token, never extend the raw 60 ms limit.
+    ticks = (speech + _WHISPER_TAIL_FRAMES) // _WHISPER_TICK_FRAMES
+    restored = ticks * _WHISPER_TICK_FRAMES + (frames - speech)
+    # At half a centisecond the provider's float addition can tip either
+    # way. Use the higher display value as the bound, in integer samples.
+    per_centisecond = RATE // 100
+    upper = (restored + per_centisecond // 2) // per_centisecond
+    return max(exact, upper / 100)
+
+
+def _whisper_window_end(
+    start: float, end: float, frames: int, remaining: Iterator[object], info: object,
+) -> float:
     """Validate one pinned-provider interval before moving it to the recording clock."""
     seconds = frames / RATE
-    # faster-whisper 1.2.1 may decode the last 20 ms timestamp token in
-    # padding, then restore VAD time to centiseconds. Allow only the first
-    # whole tick beyond the usual 50 ms guard (60 ms = 960 samples).
-    if type(end) in (int, float) and seconds + .05 < end <= (frames + _WHISPER_TAIL_FRAMES) / RATE:
+    if type(end) in (int, float) and seconds + .05 < end <= _whisper_tail_limit(frames, info):
         exhausted = object()
         if (type(start) not in (int, float) or not 0 <= start < seconds
                 or start != round(start, 2) or end != round(end, 2)
