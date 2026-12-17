@@ -5,8 +5,10 @@ const path = require("node:path");
 const { JSDOM } = require("jsdom");
 const staticDir = process.argv[2];
 const suffix = process.argv[3] || "wav";
+const native = process.argv[4] === "syllva";
+const startPath = "/api/transcription?language=ko" + (native ? "&bytes=4" : "");
 const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
-const dom = new JSDOM(html, { url: "http://syllva.localhost/", runScripts: "outside-only" });
+const dom = new JSDOM(html, { url: native ? "syllva://localhost/" : "http://syllva.localhost/", runScripts: "outside-only" });
 const w = dom.window;
 const originalTimeout = w.setTimeout.bind(w);
 w.setTimeout = (fn, delay) => originalTimeout(fn, delay === 1500 ? 8 : delay);
@@ -32,7 +34,7 @@ w.fetch = async (url, init) => {
     return route({ enabled, model_state: enabled ? "SAVED_MODEL" : "MODEL_NOT_SET", max_bytes: 200 * 1048576, max_seconds: 7200, job_id: owned ? "synthetic" : null });
   }
   // Native relay reports HTTP 502, even when dispatch or reply delivery is uncertain.
-  if (url === "/api/transcription?language=ko") {
+  if (url === startPath) {
     owned = true;
     return route({ error: "CORE_UNREACHABLE" }, 502);
   }
@@ -85,20 +87,59 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     }
     assert.match(node("file").accept, /\.mp3/);
     assert.match(node("section").textContent, /200 MiB.*120분/);
-    const large = { name: "large.mp3", size: 200 * 1048576 + 1 };
-    Object.defineProperty(node("file"), "files", { value: [large], configurable: true });
-    node("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    const submit = () => node("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    const select = (file) => Object.defineProperty(node("file"), "files", { value: [file], configurable: true });
+    const starts = () => calls.filter(([url]) => url.startsWith("/api/transcription?"));
+    let reads = 0;
+    select({ name: "large.mp3", size: 200 * 1048576 + 1, arrayBuffer() { reads++; } });
+    submit();
     assert.match(node("status").textContent, /200 MiB/);
-    assert.equal(calls.filter(([url]) => url.endsWith("?language=ko")).length, 0);
-    const file = new w.File([new w.Uint8Array([0, 1])], "synthetic." + suffix);
-    Object.defineProperty(node("file"), "files", { value: [file] });
-    node("form").dispatchEvent(new w.Event("submit", { cancelable: true }));
+    select(new w.File([], "empty." + suffix));
+    submit();
+    assert.match(node("status").textContent, /비어/);
+    if (native) {
+      for (const read of [async () => { throw new Error("private file path"); }, async () => new w.ArrayBuffer(1)]) {
+        select({ name: "broken." + suffix, size: 4, arrayBuffer: read });
+        submit();
+        await tick();
+        assert.match(node("status").textContent, /다시 선택/);
+        assert.doesNotMatch(node("status").textContent, /private file path/);
+        assert.equal(node("run").disabled, false);
+      }
+      for (const field of ["language", "file"]) {
+        let releaseRead;
+        const pending = new Promise((resolve) => { releaseRead = resolve; });
+        select({ name: "slow." + suffix, size: 4, arrayBuffer: () => pending });
+        submit();
+        if (field === "language") node("language").value = "en";
+        else select(new w.File(["next"], "other." + suffix));
+        releaseRead(new w.ArrayBuffer(4));
+        await tick();
+        assert.match(node("status").textContent, /선택이 변경/);
+        assert.equal(node("run").disabled, false);
+        node("language").value = "ko";
+      }
+    }
+    assert.equal(starts().length, 0);
+    const bytes = new w.Uint8Array([0, 1, 128, 255]);
+    const file = new w.File([bytes], "합성 음성." + suffix);
+    // jsdom's File lacks arrayBuffer(). Model the browser's byte read, not a text conversion.
+    file.arrayBuffer = async () => { reads++; return bytes.buffer; };
+    select(file);
+    submit();
+    submit();
     await tick();
+    assert.equal(starts().length, 1);
+    const [url, request] = starts()[0];
+    assert.equal(url, startPath);
+    assert.equal(reads, native ? 1 : 0);
+    assert.equal(request.headers["Content-Type"], "application/octet-stream");
+    assert.equal(request.headers["X-Syllva-Filename"], encodeURIComponent(file.name));
+    assert.equal(request.body, native ? bytes.buffer : file);
     assert.equal(node("preview").textContent, preview);
     assert.equal(node("preview").querySelector("img"), null);
     assert.match(node("preview-note").textContent, /앞부분/);
     assert.equal(calls.filter(([url]) => url.endsWith("/import")).length, 0);
-    assert.equal(calls.find(([url]) => url === "/api/transcription?language=ko")[1].body, file);
     modelReplies.push(Promise.resolve(route({ error: "CORE_UNREACHABLE" }, 502)));
     modelChanged();
     await tick();
