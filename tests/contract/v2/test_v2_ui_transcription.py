@@ -72,8 +72,8 @@ def login(app, store: SessionStore, label: str) -> TestClient:
     return client
 
 
-def send(client: TestClient, wav: bytes | Iterator[bytes], **extra):
-    return client.post(PATH, content=wav, headers={"X-Syllva-Filename": quote("네트워크.wav"),
+def send(client: TestClient, wav: bytes | Iterator[bytes], *, path: str = PATH, **extra):
+    return client.post(path, content=wav, headers={"X-Syllva-Filename": quote("네트워크.wav"),
                                                    "Content-Type": "application/octet-stream", **extra})
 
 
@@ -143,8 +143,27 @@ def test_invalid_audio_discard_and_session_replacement(audio, monkeypatch) -> No
     assert other.get("/api/intake/candidates").json()["candidates"] == []
 
 
+def test_incomplete_transfer_never_starts_a_worker_or_strands_a_job(audio) -> None:
+    app, store, provider, db = audio
+    client = login(app, store, "main")
+    wav = wav_bytes()
+    path = f"{PATH}?language=ko&bytes={len(wav)}"
+    for url, body in [(PATH, b""), (path, wav[:-1]), (path, wav + b"x")]:
+        reply = send(client, body, path=url)
+        assert reply.status_code == 400 and reply.json()["error"] == "AUDIO_TRANSFER_INCOMPLETE"
+        assert client.get(PATH).json()["job_id"] is None
+        assert not list(db.layout.tmp_dir.iterdir())
+    assert provider.calls == 0
+    provider.allow.set()
+    reply = send(client, iter([wav[:128], wav[128:]]), path=path)
+    assert reply.status_code == 202
+    assert finished(client, PATH + "/" + reply.json()["job_id"])["state"] == "READY"
+    assert client.get("/api/intake/candidates").json()["candidates"] == []
+
+
+@pytest.mark.parametrize("transport", ["http", "syllva"])
 @pytest.mark.parametrize("suffix", ["wav", "m4a", "MP3"])
-def test_audio_controls_in_real_script(suffix: str) -> None:
+def test_audio_controls_in_real_script(suffix: str, transport: str) -> None:
     import shutil
     import subprocess
     from pathlib import Path
@@ -153,7 +172,7 @@ def test_audio_controls_in_real_script(suffix: str) -> None:
     harness = root / "tests/ui/audio_harness.cjs"
     if not shutil.which("node") or not (harness.parent / "node_modules/jsdom").is_dir():
         pytest.skip("Node.js and the UI test dependencies are required")
-    subprocess.run(["node", str(harness), str(root / "src/syllva/ui/static"), suffix], check=True, timeout=10)
+    subprocess.run(["node", str(harness), str(root / "src/syllva/ui/static"), suffix, transport], check=True, timeout=10)
 
 
 def test_unconfigured_audio_and_normal_intake_can_coexist(v2_db: Database) -> None:

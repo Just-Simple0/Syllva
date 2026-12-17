@@ -733,6 +733,7 @@ function bindAudio() {
     if (code === "AUDIO_TOO_LARGE" || code === "BODY_TOO_LARGE") {
       return "파일 크기가 " + (max / 1048576) + " MiB를 넘습니다. 재생 시간과 별개로 크기 제한이 있습니다.";
     }
+    if (code === "AUDIO_TRANSFER_INCOMPLETE") return "녹음 파일을 끝까지 읽지 못했습니다. 파일을 다시 선택하세요.";
     if (code === "AUDIO_DURATION_UNSUPPORTED") {
       return "디코딩한 재생 시간이 0초이거나 " + (seconds / 60) + "분을 넘습니다.";
     }
@@ -829,7 +830,12 @@ function bindAudio() {
       setStatus("MP3, AAC M4A 또는 WAV 파일을 선택하세요.");
       return;
     }
-    if (file.size > max) {
+    const size = file.size;
+    if (!size) {
+      setStatus("녹음 파일이 비어 있습니다. 다른 파일을 선택하세요.");
+      return;
+    }
+    if (size > max) {
       setStatus(audioError("AUDIO_TOO_LARGE"));
       return;
     }
@@ -837,7 +843,30 @@ function bindAudio() {
     run.disabled = true;
     setStatus("녹음 파일을 불러오는 중입니다…");
     try {
-      const result = await api("POST", path + "?language=" + encodeURIComponent(get("language").value), file,
+      const language = get("language").value;
+      let url = path + "?language=" + encodeURIComponent(language);
+      let body = file;
+      if (location.protocol === "syllva:") {
+        // WKWebView can drop a file-backed body on the custom scheme. Read once
+        // after the size gate; HTTP keeps its File body without an extra copy.
+        try {
+          body = await file.arrayBuffer();
+        } catch {
+          body = null;
+        }
+        if (form.hidden || input.files?.[0] !== file || get("language").value !== language) {
+          setStatus("선택이 변경됐습니다. 파일과 언어를 확인한 뒤 다시 시작하세요.");
+          run.disabled = false;
+          return;
+        }
+        if (body?.byteLength !== size) {
+          setStatus(audioError("AUDIO_TRANSFER_INCOMPLETE"));
+          run.disabled = false;
+          return;
+        }
+        url += "&bytes=" + size;
+      }
+      const result = await api("POST", url, body,
         { "X-Syllva-Filename": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" });
       if (!result.ok) {
         if (result.status >= 500 || result.data.error === "STT_BUSY") {

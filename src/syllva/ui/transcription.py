@@ -135,8 +135,14 @@ class TranscriptionApi:
             # One private temporary file, no persistent audio blob or local path in the UI.
             self._library.blobs.tmp_dir.mkdir(parents=True, exist_ok=True)
             spool = tempfile.TemporaryFile(mode="w+b", dir=self._library.blobs.tmp_dir)  # noqa: SIM115 - worker owns it after handoff
+            # The HTTP boundary caps the stream. The relay regenerates Content-Length,
+            # so compare against the original selection before starting any decoder.
+            expected = request.query_params.get("bytes")
+            received = 0
             async for chunk in request.stream():
-                await run_in_threadpool(spool.write, chunk)
+                received += await run_in_threadpool(spool.write, chunk)
+            if not received or (expected is not None and expected != str(received)):
+                return _error(400, "AUDIO_TRANSFER_INCOMPLETE")
             await run_in_threadpool(spool.seek, 0)
             with self._lock:
                 if not self._alive(job.owner):
