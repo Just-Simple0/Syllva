@@ -64,16 +64,23 @@ function bindWorkspaceNavigation() {
       }
     }
   };
+  const focusWorkspaceTarget = (heading) => {
+    if (!heading?.isConnected) return;
+    measureHeader();
+    setCurrent(heading.closest(".workspace").getAttribute("aria-labelledby"));
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView?.({ block: "start" });
+  };
   for (const button of document.querySelectorAll("[data-jump]")) {
     button.addEventListener("click", () => {
       const heading = document.getElementById(button.dataset.jump);
       if (!heading) return;
-      measureHeader();
       const workspace = heading.closest(".workspace").getAttribute("aria-labelledby");
       if (workspace === "today-heading") renderUpcoming();
-      setCurrent(workspace);
-      heading.focus({ preventScroll: true });
-      heading.scrollIntoView?.({ block: "start" });
+      if (heading.id === "canvas-heading") document.getElementById("canvas-management").open = true;
+      if (heading.id === "activities-heading") setCourseFilter("activity", null);
+      if (heading.id === "library-heading") setCourseFilter("material", null);
+      focusWorkspaceTarget(heading);
     });
   }
   let scheduled = false;
@@ -102,6 +109,7 @@ function bindWorkspaceNavigation() {
   window.addEventListener("resize", layoutChanged);
   window.addEventListener("focus", renderUpcoming);
   document.addEventListener("visibilitychange", renderUpcoming);
+  return focusWorkspaceTarget;
 }
 
 function show(text) {
@@ -224,6 +232,7 @@ function renderLibrary(items) {
   clear(list);
   for (const m of items) {
     const item = el("li");
+    courseRowKeys.set(item, m.course_key);
     const open = el("button", m.title, { type: "button", "data-material": m.material_id });
     open.addEventListener("click", () => openMaterial(m));
     item.appendChild(open);
@@ -733,15 +742,38 @@ function bindExamDrafts() {
   });
 }
 
+let libraryReadSequence = 0, renderedMaterials = null;
+async function loadLocalCatalog() {
+  const turn = ++libraryReadSequence;
+  const result = await api("GET", "/api/library/items").catch(() => null);
+  if (turn !== libraryReadSequence) return;
+  const rows = result?.ok ? result.data?.items : null;
+  const readable = Array.isArray(rows) && rows.every(row => row && typeof row === "object");
+  courseLists.material.available = readable && rows.every(row => typeof row.course_key === "string" && row.course_key);
+  const signature = readable ? JSON.stringify(rows) : null;
+  let focusedMaterial = null;
+  if (readable && signature !== renderedMaterials) {
+    const active = document.activeElement;
+    if (document.getElementById("library-list").contains(active)) focusedMaterial = active.dataset.material;
+    renderLibrary(rows);
+    renderedMaterials = signature;
+  }
+  renderCourseChoices(result?.ok ? result.data?.courses : null);
+  applyCourseFilter("material");
+  if (focusedMaterial) {
+    const replacement = [...document.querySelectorAll("#library-list [data-material]")]
+      .find(button => button.dataset.material === focusedMaterial && !button.parentElement.hidden);
+    replacement?.focus({ preventScroll: true });
+  }
+  renderCourseState();
+}
+
 let reviewSequence = 0;
 async function refresh(transcriptId) {
   const turn = ++reviewSequence;
   document.getElementById("audio-review")?.remove();
-  const [library, review] = await Promise.all([api("GET", "/api/library/items"), api("GET", "/api/intake/candidates")]);
+  const [, review] = await Promise.all([loadLocalCatalog(), api("GET", "/api/intake/candidates")]);
   if (turn !== reviewSequence) return;
-  if (library.ok) {
-    renderLibrary(library.data.items || []);
-  }
   if (review.ok) {
     return renderReview(review.data.candidates || [], transcriptId);
   }
@@ -1222,13 +1254,159 @@ function bindAudio() {
   void reconcile();
 }
 
+// Course identity comes only from the local catalog. Never join on a display name or
+// use a live Canvas enrollment listing as a substitute for this device's courses.
+const courseLists = {
+  activity: { list: "activity-list", label: "과제", filter: null, available: false },
+  material: { list: "library-list", label: "보관 자료", filter: null, available: false },
+};
+let courseStatus = null, localCollectionStamp = null;
+const courseActivityState = new WeakMap();
+let courseNames = new Map();
+// Keys and names can contain arbitrary source text. Keep identities out of attributes/selectors.
+const courseOptionKeys = new WeakMap(), courseRowKeys = new WeakMap();
+function chosenCourse() {
+  const select = document.getElementById("course-choice");
+  return courseOptionKeys.get(select.options[select.selectedIndex]);
+}
+let courseBriefingHeadings = new Map();
+
+function renderCourseChoices(rows) {
+  const select = document.getElementById("course-choice");
+  const valid = Array.isArray(rows) && rows.every(c => c && typeof c.course_key === "string" && c.course_key &&
+    typeof c.name === "string") && new Set(rows.map(c => c.course_key)).size === rows.length;
+  const next = valid ? new Map(rows.map(c => [c.course_key, c.name])) : new Map();
+  if (next.size !== courseNames.size || [...next].some(([key, name]) => courseNames.get(key) !== name)) {
+    const last = chosenCourse();
+    clear(select);
+    for (const [key, name] of next) {
+      const option = el("option", name + " · " + key);
+      option.value = String(select.options.length);
+      courseOptionKeys.set(option, key);
+      select.appendChild(option);
+      if (key === last) option.selected = true;
+    }
+  }
+  courseNames = next;
+  document.getElementById("course-directory").hidden = !next.size;
+  document.getElementById("course-directory-state").textContent = !valid
+    ? "로컬 과목 목록을 읽지 못했습니다. 로컬 기록 새로고침으로 다시 시도하세요."
+    : next.size ? "이 기기에 저장된 과목 " + next.size + "개"
+    : "아직 이 기기에 만든 과목이 없습니다. Canvas에서 가져오려면 연결·관리를 여세요.";
+}
+
+function applyCourseFilter(kind) {
+  const target = courseLists[kind], key = target.filter;
+  const rows = document.getElementById(target.list).children;
+  let visible = 0;
+  for (const row of rows) {
+    row.hidden = key !== null && (!target.available || courseRowKeys.get(row) !== key);
+    if (!row.hidden) visible++;
+  }
+  document.getElementById(kind + "-filter-clear").hidden = key === null;
+  const who = key === null ? "" : (courseNames.get(key) || key) + " · ";
+  document.getElementById(kind + "-filter-note").textContent = !target.available
+    ? who + "로컬 " + target.label + " 목록을 확인하지 못했습니다."
+    : who + "이 기기에 저장된 " + target.label + " " + visible + "건";
+}
+
+function setCourseFilter(kind, key) {
+  courseLists[kind].filter = key;
+  applyCourseFilter(kind);
+}
+
+function courseFailure(code) {
+  if (code === "TOKEN_NOT_SET") return "사용할 수 있는 학교 토큰이 없습니다. 학교 계정을 다시 연결하세요.";
+  if (code === "KEYCHAIN_UNAVAILABLE") return "이 기기의 토큰 저장소를 열 수 없습니다. 학교 토큰이 만료됐다는 뜻은 아닙니다.";
+  if (code === "INVALID_CREDENTIAL")
+    return "토큰 인증을 확인할 수 없습니다. 만료·취소 여부를 확인하고 학교 계정을 다시 연결하세요.";
+  if (code === "PERMISSION_MISSING" || code === "NOT_FOUND")
+    return "학교에서 접근을 허용하지 않거나 과목을 찾지 못했습니다. 학기 종료 여부는 여기서 확인할 수 없습니다.";
+  if (code === "TIMEOUT" || code === "PROVIDER_UNAVAILABLE")
+    return "학교 서버 응답을 받지 못했습니다. 네트워크와 학교 서버 상태를 확인하세요.";
+  return "최근 Canvas 확인을 마치지 못했습니다." + (code ? " (" + code + ")" : "");
+}
+
+function renderCourseState() {
+  const key = chosenCourse();
+  if (!key || !courseNames.has(key)) return;
+  const linked = courseStatus?.courses.find(c => c.course_key === key);
+  const last = linked?.last;
+  const known = Boolean(courseStatus && (!courseStatus.error || linked));
+  document.getElementById("course-connection-state").textContent = !known ? "로컬 과목 · Canvas 연결 상태 미확인"
+    : linked ? "Canvas 연결 과목 · 이 기기에 저장됨" : "로컬 과목 · Canvas 미연결";
+  const lastLine = !known ? "학교 연결 상태를 확인하지 못해도 로컬 과제와 자료를 볼 수 있습니다."
+    : !linked ? "이 과목은 현재 Canvas 동기화 대상이 아닙니다."
+    : courseStatus.running || last?.status === "RUNNING" ? "Canvas를 확인하는 중입니다."
+    : courseStatus.error ? courseFailure(courseStatus.error)
+    : !last ? "처음 동기화하기 전입니다. 학교의 변경 사항은 아직 모릅니다."
+    : last.status !== "COMPLETE" ? courseFailure(last.reason)
+    : "마지막 Canvas 확인 완료" + (last.finished_at ? ": " + last.finished_at : "") + " · LearningX 내부는 확인하지 않습니다.";
+  document.getElementById("course-last-check").textContent = lastLine;
+  const activities = [...document.getElementById("activity-list").children]
+    .filter(row => courseRowKeys.get(row) === key).map(row => courseActivityState.get(row));
+  const summary = [courseLists.activity.available && activities.every(v => typeof v === "boolean")
+    ? "Syllva에서 미제출로 표시한 현재 과제 " + activities.filter(Boolean).length + "건" : "로컬 미제출 과제 수 미확인"];
+  if (linked && !courseStatus.running && !courseStatus.error && last?.status === "COMPLETE") {
+    const briefing = linked.briefing, files = linked.archive_changes;
+    if (briefing?.since && Number.isSafeInteger(briefing.count) && briefing.count >= 0)
+      summary.push("최근 완료 확인에서 Canvas 목록 변경 " + briefing.count + "건");
+    if (files?.previous === false && Array.isArray(files.changes)) {
+      const count = files.changes.filter(f => ["NEW_LOCAL_PDF", "REVISED_PDF"].includes(f?.change)).length;
+      if (count) summary.push("새로 보관되거나 바뀐 PDF " + count + "건");
+    }
+  }
+  document.getElementById("course-record-summary").textContent = summary.join(" · ");
+  for (const [kind, id] of [["activity", "course-activities"], ["material", "course-materials"]]) {
+    const target = courseLists[kind], button = document.getElementById(id);
+    button.disabled = !target.available;
+    const count = [...document.getElementById(target.list).children].filter(row => courseRowKeys.get(row) === key).length;
+    button.textContent = (kind === "activity" ? "로컬 과제" : "보관 자료") +
+      (target.available ? " " + count + "건 보기" : " · 목록 미확인");
+  }
+  document.getElementById("course-changes").disabled = !linked || !courseBriefingHeadings.has(key);
+}
+
+function bindCourseDirectory(focusWorkspaceTarget) {
+  const key = chosenCourse;
+  document.getElementById("course-choice").addEventListener("change", renderCourseState);
+  for (const [kind, id, heading] of [["activity", "course-activities", "activities-heading"],
+                                    ["material", "course-materials", "library-items-heading"]]) {
+    document.getElementById(id).addEventListener("click", () => {
+      if (!courseNames.has(key()) || !courseLists[kind].available) return;
+      setCourseFilter(kind, key());
+      focusWorkspaceTarget(document.getElementById(heading));
+    });
+    document.getElementById(kind + "-filter-clear").addEventListener("click", () => {
+      setCourseFilter(kind, null);
+      focusWorkspaceTarget(document.getElementById(heading));
+    });
+  }
+  document.getElementById("course-changes").addEventListener("click", () => {
+    if (courseNames.has(key())) focusWorkspaceTarget(courseBriefingHeadings.get(key()));
+  });
+  const reload = document.getElementById("course-reload");
+  reload.addEventListener("click", async () => {
+    reload.disabled = true;
+    try { await Promise.all([loadLocalCatalog(), loadCanvas(), loadActivities()]); }
+    finally { reload.disabled = false; }
+  });
+  const network = document.getElementById("course-network-state");
+  const offline = () => { network.textContent = "현재 오프라인입니다. 이 기기에 저장된 기록을 볼 수 있습니다."; };
+  if (navigator.onLine === false) offline();
+  window.addEventListener("offline", offline);
+  window.addEventListener("online", () => {
+    network.textContent = "네트워크가 돌아왔습니다. 학교에서 무엇이 바뀌었는지는 완료된 동기화 기록에서 확인하세요.";
+  });
+}
+
 // --- Canvas settings (R3-1): the token is sent once and never shown again ---------------------
 
 function renderCanvas(status) {
   const line = document.getElementById("canvas-status");
   const connected = document.getElementById("canvas-connected");
   if (status.connected) {
-    line.textContent = "연결됨: " + status.display_name + " (" + status.origin + ")";
+    line.textContent = "이 기기에 연결됨: " + status.display_name + " (" + status.origin + ")";
   } else if (status.needs_token) {
     line.textContent = "토큰을 다시 입력해야 합니다 (이전 연결이 끝나지 않았습니다).";
   } else {
@@ -1240,11 +1418,16 @@ function renderCanvas(status) {
   }
 }
 
-async function loadCanvas() {
-  const view = canvasCourseView;
-  const result = await api("GET", "/api/settings/canvas");
-  if (result.ok && view === canvasCourseView) {
-    renderCanvas(result.data);
+let canvasSettingsRead = 0;
+async function loadCanvas({ duringChange = false } = {}) {
+  if (canvasConnectionChanging && !duringChange) return;
+  const sequence = ++canvasSettingsRead, view = canvasCourseView;
+  const result = await api("GET", "/api/settings/canvas").catch(() => null);
+  if (sequence !== canvasSettingsRead || view !== canvasCourseView) return;
+  if (result?.ok && typeof result.data?.connected === "boolean") renderCanvas(result.data);
+  else {
+    document.getElementById("canvas-status").textContent = "학교 연결 정보를 확인하지 못했습니다. 로컬 과목은 그대로 사용할 수 있습니다.";
+    document.getElementById("canvas-connected").hidden = true;
   }
 }
 
@@ -1263,6 +1446,7 @@ async function changeCanvasConnection(method, endpoint, body, success, failure) 
   retireCanvasBriefing();
   canvasCourseView = { loading: false, writes: 0 };
   renderCanvasCourses([]);
+  document.getElementById("canvas-course-list-state").textContent = "";
   updateCanvasCourseLoad();
   const controls = [document.querySelector('#canvas-form button[type="submit"]'),
     document.getElementById("canvas-forget")];
@@ -1271,10 +1455,10 @@ async function changeCanvasConnection(method, endpoint, body, success, failure) 
     const result = await api(method, endpoint, body);
     show(result.ok ? success(result.data) : failure + ": " + result.data.error);
     if (result.ok && method === "PUT") renderCanvas(result.data);
-    else await loadCanvas();
+    else await loadCanvas({ duringChange: true });
   } catch {
     show("학교 연결 상태를 확인하지 못했습니다.");
-    try { await loadCanvas(); } catch { /* keep course list invalidated */ }
+    try { await loadCanvas({ duringChange: true }); } catch { /* keep course list invalidated */ }
   } finally {
     canvasConnectionChanging = false;
     for (const control of controls) control.disabled = false;
@@ -1290,7 +1474,10 @@ function renderCanvasCourse(course) {
   const form = el("form");
   const key = el("input", null, { type: "text", placeholder: "기존 로컬 과목 키" });
   key.value = course.linked_course_key || "";
+  key.setAttribute("aria-label", "기존 로컬 과목 키");
   const link = el("button", course.linked_course_key ? "연결 변경" : "연결", { type: "submit" });
+  if (course.linked_course_key) entry.appendChild(el("small", " · 현재 연결: " + course.linked_course_key +
+    " (키를 비우고 연결 변경을 누르면 연결을 해제합니다.)"));
   form.append(key, link);
   const create = !course.linked_course_key && course.create_basis
     ? el("button", "로컬 과목 만들고 연결", { type: "button" }) : null;
@@ -1326,7 +1513,7 @@ function renderCanvasCourse(course) {
       applied = true;
       retireCanvasBriefing();
       show(saved ? "과목을 연결했습니다. 지금 동기화를 눌러 수집을 시작하세요." : "연결을 해제했습니다.");
-      await loadActivities();
+      await Promise.all([loadActivities(), loadLocalCatalog()]);
     } catch {
       if (!applied && current()) {
         retireCanvasBriefing();
@@ -1347,7 +1534,12 @@ function renderCanvasCourse(course) {
   }
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    void mutate("PUT", { course_key: key.value.trim() || null });
+    const next = key.value.trim();
+    if (!next && !course.linked_course_key) {
+      show("연결할 기존 로컬 과목 키를 입력하거나 새 과목을 만들어 주세요.");
+      return;
+    }
+    void mutate("PUT", { course_key: next || null });
   });
   entry.appendChild(form);
   return entry;
@@ -1502,6 +1694,11 @@ function renderActivities(activities) {
   clear(list);
   for (const a of activities) {
     const entry = el("li");
+    courseRowKeys.set(entry, a.course_key);
+    const activityKnown = Object.hasOwn(SUBMISSION_LABELS, a.submission_status) && (a.origin === "USER" ||
+      (a.origin === "CANVAS" && typeof a.canvas_linked === "boolean" && typeof a.canvas_active === "boolean"));
+    courseActivityState.set(entry, activityKnown ? (a.submission_status === "NOT_SUBMITTED" &&
+      (a.origin === "USER" || (a.canvas_linked && a.canvas_active))) : null);
     entry.appendChild(el("span", a.course_name + " · " + a.title));
     let canvas = "";
     if (a.origin === "CANVAS") {
@@ -1555,6 +1752,7 @@ const BRIEFING_CHANGES = new Map([["NEW", "새 항목"], ["UPDATED", "항목 변
 
 function renderBriefing(status) {
   const pane = document.getElementById("canvas-briefing");
+  courseBriefingHeadings = new Map();
   clear(pane);
   if (status.running) {
     pane.appendChild(el("p", "Canvas를 확인하는 중…"));
@@ -1567,7 +1765,10 @@ function renderBriefing(status) {
   }
   for (const course of status.courses || []) {
     const card = el("section");
-    card.appendChild(el("h3", course.name));
+    const heading = el("h3", course.name);
+    heading.tabIndex = -1;
+    card.appendChild(heading);
+    courseBriefingHeadings.set(course.course_key, heading);
     const last = course.last;
     const briefing = course.briefing;
     if (last && last.status !== "COMPLETE" && last.status !== "RUNNING") {
@@ -1673,6 +1874,12 @@ function retireCanvasBriefing() {
   ++canvasReadSequence;
   if (canvasRefresh) canvasRefresh.retired = true;
   clear(document.getElementById("canvas-briefing"));
+  clear(document.getElementById("canvas-sync-status"));
+  courseStatus = null;
+  courseBriefingHeadings.clear();
+  courseLists.activity.available = false;
+  applyCourseFilter("activity");
+  renderCourseState();
   forgetUpcoming("이전 로컬 과제 목록을 숨겼습니다. ‘Canvas 과목 불러오기’를 사용하거나 앱을 다시 열어 확인하세요.");
 }
 
@@ -1686,16 +1893,34 @@ async function loadActivities({ polling = false, retryStatus = false } = {}) {
   ]);
   if (sequence !== canvasReadSequence) return polling ? SUPERSEDED_CANVAS_STATUS : null;
   const stored = activities?.ok ? activities.data?.activities : null;
-  if (Array.isArray(stored) && stored.every(a => a && typeof a === "object")) renderActivities(stored);
+  const readable = Array.isArray(stored) && stored.every(a => a && typeof a === "object");
+  courseLists.activity.available = readable && stored.every(a => typeof a.course_key === "string" && a.course_key);
+  if (readable) renderActivities(stored);
+  applyCourseFilter("activity");
   receiveUpcoming(stored);
-  if (!status?.ok || typeof status.data?.running !== "boolean" || !Array.isArray(status.data?.courses)) {
+  if (!status?.ok || typeof status.data?.running !== "boolean" || !Array.isArray(status.data?.courses) ||
+      status.data.courses.some(c => !c || typeof c !== "object")) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
+    document.getElementById("canvas-sync-status").replaceChildren(el("li", "최근 동기화 상태를 읽지 못했습니다."));
+    courseStatus = null;
+    courseBriefingHeadings.clear();
+    renderCourseState();
     if (retryStatus && (!status || status.status >= 500)) return RETRY_CANVAS_STATUS;
     observeNoteCanvasStatus(null);
     return null;
   }
   renderSyncStatus(status.data);
   renderBriefing(status.data);
+  const keys = status.data.courses.map(c => c.course_key);
+  // Only refresh the local file catalog after an observed collection change. A
+  // returning machine may have archived new PDFs while this screen was mounted.
+  const completed = JSON.stringify(status.data.courses.map(c => [c.course_key, c.last?.attempt_id, c.archive?.saved]));
+  if (!status.data.running) {
+    if (localCollectionStamp !== null && localCollectionStamp !== completed) void loadLocalCatalog();
+    localCollectionStamp = completed;
+  }
+  courseStatus = keys.every(k => typeof k === "string" && k) && new Set(keys).size === keys.length ? status.data : null;
+  renderCourseState();
   observeNoteCanvasStatus(status.data);
   return status.data;
 }
@@ -1886,20 +2111,29 @@ function bindCanvas() {
   document.getElementById("canvas-load").addEventListener("click", async () => {
     const view = canvasCourseView;
     if (canvasConnectionChanging || view.loading || view.writes > 0) return;
+    const listState = document.getElementById("canvas-course-list-state");
+    listState.textContent = "학교의 과목 목록을 불러오는 중입니다.";
+    renderCanvasCourses([]);
     view.loading = true;
     updateCanvasCourseLoad();
     try {
       const result = await api("GET", "/api/canvas/courses");
       if (view !== canvasCourseView) return;
-      if (result.ok) {
-        renderCanvasCourses(result.data.courses || []);
+      if (result.ok && Array.isArray(result.data?.courses)) {
+        renderCanvasCourses(result.data.courses);
+        listState.textContent = result.data.courses.length ? "선택할 Canvas 과목 " + result.data.courses.length + "개"
+          : "학교가 이번 조회에서 반환한 과목이 없습니다. 기존 로컬 과목은 그대로 남습니다.";
         // Explicit course reload can recover a retired Today view without retrying any write.
         if (!upcomingSnapshot) await loadActivities();
       } else {
-        show("과목을 불러올 수 없습니다: " + result.data.error);
+        listState.textContent = courseFailure(result.data?.error);
+        show("과목을 불러올 수 없습니다: " + (result.data?.error || "응답 미확인"));
       }
     } catch {
-      if (view === canvasCourseView) show("Canvas 과목을 불러오지 못했습니다.");
+      if (view === canvasCourseView) {
+        listState.textContent = "학교의 과목 목록을 조회하지 못했습니다. 로컬 기록은 그대로입니다.";
+        show("Canvas 과목을 불러오지 못했습니다.");
+      }
     } finally {
       view.loading = false;
       updateCanvasCourseLoad();
@@ -2963,9 +3197,10 @@ async function start() {
     return;
   }
   show("준비됨");
-  bindWorkspaceNavigation();
+  const focusWorkspaceTarget = bindWorkspaceNavigation();
   bindUpload();
   bindAudio();
+  bindCourseDirectory(focusWorkspaceTarget);
   bindCanvas();
   bindStudy();
   bindExamDrafts();

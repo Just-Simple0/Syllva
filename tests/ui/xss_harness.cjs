@@ -27,7 +27,7 @@ const evidence = { material_id: "NET-M01", warnings: [{ code: p(0) }],
 const routes = {
   "POST /api/session": { csrf: "c", window_label: "main" },
   "GET /api/session": { window_label: "main" },
-  "GET /api/library/items": { items },
+  "GET /api/library/items": { items, courses: items.map(m => ({ course_key: m.course_key, name: m.course_name })) },
   "GET /api/intake/candidates": { candidates },
   "GET /api/library/NET-M01/context": evidence,
   "GET /api/settings/canvas": { connected: true, needs_token: false, profile_id: "c" + "0".repeat(32), origin: p(5),

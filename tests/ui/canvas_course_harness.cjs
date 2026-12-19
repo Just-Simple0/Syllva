@@ -236,7 +236,11 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     load.click();
     await tick();
     buttons()[0].click();
-    submit(list.querySelectorAll("form")[1]);  // both stale responses must become irrelevant
+    const other = list.querySelectorAll("form")[1];
+    submit(other); // an empty key on an unlinked row must not dispatch a write
+    assert.equal(delayed.length, 3);
+    other.querySelector("input").value = "NET";
+    submit(other);  // both stale responses must become irrelevant
     assert.equal(delayed.length, 4);
     await changeConnection();
     const messageAfterConnect = notice.textContent;

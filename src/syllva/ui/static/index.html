@@ -38,21 +38,51 @@
     </div>
     <div class="workspace" aria-labelledby="courses-heading" role="region">
       <h2 id="courses-heading" class="page-title" tabindex="-1">과목</h2>
-      <p class="intro">가져올 과목을 연결하고, 과제의 제출 상태는 Syllva 안에서 관리하세요.</p>
-    <section id="canvas-section"><h2 id="canvas-heading" tabindex="-1">Canvas 연결</h2><p id="canvas-status"></p>
-      <form id="canvas-form"><label>학교 Canvas 주소 <input id="canvas-origin" type="url" placeholder="https://canvas.example.ac.kr" autocomplete="off"></label>
-        <label>개인 액세스 토큰 <input id="canvas-token" type="password" placeholder="액세스 토큰" autocomplete="off" spellcheck="false"></label>
-        <button type="submit">연결</button></form>
-      <div id="canvas-connected" hidden>
-        <form id="canvas-hosts-form"><label>파일 호스트(선택) <input id="canvas-hosts" type="text" placeholder="쉼표로 구분" autocomplete="off"></label>
-          <button type="submit">저장</button></form>
-        <button id="canvas-sync" type="button">지금 동기화</button>
-        <ul id="canvas-sync-status"></ul>
-        <button id="canvas-load" type="button">Canvas 과목 불러오기</button>
-        <button id="canvas-forget" type="button">연결 끊기</button>
-        <ul id="canvas-courses"></ul>
-        <p>LTI 강의자료는 자동으로 가져오지 않습니다. 필요한 파일은 직접 추가하세요.</p></div></section>
-    <section id="activities-section"><h2 id="activities-heading" tabindex="-1">과제</h2><ul id="activity-list"></ul></section>
+      <p class="intro">이 기기에 저장된 수업을 골라 과제와 자료를 살펴보세요. 학교 연결이 없어도 보관 자료는 남습니다.</p>
+      <section class="course-sheet" aria-labelledby="my-courses-heading">
+        <h2 id="my-courses-heading">내 과목</h2>
+        <p id="course-directory-state" class="section-note" role="status">로컬 과목 목록을 확인하는 중입니다.</p>
+        <div id="course-directory" hidden>
+          <label for="course-choice">살펴볼 과목</label>
+          <select id="course-choice"></select>
+          <p id="course-connection-state" class="course-state"></p>
+          <p id="course-last-check" class="section-note"></p>
+          <p id="course-record-summary"></p>
+          <div class="course-actions">
+            <button type="button" id="course-activities">로컬 과제</button>
+            <button type="button" id="course-changes">공지·자료 변경 기록</button>
+            <button type="button" id="course-materials">보관 자료</button>
+          </div>
+        </div>
+        <div class="course-tools"><button type="button" id="course-reload">로컬 기록 새로고침</button><button type="button" data-jump="canvas-heading">Canvas 연결·관리</button></div>
+        <p id="course-network-state" class="section-note" role="status"></p>
+      </section>
+      <section id="activities-section"><h2 id="activities-heading" tabindex="-1">과제</h2>
+        <p id="activity-filter-note" class="section-note"></p><button type="button" id="activity-filter-clear" hidden>전체 과제 보기</button>
+        <ul id="activity-list"></ul></section>
+      <section id="canvas-section"><h2 id="canvas-heading" tabindex="-1">Canvas 연결·과목 가져오기</h2>
+        <details id="canvas-management">
+          <summary>학교 계정과 가져올 과목 관리</summary>
+          <p class="section-note">학교 계정 연결 → 가져올 Canvas 과목 선택 → 로컬 과목 생성 또는 기존 과목에 연결</p>
+          <h3>1. 학교 계정 연결</h3><p id="canvas-status" role="status">연결 정보를 확인하는 중입니다.</p>
+          <form id="canvas-form"><label>학교 Canvas 주소 <input id="canvas-origin" type="url" placeholder="https://canvas.example.ac.kr" autocomplete="off"></label>
+            <label>개인 액세스 토큰 <input id="canvas-token" type="password" placeholder="액세스 토큰" autocomplete="off" spellcheck="false"></label>
+            <button type="submit">연결</button></form>
+          <div id="canvas-connected" hidden>
+            <h3>2. 가져올 과목 선택</h3><p>버튼을 누르면 학교에서 조회합니다. 목록을 보는 것만으로는 과목을 가져오지 않습니다.</p>
+            <button id="canvas-load" type="button">Canvas 과목 불러오기</button>
+            <h3>3. 로컬 과목에 연결</h3>
+            <p>가져올 과목에서 새 로컬 과목을 만들거나 기존 과목 키를 입력하세요.</p>
+            <p id="canvas-course-list-state" class="section-note" role="status"></p><ul id="canvas-courses"></ul>
+            <h3>동기화 및 연결 관리</h3>
+            <p>연결된 과목의 과제·공지·모듈 목록을 확인합니다. LearningX 내부 자료는 확인하지 않습니다.</p>
+            <button id="canvas-sync" type="button">지금 동기화</button><ul id="canvas-sync-status"></ul>
+            <form id="canvas-hosts-form"><label>파일 호스트(선택) <input id="canvas-hosts" type="text" placeholder="쉼표로 구분" autocomplete="off"></label>
+              <button type="submit">저장</button></form>
+            <button id="canvas-forget" type="button">연결 끊기</button>
+          </div>
+        </details>
+      </section>
     </div>
     <div class="workspace" aria-labelledby="library-heading" role="region">
       <h2 id="library-heading" class="page-title" tabindex="-1">보관함</h2>
@@ -96,7 +126,8 @@
       <button id="audio-discard" type="button" hidden>초안 버리기</button>
     </section>
     <section id="review-section"><h2>확인 필요</h2><ul id="review-list"></ul></section>
-    <section id="library-section"><h2>라이브러리</h2><ul aria-label="보관 자료" id="library-list"></ul></section>
+    <section id="library-section"><h2 id="library-items-heading" tabindex="-1">라이브러리</h2>
+      <p id="material-filter-note" class="section-note"></p><button type="button" id="material-filter-clear" hidden>모든 과목 자료 보기</button><ul aria-label="보관 자료" id="library-list"></ul></section>
     </div>
     <div class="workspace" aria-labelledby="study-heading" role="region">
       <h2 id="study-heading" class="page-title" tabindex="-1">복습</h2>

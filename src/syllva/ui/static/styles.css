@@ -77,6 +77,20 @@ fieldset { min-width: 0; max-width: 100%; border: 1px solid var(--rule); }
 button, select { white-space: normal; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--rail); padding: .75rem; max-width: 100%; }
 li > button, li > select { margin: .12rem .22rem .12rem 0; }
+/* Course overview stays useful without opening Canvas management. */
+.workspace > .course-sheet {
+  border: 1px solid var(--rule); background: var(--paper); padding: 1rem clamp(.85rem, 2.5vw, 1.5rem);
+  margin: .4rem 0 1.4rem;
+}
+#course-choice { display: block; width: min(100%, 32rem); margin: .25rem 0 .75rem; }
+.course-state { color: var(--accent); font-weight: 650; margin-bottom: .15rem; }
+.course-actions, .course-tools { display: flex; flex-wrap: wrap; gap: .45rem; margin-top: .7rem; }
+.course-tools { border-top: 1px solid var(--rule); padding-top: .7rem; }
+.course-tools button { font-size: .88rem; color: var(--muted); }
+#course-network-state:not(:empty) { margin: .65rem 0 0; }
+#canvas-management > summary { cursor: pointer; font-weight: 650; color: var(--accent); padding: .5rem 0; }
+#canvas-management[open] > summary { margin-bottom: .5rem; }
+#canvas-management h3 { margin-top: 1.2rem; }
 @media (max-width: 44rem) {
   :root { --nav-offset: .875rem; }
   body { display: block; }
