@@ -33,16 +33,6 @@ fn scratch_data() -> Result<(), &'static str> {
 
 pub fn run(mlx: bool) -> Result<(), &'static str> {
     scratch_data()?;
-    if mlx {
-        // Only the opt-in smoke launcher writes this staging directory. The real
-        // user's HOME/library must never be opened or populated by a smoke run.
-        let home = PathBuf::from(std::env::var_os("HOME").ok_or("test home missing")?);
-        let root = home.parent().ok_or("test root missing")?;
-        let runtime = home.join("Library/Application Support/Syllva Runtime");
-        std::fs::create_dir_all(&runtime).map_err(|_| "cannot create test runtime")?;
-        std::fs::rename(root.join("staged-models"), runtime.join("speech-models"))
-            .map_err(|_| "missing staged test model")?;
-    }
     let exe = std::env::current_exe().map_err(|_| "missing shell location")?;
     let folder = exe.parent().ok_or("missing MacOS folder")?;
     if !exe.ends_with(Path::new("Syllva.app/Contents/MacOS/syllva-shell"))
@@ -50,23 +40,46 @@ pub fn run(mlx: bool) -> Result<(), &'static str> {
     {
         return Err("missing macOS sidecar layout");
     }
-    let secret = ShellSecret::generate();
-    let (core, bootstrap) = Core::start(&secret).map_err(|_| "release Core did not become ready")?;
-    let checked = check_relay(&core, &secret, bootstrap, mlx);
-    let graceful = core.smoke_shutdown();
-    checked?;
-    if !graceful {
-        return Err("Core did not exit cleanly");
-    }
     if mlx {
-        println!("unsigned release Shell: bundled MLX Core, authenticated GPU transcription preview, clean shutdown");
+        // Only the opt-in smoke launcher writes this staging directory. The real
+        // user's HOME/library must never be opened or populated by a smoke run.
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or("test home missing")?);
+        let root = home.parent().ok_or("test root missing")?;
+        let runtime = home.join("Library/Application Support/Syllva Runtime");
+        std::fs::create_dir_all(runtime.parent().ok_or("no application support")?)
+            .map_err(|_| "cannot create scratch application support")?;
+        // In the empty fixture, test the exact first-run path. Never start a
+        // download in the shipped smoke: the later fixture is staged offline.
+        run_core(Mode::FirstRun)?;
+        std::fs::create_dir_all(&runtime).map_err(|_| "cannot create test runtime")?;
+        std::fs::rename(root.join("staged-models"), runtime.join("speech-models"))
+            .map_err(|_| "missing staged test model")?;
+    }
+    run_core(if mlx { Mode::Fixed } else { Mode::Legacy })?;
+    if mlx {
+        println!("unsigned release Shell: bundled MLX Core, authenticated first-run skip and GPU transcription preview, clean shutdown");
     } else {
         println!("unsigned release Shell: bundled Core ready, relay authenticated, model setup and clear verified, clean shutdown");
     }
     Ok(())
 }
 
-fn check_relay(core: &Core, secret: &ShellSecret, bootstrap: String, mlx: bool) -> Result<(), &'static str> {
+#[derive(Clone, Copy)]
+enum Mode { Legacy, FirstRun, Fixed }
+
+fn run_core(mode: Mode) -> Result<(), &'static str> {
+    let secret = ShellSecret::generate();
+    let (core, bootstrap) = Core::start(&secret).map_err(|_| "release Core did not become ready")?;
+    let checked = check_relay(&core, &secret, bootstrap, mode);
+    let graceful = core.smoke_shutdown();
+    checked?;
+    if !graceful {
+        return Err("Core did not exit cleanly");
+    }
+    Ok(())
+}
+
+fn check_relay(core: &Core, secret: &ShellSecret, bootstrap: String, mode: Mode) -> Result<(), &'static str> {
     let jar = Mutex::new(Jar::default());
     let req = Request::post("syllva://localhost/api/session")
         .header("Origin", "syllva://localhost")
@@ -79,8 +92,10 @@ fn check_relay(core: &Core, secret: &ShellSecret, bootstrap: String, mlx: bool) 
     }
     let exchanged: Value = serde_json::from_slice(response.body()).map_err(|_| "invalid session result")?;
     let csrf = exchanged["csrf"].as_str().filter(|value| !value.is_empty()).ok_or("missing session CSRF")?;
-    if mlx {
-        return check_mlx(core, secret, &jar, csrf);
+    match mode {
+        Mode::FirstRun => return check_first_run(core, secret, &jar, csrf),
+        Mode::Fixed => return check_mlx(core, secret, &jar, csrf),
+        Mode::Legacy => {}
     }
     let state = Request::get("syllva://localhost/api/transcription")
         .header("Origin", "syllva://localhost")
@@ -135,6 +150,46 @@ fn check_relay(core: &Core, secret: &ShellSecret, bootstrap: String, mlx: bool) 
     exchange.apply(None);
     if exchange.model_state().as_deref() != Some("MODEL_NOT_SET") || !synthetic.join("model.bin").is_file() {
         return Err("native clear did not preserve the model files");
+    }
+    Ok(())
+}
+
+fn check_first_run(core: &Core, secret: &ShellSecret, jar: &Mutex<Jar>, csrf: &str) -> Result<(), &'static str> {
+    use std::time::{Duration, Instant};
+    let status = |wanted: &str| -> Result<Value, &'static str> {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            let req = Request::get("syllva://localhost/api/transcription")
+                .header("Origin", "syllva://localhost").body(Vec::new()).map_err(|_| "invalid setup status")?;
+            let res = relay::handle(core.port, secret.bytes(), "main", jar, req).response;
+            let value: Value = serde_json::from_slice(res.body()).map_err(|_| "invalid setup reply")?;
+            if res.status().as_u16() != 200 || value["enabled"] != false || !value["job_id"].is_null() {
+                return Err("unexpected first-run availability");
+            }
+            let setup = &value["model_setup"];
+            if setup["state"].as_str() == Some(wanted) && setup["received_bytes"] == 0
+                && setup["total_bytes"] == 1_650_679_458_u64 {
+                return Ok(setup.clone());
+            }
+            if !matches!(setup["state"].as_str(), Some("CHECKING" | "DEFERRING")) || Instant::now() >= until {
+                return Err("first-run setup state did not converge");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let missing = status("MISSING")?;
+    let req = Request::post("syllva://localhost/api/speech-model/setup")
+        .header("Origin", "syllva://localhost").header("X-Syllva-CSRF", csrf)
+        .header("Content-Type", "application/json")
+        .body(json!({"action":"skip", "version":missing["version"]}).to_string().into_bytes())
+        .map_err(|_| "invalid setup skip request")?;
+    let res = relay::handle(core.port, secret.bytes(), "main", jar, req).response;
+    if res.status().as_u16() != 202 { return Err("first-run skip not accepted"); }
+    status("DEFERRED")?;
+    let req = Request::get("syllva://localhost/api/library/items").header("Origin", "syllva://localhost")
+        .body(Vec::new()).map_err(|_| "invalid library request")?;
+    if relay::handle(core.port, secret.bytes(), "main", jar, req).response.status().as_u16() != 200 {
+        return Err("library gated by deferred transcription");
     }
     Ok(())
 }

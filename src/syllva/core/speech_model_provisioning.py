@@ -515,6 +515,27 @@ class SpeechModelProvisioner:
             pass
         return CacheStatus.RUNTIME_UNAVAILABLE
 
+    def is_deferred(self) -> bool:
+        """A cosmetic first-run preference, outside the course library and asset set."""
+        if not _supported():
+            return False
+        try:
+            with _private_dir(self._root, None) as root, _private_dir(".setup-deferred-v1", root):
+                return True
+        except (OSError, ProvisionError):
+            return False
+
+    def defer(self) -> None:
+        if not _supported():
+            raise ProvisionError("UNSUPPORTED")
+        try:
+            with _private_dir(self._root, None, create=True) as root:
+                with _private_dir(".setup-deferred-v1", root, create=True):
+                    pass
+                os.fsync(root)
+        except OSError:
+            raise ProvisionError("CACHE_UNAVAILABLE") from None
+
     def cache_status(self) -> CacheStatus:
         unavailable = self._unsupported()
         if unavailable is not None:

@@ -18,6 +18,15 @@
       <p>파일 크기 200 MiB 이하, 재생 시간 120분 이하를 모두 충족해야 합니다. WAV는 약 109분이면 크기 한도에 도달합니다.</p>
       <p id="audio-model-status" role="status"></p>
       <button type="button" id="audio-model-retry" hidden>음성 모델 상태 다시 확인</button>
+      <div id="audio-setup" aria-label="한국어 음성 모델 설정" hidden>
+        <p id="audio-setup-info">전사를 쓰려면 Hugging Face에서 BuzzASR 한국어 음성 모델(1.65 GB)을 한 번 다운로드하세요. 녹음 파일과 학습 자료는 전송하지 않습니다. 받지 않아도 다른 기능을 사용할 수 있습니다.</p>
+        <p id="audio-setup-status" role="status"></p>
+        <p id="audio-setup-feedback" role="status"></p>
+        <progress id="audio-setup-progress" aria-label="음성 모델 다운로드" hidden></progress>
+        <button type="button" id="audio-setup-install" hidden>음성 모델 다운로드</button>
+        <button type="button" id="audio-setup-skip" hidden>나중에 받기</button>
+        <button type="button" id="audio-setup-cancel" hidden>다운로드 취소</button>
+      </div>
       <p id="audio-status" role="status">전사 설정을 확인하는 중…</p>
       <form id="audio-form" hidden>
         <label>녹음 파일 <input id="audio-file" type="file" accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4" required></label>

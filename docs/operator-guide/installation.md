@@ -101,3 +101,16 @@ no-model refusal, the rejection of renderer-based selection, setting and clearin
 folder through the same native transport, and clean Core exit. It uses empty temporary data and home
 directories. This is not Finder launch, an interactive WebView test, an
 installer, distribution signing, notarization, or speech inference.
+
+### Fixed Korean speech model (opt-in MLX build)
+
+In a build with the fixed MLX runtime, open **녹음 파일 전사**. Choose **음성 모델 다운로드**
+to fetch the one [pinned BuzzASR Korean 8-bit model](https://huggingface.co/voyagar/BuzzASR-korean-mlx-8bit/tree/b73fdad446cfa19ad50dd919d06d7f96af1726ff)
+(1.65 GB, model card: MIT). This downloads public model files only; audio and library data
+stay on the device. The downloader first checks the packaged runtime and Metal GPU.
+Progress counts received bytes; transcription is enabled only after verification.
+**나중에 받기** remembers the choice. Other study features remain available.
+A cancelled or interrupted transfer can be restarted here. No download starts at launch,
+on update, or when a recording is opened. Verified files live outside the app and course
+library, so an app restart, app update or library change does not require another copy.
+This setup is separate from the older CTranslate2 developer build above.

@@ -98,7 +98,7 @@ def main() -> None:
                 raise SystemExit("short test-owned WAV required")
             shutil.copyfile(args.synthetic_wav, root / "fixture.wav")
             mode, timeout = "--bundle-smoke-mlx", 240
-            expected = "unsigned release Shell: bundled MLX Core, authenticated GPU transcription preview, clean shutdown"
+            expected = "unsigned release Shell: bundled MLX Core, authenticated first-run skip and GPU transcription preview, clean shutdown"
         else:
             try:
                 subprocess.run([bundled_core, "--self-check-transcription"], check=True, env=diagnostic_env,

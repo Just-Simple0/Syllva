@@ -19,6 +19,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from syllva.core.speech_model_provisioning import ProvisionError
 from syllva.core.transcription_models import MAX_PREFERENCE_BYTES, TranscriptionModels
 from syllva.stt_local import (
     AUDIO_SUFFIXES,
@@ -34,6 +35,8 @@ from syllva.ui.library import LibraryApi, _candidate, _error, clean_filename
 from syllva.ui.sessions import Session
 
 AUDIO_PATH = "/api/transcription"
+MODEL_SETUP_PATH = "/api/speech-model/setup"
+MAX_SETUP_BODY = 128
 NATIVE_MODEL_PATH = "/api/desktop/transcription-model"
 NATIVE_MODEL_HEADER = "x-syllva-native-transcription-model"
 PREVIEW_CHARS = 12_000
@@ -98,8 +101,16 @@ class TranscriptionApi:
         with self._lock:
             self._prune()
             job = self._job
-            engine, state = self._model()
-            return JSONResponse({"enabled": engine is not None, "max_bytes": MAX_AUDIO_BYTES,
+            setup = self._models.setup if self._models is not None else None
+            # No path, URLs, engine internals or secret are exposed to web content.
+            if (setup is not None and session.window_label == "main"
+                    and request.scope.get("state", {}).get("syllva_window") == "main"):
+                engine, state, view = setup.view(self._model)
+                extra = {"model_setup": view}
+            else:
+                engine, state = self._model()
+                extra = {}
+            return JSONResponse({**extra, "enabled": engine is not None, "max_bytes": MAX_AUDIO_BYTES,
                                  "max_seconds": MAX_SECONDS, "model_state": state,
                                  "job_id": job.job_id if job and job.owner == session.session_id else None})
 
@@ -238,6 +249,35 @@ class TranscriptionApi:
         models = self._models
         if native_lease is None or models is None:
             return routes
+
+        setup = models.setup
+        if setup is not None:
+            async def setup_action(request: Request, session: Session) -> Response:
+                if session.window_label != "main":
+                    return _error(403, "MAIN_WINDOW_REQUIRED")
+                if request.url.query or request.headers.get("content-type") != "application/json":
+                    return _error(400, "BAD_REQUEST")
+                raw = await request.body()
+                try:
+                    data = json.loads(raw)
+                    if (len(raw) > MAX_SETUP_BODY or not isinstance(data, dict) or set(data) != {"action", "version"}
+                            or not isinstance(data["action"], str) or data["action"] not in {"install", "retry", "skip", "cancel"}
+                            or type(data["version"]) is not int or not 0 <= data["version"] <= 2**53 - 1):
+                        return _error(400, "BAD_REQUEST")
+                except (ValueError, RecursionError):
+                    return _error(400, "BAD_REQUEST")
+                # A revoked window cannot admit a new installer. Already accepted work
+                # belongs to this Core, not a particular frontend request/response.
+                with native_lease(session.session_id) as live:
+                    if not live:
+                        return _error(401, "NO_SESSION")
+                    try:
+                        setup.action(data["action"], data["version"])
+                    except ProvisionError as exc:
+                        return _error(409, exc.code)
+                return JSONResponse({"ok": True}, status_code=202)
+
+            routes.append(Route(MODEL_SETUP_PATH, guarded(setup_action, True), methods=["POST"]))
 
         async def choose_model(request: Request) -> Response:
             if request.headers.getlist(NATIVE_MODEL_HEADER) != ["1"] or "origin" in request.headers:
