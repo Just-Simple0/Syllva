@@ -210,7 +210,7 @@ def build_inputs(scratch: Path, *, cargo_home: Path | None) -> tuple[Path, Path]
              "--workpath", scratch / "pybuild", "syllva-core.spec", "--", "--with-mlx-transcription"],
             cwd=ROOT / "packaging", env=env)
     command(["cargo", "build", "--release", "--locked", "--offline", "-p", "syllva-shell",
-             "--features", "bundle-smoke"], cwd=ROOT / "shell", env=env)
+             "--features", "local-candidate"], cwd=ROOT / "shell", env=env)
     return scratch / "rust/release/syllva-shell", scratch / "dist/syllva-core"
 
 

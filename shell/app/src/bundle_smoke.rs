@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use syllva_shell_proto::{relay::Jar, secret::ShellSecret};
 use tauri::http::Request;
 
-fn scratch_data() -> Result<(), &'static str> {
+pub(crate) fn scratch_data() -> Result<(), &'static str> {
     let data = std::env::var_os("SYLLVA_DATA_DIR").map(PathBuf::from).ok_or("test data root missing")?;
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("test home missing")?;
     let root = home.parent().ok_or("test root missing")?;

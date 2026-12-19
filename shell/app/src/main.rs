@@ -50,6 +50,13 @@ fn main() {
             }
         }
     }
+    #[cfg(all(feature = "local-candidate", target_os = "macos", not(debug_assertions)))]
+    if std::env::args_os().nth(1).as_deref().and_then(|value| value.to_str()) != Some("--candidate-qa-ui")
+        || bundle_smoke::scratch_data().is_err()
+    {
+        eprintln!("Local unsigned Syllva candidate: launch requires an isolated QA home and library.");
+        std::process::exit(78);
+    }
     let secret = Arc::new(ShellSecret::generate());
     let (core, bootstrap) = match core::Core::start(&secret) {
         Ok(started) => started,

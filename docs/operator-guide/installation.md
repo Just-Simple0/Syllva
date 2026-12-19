@@ -130,3 +130,6 @@ If storage cleanup is interrupted, the app keeps showing **남은 모델 파일 
 after restarting. Confirm this action to re-verify and remove only remaining model bytes;
 it does not download anything. Files that no longer match are preserved, not deleted to
 force success. Do not remove your library or unrelated models to recover disk space.
+
+An Apple Silicon **local QA image** can be made by the [candidate build procedure](../plans/fixed-korean-transcription.md#apple-silicon-로컬-설치-이미지-검증-후보-120).
+It is a model-free, unsigned test artifact, not a public installer or a replacement for the existing builds.
