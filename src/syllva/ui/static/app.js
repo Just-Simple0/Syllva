@@ -26,6 +26,84 @@ function clear(node) {
   }
 }
 
+// Keep each workspace mounted: jumping must not discard an unsaved draft, selected file,
+// native confirmation or transcription progress. Only explicit navigation moves focus.
+function bindWorkspaceNavigation() {
+  const nav = [...document.querySelectorAll("#workspace-nav [data-jump]")];
+  const spaces = nav.map((button) => document.getElementById(button.dataset.jump));
+  const sidebar = document.querySelector(".sidebar");
+  const main = document.getElementById("app");
+  const canMeasure = typeof window.ResizeObserver === "function";
+  let stickyBlockSize = 0;
+  const measureHeader = () => {
+    if (!canMeasure) return;
+    const allowed = getComputedStyle(sidebar).getPropertyValue("--allow-sticky-header").trim() === "1";
+    const size = allowed ? Math.ceil(sidebar.getBoundingClientRect().height) : 0;
+    // Very long notices must not take over the scroll viewport.
+    const next = size <= window.innerHeight / 3 ? size : 0;
+    if (next === stickyBlockSize) return;
+    stickyBlockSize = next;
+    sidebar.toggleAttribute("data-sticky", next > 0);
+    // A measured number of pixels, never an API/user string.
+    document.documentElement.style.setProperty("--sticky-sidebar-block-size", next + "px");
+  };
+  const revealCoveredFocus = () => {
+    const target = document.activeElement;
+    if (!stickyBlockSize || !main.contains(target)) return;
+    const rect = target.getBoundingClientRect();
+    // Don't pull an off-screen selection back when the student is scrolling
+    // elsewhere; do reveal a focused control clipped by the header.
+    if (rect.bottom > 0 && rect.top < stickyBlockSize + 6) target.scrollIntoView?.({ block: "start" });
+  };
+  const setCurrent = (id) => {
+    for (const button of nav) {
+      if (button.dataset.jump === id) {
+        if (!button.hasAttribute("aria-current")) button.setAttribute("aria-current", "location");
+      } else {
+        button.removeAttribute("aria-current");
+      }
+    }
+  };
+  for (const button of document.querySelectorAll("[data-jump]")) {
+    button.addEventListener("click", () => {
+      const heading = document.getElementById(button.dataset.jump);
+      if (!heading) return;
+      measureHeader();
+      const workspace = heading.closest(".workspace").getAttribute("aria-labelledby");
+      if (workspace === "today-heading") renderUpcoming();
+      setCurrent(workspace);
+      heading.focus({ preventScroll: true });
+      heading.scrollIntoView?.({ block: "start" });
+    });
+  }
+  let scheduled = false;
+  const syncLocation = () => {
+    if (scheduled) return;
+    scheduled = true;
+    window.requestAnimationFrame(() => {
+      scheduled = false;
+      // Match the destination's scroll margin, including the compact header.
+      const edge = stickyBlockSize + (parseFloat(getComputedStyle(spaces[0]).scrollMarginBlockStart) || 0) + 2;
+      const current = spaces.filter(heading => heading.getBoundingClientRect().top <= edge).pop();
+      setCurrent((current || spaces[0]).id);
+    });
+  };
+  const layoutChanged = () => {
+    measureHeader();
+    revealCoveredFocus();
+    syncLocation();
+  };
+  if (canMeasure) {
+    new window.ResizeObserver(layoutChanged).observe(sidebar);
+    main.addEventListener("focusin", revealCoveredFocus);
+    measureHeader();
+  }
+  window.addEventListener("scroll", syncLocation, { passive: true });
+  window.addEventListener("resize", layoutChanged);
+  window.addEventListener("focus", renderUpcoming);
+  document.addEventListener("visibilitychange", renderUpcoming);
+}
+
 function show(text) {
   document.getElementById("status").textContent = text;
 }
@@ -740,6 +818,7 @@ function bindAudio() {
     const focused = document.activeElement, previous = lastSetup?.state;
     if (!value || value.version !== confirmingVersion || !["READY", "REMOVE_FAILED", "CLEANUP_REQUIRED"].includes(value.state)) confirmingVersion = null;
     lastSetup = value || null;
+    document.getElementById("today-model-hint").hidden = value?.state !== "MISSING";
     if (!value) {
       // Move focus before hiding its parent. Don't interrupt another section,
       // a recording selection or an existing draft while setup completes.
@@ -896,6 +975,7 @@ function bindAudio() {
       // refresh may update only the latest model status, not the active job.
       if (!reportFailure) throw error;
       if (isCurrent()) {
+        document.getElementById("today-model-hint").hidden = true;
         updateModelText(modelStatus, "모델 설정의 현재 상태를 확인하지 못했습니다.");
         if (lastSetup && !setup.hidden) {
           const focused = document.activeElement;
@@ -1287,6 +1367,87 @@ function dueLabel(due) {
   return due ? "마감 " + String(due).slice(0, 16).replace("T", " ") : "마감 없음";
 }
 
+let upcomingSnapshot = null;
+let upcomingTimer = null;
+const UPCOMING_MAX_SLEEP_MS = 60_000;
+
+function updateUpcomingNote(text) {
+  const summary = document.getElementById("today-due-state");
+  if (summary.textContent !== text) summary.textContent = text;
+}
+
+function clearUpcomingTimer() {
+  window.clearTimeout(upcomingTimer);
+  upcomingTimer = null;
+}
+
+function forgetUpcoming(text) {
+  upcomingSnapshot = null;
+  clearUpcomingTimer();
+  clear(document.getElementById("today-due-list"));
+  updateUpcomingNote(text);
+}
+
+// Use the existing local activity response. A sync failure does not establish
+// that Canvas has no assignments; unlinked and inactive history belongs in the full list.
+function receiveUpcoming(activities) {
+  if (!Array.isArray(activities) || activities.some(a => !a || !["CANVAS", "USER"].includes(a.origin) ||
+      !Object.hasOwn(SUBMISSION_LABELS, a.submission_status))) {
+    forgetUpcoming("로컬 과제 기록을 불러오지 못했습니다. 마감 여부를 확인할 수 없습니다.");
+    return;
+  }
+  const dated = activities.filter(a => a.submission_status === "NOT_SUBMITTED" && a.due_at !== null &&
+    (a.origin === "USER" || (a.canvas_linked === true && a.canvas_active === true)));
+  const usable = dated.flatMap(a => {
+    const due = typeof a.due_at === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(a.due_at) ? Date.parse(a.due_at) : NaN;
+    return Number.isFinite(due) ? [{ title: a.title, course: a.course_name, due }] : [];
+  });
+  upcomingSnapshot = { readAt: Date.now(), deadlines: usable.sort((a, b) => a.due - b.due),
+    incomplete: dated.length !== usable.length };
+  renderUpcoming();
+}
+
+function renderUpcoming() {
+  clearUpcomingTimer();
+  if (!upcomingSnapshot) return;
+  const { readAt, deadlines, incomplete } = upcomingSnapshot;
+  const now = Date.now();
+  const formatter = new Intl.DateTimeFormat("ko-KR", {
+    year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+  });
+  const first = deadlines.findIndex(entry => entry.due >= now);
+  const upcoming = first < 0 ? [] : deadlines.slice(first, first + 3);
+  const message = upcoming.length ? "이 기기에 저장된 미제출 과제 중 가까운 마감입니다." :
+    incomplete ? "이 기기의 기록만으로 예정된 마감을 확정할 수 없습니다." :
+    "이 기기에 저장된 미제출 과제 중 예정된 마감이 없습니다. 지난 마감과 날짜 없는 과제는 ‘전체 과제’에서 확인하세요.";
+  updateUpcomingNote(message + (incomplete ? " 날짜를 읽을 수 없는 과제는 ‘전체 과제’에서 확인하세요." : "") +
+    " 조회 " + formatter.format(readAt) + " · 기기 시간");
+  const rows = upcoming.map(({ title, due, course }) => [String(title ?? ""), formatter.format(due), String(course ?? "")]);
+  const list = document.getElementById("today-due-list");
+  const unchanged = rows.length === list.children.length &&
+    rows.every((row, index) => row.every((text, col) => list.children[index].children[col].textContent === text));
+  if (!unchanged) {
+    clear(list);
+    for (const [name, due, courseName] of rows) {
+      const item = el("li");
+      const title = el("span", name);
+      title.className = "deadline-name";
+      const stamp = el("span", due);
+      stamp.className = "deadline-stamp";
+      const course = el("small", courseName);
+      course.className = "deadline-course";
+      item.append(title, stamp, course);
+      list.appendChild(item);
+    }
+  }
+  if (deadlines.length && !document.hidden) {
+    // Keep the original read timestamp. A wake, clock change or passed deadline
+    // changes the ordering/filter only; it does not fetch or resync anything.
+    const delay = upcoming.length ? Math.min(UPCOMING_MAX_SLEEP_MS, upcoming[0].due - now + 1) : UPCOMING_MAX_SLEEP_MS;
+    upcomingTimer = window.setTimeout(renderUpcoming, delay);
+  }
+}
+
 async function openActivity(activity) {
   const sequence = ++evidenceReadSequence;
   const section = document.getElementById("material-section");
@@ -1402,7 +1563,7 @@ function renderBriefing(status) {
     pane.appendChild(el("p", "이번 확인을 완료하지 못했습니다. 아래 내역은 이전 확인 결과일 수 있습니다."));
   }
   if (!(status.courses || []).length) {
-    pane.appendChild(el("p", "연결한 Canvas 과목이 없습니다."));
+    pane.appendChild(el("p", status.error || status.running ? "아직 표시할 과목 확인 기록이 없습니다." : "연결한 Canvas 과목이 없습니다."));
   }
   for (const course of status.courses || []) {
     const card = el("section");
@@ -1512,17 +1673,21 @@ function retireCanvasBriefing() {
   ++canvasReadSequence;
   if (canvasRefresh) canvasRefresh.retired = true;
   clear(document.getElementById("canvas-briefing"));
+  forgetUpcoming("이전 로컬 과제 목록을 숨겼습니다. ‘Canvas 과목 불러오기’를 사용하거나 앱을 다시 열어 확인하세요.");
 }
 
 async function loadActivities({ polling = false, retryStatus = false } = {}) {
+  // Reads started during a profile transition could still belong to the old connection.
+  if (canvasConnectionChanging) return polling ? SUPERSEDED_CANVAS_STATUS : null;
   const sequence = ++canvasReadSequence;
+  if (!upcomingSnapshot) updateUpcomingNote("로컬 과제 기록을 불러오는 중입니다.");
   const [activities, status] = await Promise.all([
     api("GET", "/api/activities").catch(() => null), api("GET", "/api/canvas/status").catch(() => null),
   ]);
   if (sequence !== canvasReadSequence) return polling ? SUPERSEDED_CANVAS_STATUS : null;
-  if (activities?.ok) {
-    renderActivities(activities.data.activities || []);
-  }
+  const stored = activities?.ok ? activities.data?.activities : null;
+  if (Array.isArray(stored) && stored.every(a => a && typeof a === "object")) renderActivities(stored);
+  receiveUpcoming(stored);
   if (!status?.ok || typeof status.data?.running !== "boolean" || !Array.isArray(status.data?.courses)) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
     if (retryStatus && (!status || status.status >= 500)) return RETRY_CANVAS_STATUS;
@@ -1728,6 +1893,8 @@ function bindCanvas() {
       if (view !== canvasCourseView) return;
       if (result.ok) {
         renderCanvasCourses(result.data.courses || []);
+        // Explicit course reload can recover a retired Today view without retrying any write.
+        if (!upcomingSnapshot) await loadActivities();
       } else {
         show("과목을 불러올 수 없습니다: " + result.data.error);
       }
@@ -2796,6 +2963,7 @@ async function start() {
     return;
   }
   show("준비됨");
+  bindWorkspaceNavigation();
   bindUpload();
   bindAudio();
   bindCanvas();
