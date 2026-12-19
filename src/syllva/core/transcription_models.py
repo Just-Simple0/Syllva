@@ -15,7 +15,7 @@ from pathlib import Path, PureWindowsPath
 
 from syllva.buzz_manifest import mac_model_root, model_directory, validate_model
 from syllva.stt_local import Engine, LocalWhisper, TranscriptionRefused, check_model_files
-from syllva.stt_mlx import BuzzWhisper, fixed_bundle, runtime_supported
+from syllva.stt_mlx import BuzzWhisper, fixed_bundle, gpu_self_check, runtime_supported
 
 MAX_PATH_CHARS = 4096
 _WINDOWS_EXTENDED_PREFIX = chr(92) * 2 + "?" + chr(92)
@@ -125,7 +125,12 @@ class TranscriptionModels:
                 state = "FIXED_MODEL_MISSING" if refusal.code == "MODEL_ASSET_MISSING" else "FIXED_MODEL_INVALID"
                 engine = None
             else:
-                state, engine = "FIXED_MODEL_READY", BuzzWhisper(path, on_assets_changed=self.refresh_fixed)
+                # A wheel can have valid dist-info even if its native assets or
+                # GPU are unavailable. Do not offer a nonfunctional engine.
+                if gpu_self_check():
+                    state, engine = "FIXED_MODEL_READY", BuzzWhisper(path, on_assets_changed=self.refresh_fixed)
+                else:
+                    state, engine = "RUNTIME_UNAVAILABLE", None
             with self._lock:
                 if attempt != self._attempt:
                     continue  # An install/delete happened mid-check; do not publish a stale result.

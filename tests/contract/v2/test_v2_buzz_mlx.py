@@ -102,6 +102,7 @@ def test_startup_does_not_block_other_features_or_report_unchecked_as_ready(tmp_
     monkeypatch.setattr(models, "fixed_bundle", lambda: True)
     monkeypatch.setattr(models, "runtime_supported", lambda: True)
     monkeypatch.setattr(models, "validate_model", check)
+    monkeypatch.setattr(models, "gpu_self_check", lambda: True)
     monkeypatch.setattr(models.TranscriptionModels, "_check_fixed", wrapped)
     selected = models.TranscriptionModels(tmp_path, env_model="old-ct2-override")
     assert selected.snapshot() == (None, "FIXED_MODEL_CHECKING")
@@ -112,6 +113,16 @@ def test_startup_does_not_block_other_features_or_report_unchecked_as_ready(tmp_
     engine, label = selected.snapshot()
     assert label == state and isinstance(engine, stt_mlx.BuzzWhisper) == (failure is None)
     assert not (tmp_path / "transcription-model.json").exists()
+
+
+def test_broken_native_runtime_never_claims_ready_even_with_valid_model(tmp_path, monkeypatch):
+    model = models.TranscriptionModels.__new__(models.TranscriptionModels)
+    model._lock = threading.Lock()
+    model._attempt = 2
+    monkeypatch.setattr(models, "validate_model", lambda _: None)
+    monkeypatch.setattr(models, "gpu_self_check", lambda: False)
+    model._check_fixed(tmp_path)
+    assert model.snapshot() == (None, "RUNTIME_UNAVAILABLE")
 
 
 def test_install_then_delete_during_check_cannot_publish_stale_ready(tmp_path, monkeypatch):
@@ -133,6 +144,7 @@ def test_install_then_delete_during_check_cannot_publish_stale_ready(tmp_path, m
     monkeypatch.setattr(models, "fixed_bundle", lambda: True)
     monkeypatch.setattr(models, "runtime_supported", lambda: True)
     monkeypatch.setattr(models, "validate_model", validate)
+    monkeypatch.setattr(models, "gpu_self_check", lambda: True)
     monkeypatch.setattr(models.TranscriptionModels, "_check_fixed", wrapped)
     selected = models.TranscriptionModels(tmp_path, env_model=None)
     assert started.wait(5)
