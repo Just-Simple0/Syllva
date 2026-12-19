@@ -56,9 +56,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("shell", type=Path)
     parser.add_argument("core_onedir", type=Path)
+    parser.add_argument("--mlx-model", type=Path, help="already provisioned exact Buzz snapshot")
+    parser.add_argument("--synthetic-wav", type=Path, help="test-owned short spoken 16 kHz mono PCM WAV")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("Apple Silicon macOS required")
+    if bool(args.mlx_model) != bool(args.synthetic_wav):
+        parser.error("supply both --mlx-model and --synthetic-wav, or neither")
     # A caller accidentally passing the ordinary (non-transcription) Core must fail.
     with tempfile.TemporaryDirectory(prefix="syllva-bundle-smoke-") as temporary:
         root = Path(temporary).resolve()
@@ -73,20 +77,42 @@ def main() -> None:
                "SYLLVA_CORE_BIN": str(root / "deliberately-missing-development-override")}
         diagnostic_env = {**env, "HOME": str(root / "diagnostic-home"),
                           "SYLLVA_DATA_DIR": str(root / "diagnostic-data")}
-        try:
-            subprocess.run([bundled_core, "--self-check-transcription"], check=True, env=diagnostic_env,
-                           capture_output=True, timeout=120)
-        except (OSError, subprocess.SubprocessError):
-            raise SystemExit("relocated transcription Core diagnostic failed") from None
-        with subprocess.Popen([exe, "--bundle-smoke"], env=env, cwd=root, start_new_session=True,
+        mode, timeout = "--bundle-smoke", 100
+        expected = "unsigned release Shell: bundled Core ready, relay authenticated, model setup and clear verified, clean shutdown"
+        if args.mlx_model:
+            from syllva.buzz_manifest import DIRECTORY_NAME, FILES
+
+            try:
+                subprocess.run([bundled_core, "--self-check-mlx"], check=True, env=diagnostic_env,
+                               cwd=root, capture_output=True, timeout=120)
+            except (OSError, subprocess.SubprocessError):
+                raise SystemExit("relocated MLX Core GPU diagnostic failed") from None
+            target = root / "staged-models" / DIRECTORY_NAME
+            target.mkdir(parents=True, mode=0o700)
+            for name, size, _ in FILES:
+                src = args.mlx_model / name
+                if src.is_symlink() or not src.is_file() or src.stat().st_size != size:
+                    raise SystemExit("missing fixed model fixture")
+                shutil.copyfile(src, target / name)
+            if args.synthetic_wav.is_symlink() or not args.synthetic_wav.is_file() or not 44 < args.synthetic_wav.stat().st_size <= 4 * 1024**2:
+                raise SystemExit("short test-owned WAV required")
+            shutil.copyfile(args.synthetic_wav, root / "fixture.wav")
+            mode, timeout = "--bundle-smoke-mlx", 240
+            expected = "unsigned release Shell: bundled MLX Core, authenticated GPU transcription preview, clean shutdown"
+        else:
+            try:
+                subprocess.run([bundled_core, "--self-check-transcription"], check=True, env=diagnostic_env,
+                               capture_output=True, timeout=120)
+            except (OSError, subprocess.SubprocessError):
+                raise SystemExit("relocated transcription Core diagnostic failed") from None
+        with subprocess.Popen([exe, mode], env=env, cwd=root, start_new_session=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as smoke:
             try:
-                stdout, _ = smoke.communicate(timeout=100)
+                stdout, _ = smoke.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
                 terminate_group(smoke.pid)
                 smoke.communicate(timeout=10)
                 raise SystemExit("release Shell smoke timed out") from None
-            expected = "unsigned release Shell: bundled Core ready, relay authenticated, model setup and clear verified, clean shutdown"
             if smoke.returncode or stdout.strip() != expected:
                 terminate_group(smoke.pid)
                 raise SystemExit("release Shell smoke did not verify completion")

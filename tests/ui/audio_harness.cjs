@@ -11,7 +11,19 @@ const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
 const dom = new JSDOM(html, { url: native ? "syllva://localhost/" : "http://syllva.localhost/", runScripts: "outside-only" });
 const w = dom.window;
 const originalTimeout = w.setTimeout.bind(w);
-w.setTimeout = (fn, delay) => originalTimeout(fn, delay === 1500 ? 8 : delay);
+const modelTimers = new Set();
+const originalClear = w.clearTimeout.bind(w);
+w.setTimeout = (fn, delay) => {
+  if (delay === 1000) { modelTimers.add(fn); return fn; }
+  return originalTimeout(fn, delay === 1500 ? 8 : delay);
+};
+w.clearTimeout = (handle) => { if (!modelTimers.delete(handle)) originalClear(handle); };
+const nextModelPoll = () => {
+  assert.equal(modelTimers.size, 1);
+  const fn = [...modelTimers][0];
+  modelTimers.delete(fn);
+  fn();
+};
 const doc = w.document;
 const node = (id) => doc.getElementById("audio-" + id);
 const tick = () => new Promise((resolve) => setTimeout(resolve, 15));
@@ -61,11 +73,55 @@ w.fetch = async (url, init) => {
   if (url === "/api/intake/candidates") return reviewReply;
   return route({ error: "NOT_FOUND" }, 404);
 };
+const fixedReply = (model_state) => route({ model_state, enabled: model_state === "FIXED_MODEL_READY",
+  job_id: null, max_bytes: 200 * 1048576, max_seconds: 7200 });
+modelReplies.push(fixedReply("FIXED_MODEL_CHECKING"));
 w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
 (async () => {
   try {
     await tick();
     assert.equal(node("form").hidden, true);
+    assert.match(node("model-status").textContent, /확인하는 중/);
+    modelReplies.push(fixedReply("FIXED_MODEL_READY"));
+    nextModelPoll();
+    await tick();
+    assert.equal(node("form").hidden, false);
+    assert.equal(modelTimers.size, 0);
+    assert.match(node("model-status").textContent, /오프라인 전사/);
+    // A late timer response must not revert newer readiness or start more polls.
+    modelReplies.push(fixedReply("FIXED_MODEL_CHECKING"));
+    modelChanged();
+    await tick();
+    let finishOldPoll;
+    modelReplies.push(new Promise((resolve) => { finishOldPoll = resolve; }));
+    nextModelPoll();
+    modelReplies.push(fixedReply("FIXED_MODEL_READY"));
+    modelChanged();
+    await tick();
+    finishOldPoll(fixedReply("FIXED_MODEL_CHECKING"));
+    await tick();
+    assert.equal(node("form").hidden, false);
+    assert.equal(modelTimers.size, 0);
+    // Polling stops after a bounded number of reads; manual retry recovers.
+    modelReplies.push(fixedReply("FIXED_MODEL_CHECKING"));
+    modelChanged();
+    await tick();
+    for (let n = 0; n < 30; n++) {
+      modelReplies.push(fixedReply("FIXED_MODEL_CHECKING"));
+      nextModelPoll();
+      await tick();
+    }
+    assert.equal(modelTimers.size, 0);
+    assert.equal(node("model-retry").hidden, false);
+    modelReplies.push(fixedReply("FIXED_MODEL_READY"));
+    node("model-retry").click();
+    await tick();
+    assert.equal(node("form").hidden, false);
+    assert.equal(node("model-retry").hidden, true);
+    modelChanged();
+    await tick();
+    assert.equal(node("form").hidden, true);
+    assert.equal(modelTimers.size, 0);
     assert.match(node("model-status").textContent, /로컬 모델 폴더 선택/);
     // A stale rejection or non-2xx response must not repaint newer readiness.
     for (const transportReject of [true, false]) {

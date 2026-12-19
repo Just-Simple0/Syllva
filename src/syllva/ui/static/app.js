@@ -696,7 +696,13 @@ function bindAudio() {
   const keep = get("import"), discard = get("discard");
   const path = "/api/transcription";
   let job = null, max = 0, seconds = 0, busy = false, timer = null, modelRead = 0;
+  let modelTimer = null, fixedModel = false;
+  const modelRetry = get("model-retry");
   const modelText = {
+    FIXED_MODEL_CHECKING: "한국어 음성 모델 파일을 확인하는 중입니다.",
+    FIXED_MODEL_MISSING: "한국어 음성 모델이 아직 설치되지 않았습니다.",
+    FIXED_MODEL_INVALID: "한국어 음성 모델 파일을 확인할 수 없습니다.",
+    FIXED_MODEL_READY: "이 기기의 한국어 음성 모델로 오프라인 전사합니다.",
     MODEL_NOT_SET: "앱 메뉴 전사 → 로컬 모델 폴더 선택에서 준비한 CTranslate2 모델을 선택하세요.",
     SAVED_MODEL: "로컬 모델 폴더가 설정됐습니다. 전사 메뉴에서 변경하거나 해제할 수 있습니다.",
     SAVED_MODEL_INVALID: "저장한 모델 폴더를 사용할 수 없습니다. 전사 메뉴에서 다시 선택하세요.",
@@ -704,9 +710,22 @@ function bindAudio() {
     ENV_MODEL_INVALID: "환경 변수로 지정된 모델 폴더를 사용할 수 없습니다.",
     RUNTIME_UNAVAILABLE: "전사 구성 요소가 포함된 Core가 필요합니다. 기본 설치에서는 로컬 전사를 지원하지 않습니다.",
   };
-  async function readModel(reportFailure = false) {
+  async function readModel(reportFailure = false, checksLeft = 30, continuing = false) {
     const read = ++modelRead;
     const isCurrent = () => read === modelRead;
+    if (modelTimer !== null) clearTimeout(modelTimer);
+    modelTimer = null;
+    function pollModel() {
+      if (!checksLeft) {
+        modelRetry.hidden = false;
+        return;
+      }
+      // Model readiness can change asynchronously at startup or after setup.
+      // Never reconcile, clear or restart a user's active job from this timer.
+      modelTimer = setTimeout(() => {
+        if (isCurrent()) void readModel(true, checksLeft - 1, true);
+      }, 1000);
+    }
     try {
       const config = await api("GET", path);
       if (reportFailure && !config.ok) throw new Error("model status unavailable");
@@ -715,21 +734,34 @@ function bindAudio() {
         max = config.data.max_bytes;
         seconds = config.data.max_seconds;
         get("model-status").textContent = modelText[config.data.model_state] || "";
+        const state = config.data.model_state || "";
+        fixedModel = state.startsWith("FIXED_MODEL_") || (fixedModel && state === "RUNTIME_UNAVAILABLE");
+        modelRetry.hidden = true;
+        if (state === "FIXED_MODEL_CHECKING") pollModel();
       }
       return config;
     } catch (error) {
       // Job reconciliation still owns its own error recovery. A native model
       // refresh may update only the latest model status, not the active job.
       if (!reportFailure) throw error;
-      if (isCurrent()) get("model-status").textContent = "모델 설정의 현재 상태를 확인하지 못했습니다.";
+      if (isCurrent()) {
+        get("model-status").textContent = "모델 설정의 현재 상태를 확인하지 못했습니다.";
+        if (continuing || fixedModel) modelRetry.hidden = false;
+        if (continuing) pollModel();
+      }
     }
   }
+  modelRetry.addEventListener("click", () => { void readModel(true); });
   // The native menu can change the model while an upload, transcription or
   // unsaved draft exists. Update readiness without reconciling that job.
   window.addEventListener("syllva-transcription-model-changed", () => {
     void readModel(true);
   });
   function audioError(code) {
+    if (fixedModel && ["MODEL_ASSET_MISSING", "MODEL_ASSET_INVALID", "LOCAL_MODEL_DIRECTORY_REQUIRED"].includes(code)) {
+      void readModel(true);
+      return "고정 한국어 음성 모델 파일을 확인할 수 없습니다. 모델 상태를 확인하세요.";
+    }
     if (code === "AUDIO_TOO_LARGE" || code === "BODY_TOO_LARGE") {
       return "파일 크기가 " + (max / 1048576) + " MiB를 넘습니다. 재생 시간과 별개로 크기 제한이 있습니다.";
     }
