@@ -138,6 +138,10 @@ pub fn start(app: &AppHandle, port: u16, key: &[u8; 32], jar: &Mutex<Jar>, clear
             message(&app, "환경 변수로 모델이 지정되어 있습니다. 앱에서 변경하려면 환경 변수를 해제하세요.").await;
             return;
         }
+        if state.starts_with("FIXED_MODEL_") {
+            message(&app, "이 빌드는 고정된 한국어 음성 모델을 사용합니다.").await;
+            return;
+        }
         if !clear && state == "RUNTIME_UNAVAILABLE" {
             message(&app, "전사 구성 요소가 포함된 Core가 필요합니다.").await;
             return;

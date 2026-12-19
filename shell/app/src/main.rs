@@ -39,8 +39,10 @@ fn recover_session(app: &tauri::AppHandle, core: &core::Core, label: &str) {
 
 fn main() {
     #[cfg(all(feature = "bundle-smoke", target_os = "macos", not(debug_assertions)))]
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--bundle-smoke")) {
-        match bundle_smoke::run() {
+    if let Some(mode @ ("--bundle-smoke" | "--bundle-smoke-mlx")) =
+        std::env::args_os().nth(1).as_deref().and_then(|s| s.to_str())
+    {
+        match bundle_smoke::run(mode == "--bundle-smoke-mlx") {
             Ok(()) => return,
             Err(error) => {
                 eprintln!("bundle smoke: {error}");

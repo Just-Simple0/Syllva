@@ -16,6 +16,12 @@ MODES = {"--stdio", "--self-check"}
 
 def run(argv: list[str]) -> int:
     args = argv[1:] if argv[:1] == ["core"] else argv
+    if args == ["--self-check-mlx"]:
+        from syllva.stt_mlx import gpu_self_check
+
+        ok = gpu_self_check()
+        print(json.dumps({"ok": ok, "detail": "fixed offline MLX runtime"}))
+        return 0 if ok else 1
     if args == ["--self-check-transcription"]:
         from syllva.core.transcription_selfcheck import self_check
 
@@ -23,7 +29,7 @@ def run(argv: list[str]) -> int:
         print(json.dumps(report))
         return 0 if report["ok"] else 1
     if len(args) != 1 or args[0] not in MODES:
-        sys.stderr.write("usage: syllva-core [core] --stdio | --self-check | --self-check-transcription\n")
+        sys.stderr.write("usage: syllva-core [core] --stdio | --self-check | --self-check-transcription | --self-check-mlx\n")
         return 2
     return main(["core", args[0]])
 

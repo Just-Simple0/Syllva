@@ -697,6 +697,10 @@ function bindAudio() {
   const path = "/api/transcription";
   let job = null, max = 0, seconds = 0, busy = false, timer = null, modelRead = 0;
   const modelText = {
+    FIXED_MODEL_CHECKING: "한국어 음성 모델 파일을 확인하는 중입니다.",
+    FIXED_MODEL_MISSING: "한국어 음성 모델이 아직 설치되지 않았습니다.",
+    FIXED_MODEL_INVALID: "한국어 음성 모델 파일을 확인할 수 없습니다.",
+    FIXED_MODEL_READY: "이 기기의 한국어 음성 모델로 오프라인 전사합니다.",
     MODEL_NOT_SET: "앱 메뉴 전사 → 로컬 모델 폴더 선택에서 준비한 CTranslate2 모델을 선택하세요.",
     SAVED_MODEL: "로컬 모델 폴더가 설정됐습니다. 전사 메뉴에서 변경하거나 해제할 수 있습니다.",
     SAVED_MODEL_INVALID: "저장한 모델 폴더를 사용할 수 없습니다. 전사 메뉴에서 다시 선택하세요.",

@@ -31,8 +31,18 @@ fn scratch_data() -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn run() -> Result<(), &'static str> {
+pub fn run(mlx: bool) -> Result<(), &'static str> {
     scratch_data()?;
+    if mlx {
+        // Only the opt-in smoke launcher writes this staging directory. The real
+        // user's HOME/library must never be opened or populated by a smoke run.
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or("test home missing")?);
+        let root = home.parent().ok_or("test root missing")?;
+        let runtime = home.join("Library/Application Support/Syllva Runtime");
+        std::fs::create_dir_all(&runtime).map_err(|_| "cannot create test runtime")?;
+        std::fs::rename(root.join("staged-models"), runtime.join("speech-models"))
+            .map_err(|_| "missing staged test model")?;
+    }
     let exe = std::env::current_exe().map_err(|_| "missing shell location")?;
     let folder = exe.parent().ok_or("missing MacOS folder")?;
     if !exe.ends_with(Path::new("Syllva.app/Contents/MacOS/syllva-shell"))
@@ -42,17 +52,21 @@ pub fn run() -> Result<(), &'static str> {
     }
     let secret = ShellSecret::generate();
     let (core, bootstrap) = Core::start(&secret).map_err(|_| "release Core did not become ready")?;
-    let checked = check_relay(&core, &secret, bootstrap);
+    let checked = check_relay(&core, &secret, bootstrap, mlx);
     let graceful = core.smoke_shutdown();
     checked?;
     if !graceful {
         return Err("Core did not exit cleanly");
     }
-    println!("unsigned release Shell: bundled Core ready, relay authenticated, model setup and clear verified, clean shutdown");
+    if mlx {
+        println!("unsigned release Shell: bundled MLX Core, authenticated GPU transcription preview, clean shutdown");
+    } else {
+        println!("unsigned release Shell: bundled Core ready, relay authenticated, model setup and clear verified, clean shutdown");
+    }
     Ok(())
 }
 
-fn check_relay(core: &Core, secret: &ShellSecret, bootstrap: String) -> Result<(), &'static str> {
+fn check_relay(core: &Core, secret: &ShellSecret, bootstrap: String, mlx: bool) -> Result<(), &'static str> {
     let jar = Mutex::new(Jar::default());
     let req = Request::post("syllva://localhost/api/session")
         .header("Origin", "syllva://localhost")
@@ -65,6 +79,9 @@ fn check_relay(core: &Core, secret: &ShellSecret, bootstrap: String) -> Result<(
     }
     let exchanged: Value = serde_json::from_slice(response.body()).map_err(|_| "invalid session result")?;
     let csrf = exchanged["csrf"].as_str().filter(|value| !value.is_empty()).ok_or("missing session CSRF")?;
+    if mlx {
+        return check_mlx(core, secret, &jar, csrf);
+    }
     let state = Request::get("syllva://localhost/api/transcription")
         .header("Origin", "syllva://localhost")
         .body(Vec::new())
@@ -120,4 +137,59 @@ fn check_relay(core: &Core, secret: &ShellSecret, bootstrap: String) -> Result<(
         return Err("native clear did not preserve the model files");
     }
     Ok(())
+}
+
+fn check_mlx(core: &Core, secret: &ShellSecret, jar: &Mutex<Jar>, csrf: &str) -> Result<(), &'static str> {
+    use std::time::{Duration, Instant};
+    let get = |uri: &str| -> Result<Value, &'static str> {
+        let req = Request::get(uri)
+            .header("Origin", "syllva://localhost")
+            .body(Vec::new()).map_err(|_| "invalid smoke status request")?;
+        let res = relay::handle(core.port, secret.bytes(), "main", jar, req).response;
+        if res.status().as_u16() != 200 { return Err("smoke status unavailable"); }
+        serde_json::from_slice(res.body()).map_err(|_| "invalid smoke status")
+    };
+    let base = "syllva://localhost/api/transcription";
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let state = get(base)?;
+        match state["model_state"].as_str() {
+            Some("FIXED_MODEL_READY") if state["enabled"] == true && state["job_id"].is_null() => break,
+            Some("FIXED_MODEL_CHECKING") if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => return Err("fixed MLX model not ready"),
+        }
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").ok_or("test home missing")?);
+    let audio = home.parent().ok_or("test root missing")?.join("fixture.wav");
+    let metadata = std::fs::symlink_metadata(&audio).map_err(|_| "test audio missing")?;
+    if !metadata.is_file() || !(45..=4 * 1024 * 1024).contains(&metadata.len()) {
+        return Err("expected a short test waveform");
+    }
+    let body = std::fs::read(audio).map_err(|_| "cannot read test waveform")?;
+    let request = Request::post(format!("{base}?language=ko&bytes={}", body.len()))
+        .header("Origin", "syllva://localhost").header("X-Syllva-CSRF", csrf)
+        .header("Content-Type", "application/octet-stream").header("X-Syllva-Filename", "synthetic.wav")
+        .body(body).map_err(|_| "invalid speech probe")?;
+    let reply = relay::handle(core.port, secret.bytes(), "main", jar, request).response;
+    if reply.status().as_u16() != 202 { return Err("fixed MLX admission failed"); }
+    let value: Value = serde_json::from_slice(reply.body()).map_err(|_| "bad admission reply")?;
+    let id = value["job_id"].as_str().filter(|id| !id.is_empty() && id.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).ok_or("missing test job")?;
+    loop {
+        let status = get(&format!("{base}/{id}"))?;
+        match status["state"].as_str() {
+            Some("RUNNING" | "UPLOADING") if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(250)),
+            Some("READY") => {
+                let preview = status["preview"].as_str().ok_or("preview missing")?;
+                let valid = preview.lines().all(|line| {
+                    let b = line.as_bytes();
+                    b.len() > 11 && b[0] == b'[' && b[3] == b':' && b[6] == b':' && b[9..11] == *b"] "
+                        && [1,2,4,5,7,8].iter().all(|i| b[*i].is_ascii_digit())
+                        && !line[11..].trim().is_empty()
+                });
+                return if valid && !preview.is_empty() { Ok(()) } else { Err("preview lacks timestamped speech") };
+            }
+            _ => return Err("bundled GPU speech probe did not produce a preview"),
+        }
+    }
 }

@@ -13,7 +13,9 @@ from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
 from pathlib import Path, PureWindowsPath
 
+from syllva.buzz_manifest import mac_model_root, model_directory, validate_model
 from syllva.stt_local import Engine, LocalWhisper, TranscriptionRefused, check_model_files
+from syllva.stt_mlx import BuzzWhisper, fixed_bundle, runtime_supported
 
 MAX_PATH_CHARS = 4096
 _WINDOWS_EXTENDED_PREFIX = chr(92) * 2 + "?" + chr(92)
@@ -69,10 +71,15 @@ class TranscriptionModels:
         self._lock = threading.Lock()
         self._attempt = 0
         self._env = bool(env_model)
-        self._runtime = _available()
+        self._fixed = fixed_bundle()
+        self._runtime = runtime_supported() if self._fixed else _available()
         self._engine: Engine | None = None
         self._state = "RUNTIME_UNAVAILABLE"
+        self._fixed_check_running = False
         if not self._runtime:
+            return
+        if self._fixed:
+            self.refresh_fixed()
             return
         if env_model:
             # Keep the developer override and its existing admission semantics.
@@ -93,6 +100,38 @@ class TranscriptionModels:
                 self._engine, self._state = LocalWhisper(path), "SAVED_MODEL"
         except (OSError, ValueError, TypeError, RecursionError, TranscriptionRefused):
             self._state = "SAVED_MODEL_INVALID"
+
+    def refresh_fixed(self) -> None:
+        """Called after atomic installation/removal, not on a renderer poll."""
+        if not (self._fixed and self._runtime):
+            return
+        with self._lock:
+            self._attempt += 1
+            self._state, self._engine = "FIXED_MODEL_CHECKING", None
+            if self._fixed_check_running:
+                return
+            self._fixed_check_running = True
+        # Never block app startup or other library functions on the file hash.
+        path = model_directory(mac_model_root(Path.home()))
+        threading.Thread(target=self._check_fixed, args=(path,), name="syllva-model-check", daemon=True).start()
+
+    def _check_fixed(self, path: Path) -> None:
+        while True:
+            with self._lock:
+                attempt = self._attempt
+            try:
+                validate_model(path)
+            except TranscriptionRefused as refusal:
+                state = "FIXED_MODEL_MISSING" if refusal.code == "MODEL_ASSET_MISSING" else "FIXED_MODEL_INVALID"
+                engine = None
+            else:
+                state, engine = "FIXED_MODEL_READY", BuzzWhisper(path, on_assets_changed=self.refresh_fixed)
+            with self._lock:
+                if attempt != self._attempt:
+                    continue  # An install/delete happened mid-check; do not publish a stale result.
+                self._state, self._engine = state, engine
+                self._fixed_check_running = False
+                return
 
     def snapshot(self) -> tuple[Engine | None, str]:
         with self._lock:
@@ -136,6 +175,8 @@ class TranscriptionModels:
                 Path(staging).unlink(missing_ok=True)
 
     def change(self, raw: str | None, lease: AbstractContextManager[bool]) -> None:
+        if self._fixed:
+            raise TranscriptionRefused("FIXED_MODEL_MANAGED")
         if self._env:
             raise TranscriptionRefused("ENV_MODEL_OVERRIDE")
         if raw is not None and not self._runtime:
