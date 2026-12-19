@@ -6,6 +6,8 @@ mod archive_http;
 mod archive_menu;
 mod core;
 mod gate;
+#[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
+mod macos_layout_gui;
 mod relay;
 mod transcription_menu;
 #[cfg(all(feature = "bundle-smoke", target_os = "macos", not(debug_assertions)))]
@@ -56,6 +58,12 @@ fn main() {
         eprintln!("Local unsigned Syllva candidate: only the isolated relay smoke entry is available.");
         std::process::exit(78);
     }
+    let context = tauri::generate_context!();
+    #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
+    let gui_smoke_mode = macos_layout_gui::preflight(&context.config().identifier).unwrap_or_else(|error| {
+        eprintln!("macOS layout GUI smoke: {error}");
+        std::process::exit(78);
+    });
     let secret = Arc::new(ShellSecret::generate());
     let (core, bootstrap) = match core::Core::start(&secret) {
         Ok(started) => started,
@@ -105,6 +113,10 @@ fn main() {
         .manage(Arc::clone(&core))
         .manage(Arc::clone(&secret))
         .register_asynchronous_uri_scheme_protocol("syllva", move |ctx, request, responder| {
+            #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
+            if request.method() == tauri::http::Method::POST && request.uri().path() == "/api/speech-model/setup" {
+                macos_layout_gui::record_setup_post();
+            }
             // the window identity comes from Tauri (the webview that made the request), never from page content
             let label = ctx.webview_label().to_string();
             let app = ctx.app_handle().clone();
@@ -131,14 +143,22 @@ fn main() {
         .invoke_handler(tauri::generate_handler![gate::confirm_gate])
         .setup(move |app| {
             let url = WebviewUrl::CustomProtocol(bootstrap_url(&bootstrap).parse()?);
-            WebviewWindowBuilder::new(app, "main", url)
+            #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            let window_builder = WebviewWindowBuilder::new(app, "main", url)
                 .title("Syllva")
                 .inner_size(1100.0, 760.0)
-                .on_navigation(relay::allowed_navigation)
-                .build()?;
+                .on_navigation(relay::allowed_navigation);
+            #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
+            {
+                let window = window_builder.incognito(true).visible(false).build()?;
+                macos_layout_gui::probe(window, gui_smoke_mode);
+            }
+            #[cfg(not(all(feature = "fixed-macos-gui-smoke", target_os = "macos")))]
+            window_builder.build()?;
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build the Syllva shell");
     app.run(move |_app, event| {
         if let RunEvent::Exit = event {

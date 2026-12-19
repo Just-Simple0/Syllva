@@ -93,6 +93,55 @@ def test_only_explicit_install_downloads_and_next_run_reuses_offline(rig: Rig) -
 
 
 @posix
+@pytest.mark.parametrize("action", ["skip", "install"])
+def test_first_explicit_action_from_empty_mac_home(tmp_path, monkeypatch, action):
+    home = tmp_path / "fresh-home"
+    home.mkdir(mode=0o700)
+    rig = Rig(buzz_manifest.mac_model_root(home), monkeypatch)
+    assert rig.service.cache_status() is mod.CacheStatus.MISSING
+    assert not rig.service.is_deferred() and not rig.fetches and not list(home.iterdir())
+    if action == "skip":
+        rig.service.defer()
+        assert rig.service.is_deferred()
+        assert not rig.fetches and not rig.model.parent.exists()
+        restart = mod.SpeechModelProvisioner(rig.root, runtime_available=lambda: True)
+        assert restart.is_deferred()
+    else:
+        assert rig.service.install() == rig.model
+        assert sorted(rig.fetches) == sorted(PAYLOADS)
+    assert all(p.stat().st_mode & 0o077 == 0 for p in (rig.root, *list(rig.root.parents)[:2]))
+
+
+@posix
+@pytest.mark.parametrize("action", ["skip", "install"])
+@pytest.mark.parametrize("bad", ["linked_library", "linked_support", "non_directory", "writable_library", "foreign_home"])
+def test_first_explicit_action_refuses_untrusted_mac_support_parents(tmp_path, monkeypatch, bad, action):
+    home, outside = tmp_path / "fresh-home", tmp_path / "untouched-fixture"
+    home.mkdir(mode=0o700)
+    outside.mkdir(mode=0o700)
+    sentinel = outside / "retained.txt"
+    sentinel.write_bytes(b"keep fixture untouched")
+    library = home / "Library"
+    if bad == "linked_library":
+        library.symlink_to(outside, target_is_directory=True)
+    elif bad == "non_directory":
+        library.write_bytes(b"not a directory")
+    elif bad == "foreign_home":
+        monkeypatch.setattr(mod.os, "geteuid", lambda: os.getuid() + 1)
+    else:
+        library.mkdir(mode=0o700)
+        if bad == "linked_support":
+            (library / "Application Support").symlink_to(outside, target_is_directory=True)
+        else:
+            library.chmod(0o720)
+    rig = Rig(buzz_manifest.mac_model_root(home), monkeypatch)
+    with pytest.raises(mod.ProvisionError, match="^CACHE_UNAVAILABLE$"):
+        (rig.service.defer if action == "skip" else rig.service.install)()
+    assert not rig.fetches and not rig.root.exists() and sorted(outside.iterdir()) == [sentinel]
+    assert sentinel.read_bytes() == b"keep fixture untouched"
+
+
+@posix
 @pytest.mark.parametrize("bad", [b"", b"c" * 6, b"c" * 7])
 def test_size_or_hash_mismatch_is_not_ready_and_retry_starts_clean(rig: Rig, bad: bytes) -> None:
     rig.payloads["config.json"] = bad

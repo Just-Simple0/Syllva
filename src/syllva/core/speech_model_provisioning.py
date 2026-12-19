@@ -1,8 +1,9 @@
 """First-run model installation. Nothing here is invoked on import or during inference.
 
 Only trusted Core code supplies the application-owned root (not a library, model
-picker or renderer path). Its parent must already exist. Call blocking methods
-off the UI/relay thread; cache_status() rehashes all bytes, not a polling API.
+picker or renderer path). An explicit action can establish the standard Mac
+support hierarchy. Call blocking methods off the UI/relay thread; cache_status()
+rehashes all bytes, not a polling API.
 """
 from __future__ import annotations
 
@@ -21,13 +22,20 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Generator, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from enum import Enum
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 from urllib.parse import urljoin, urlsplit
 
-from syllva.buzz_manifest import DIRECTORY_NAME, FILES, MODEL_ID, REVISION, model_directory
+from syllva.buzz_manifest import (
+    DIRECTORY_NAME,
+    FILES,
+    MODEL_ID,
+    REVISION,
+    mac_model_root,
+    model_directory,
+)
 
 _CHUNK = 512 * 1024
 _SOCKET_TIMEOUT = 20
@@ -338,7 +346,9 @@ def _safe_file(info: os.stat_result) -> bool:
 
 
 @contextmanager
-def _private_dir(name: str | Path, parent: int | None, *, create: bool = False) -> Iterator[int]:
+def _private_dir(
+    name: str | Path, parent: int | None, *, create: bool = False, support_parent: bool = False,
+) -> Iterator[int]:
     # Root's ancestors are trusted system/application directories. Beneath that
     # root all lookups are relative to pinned directory FDs, without symlinks.
     if create:
@@ -350,7 +360,7 @@ def _private_dir(name: str | Path, parent: int | None, *, create: bool = False) 
     fd = os.open(name, flags, dir_fd=parent)
     try:
         info = os.fstat(fd)
-        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        if info.st_uid != os.geteuid() or info.st_mode & (0o022 if support_parent else 0o077):
             raise ProvisionError("UNSAFE_CACHE")
         yield fd
     finally:
@@ -358,11 +368,37 @@ def _private_dir(name: str | Path, parent: int | None, *, create: bool = False) 
 
 
 @contextmanager
+def _runtime_dir(root: Path, *, create: bool) -> Iterator[int]:
+    # Only an explicit write below the exact standard Mac hierarchy may
+    # establish missing Library/Application Support. Leave every other root
+    # unchanged, and don't create folders from a status check or startup.
+    home = root.parents[2] if len(root.parents) > 2 else None
+    if not create or home is None or root != mac_model_root(home):
+        with _private_dir(root, None, create=create) as fd:
+            yield fd
+        return
+    # The generic support parents can be user-readable by others, unlike the
+    # managed root. Pin each user-owned, non-writable-by-others directory
+    # without following its final component, including before creating a child.
+    with ExitStack() as parents:
+        try:
+            anchor = parents.enter_context(_private_dir(home, None, support_parent=True))
+            library = parents.enter_context(_private_dir("Library", anchor, create=True, support_parent=True))
+            support = parents.enter_context(
+                _private_dir("Application Support", library, create=True, support_parent=True)
+            )
+        except (OSError, ProvisionError):
+            raise ProvisionError("CACHE_UNAVAILABLE") from None
+        with _private_dir(root.name, support, create=True) as fd:
+            yield fd
+
+
+@contextmanager
 def _locked_cache(root: Path, *, write: bool) -> Iterator[int]:
     # Import locally so the unsupported-platform status works on Windows.
     import fcntl
 
-    with _private_dir(root, None, create=write) as parent, _private_dir(
+    with _runtime_dir(root, create=write) as parent, _private_dir(
         "speech-models", parent, create=write
     ) as cache:
         # Lock the stable directory inode, never a stale PID file or a path that
@@ -578,7 +614,7 @@ class SpeechModelProvisioner:
         if not _supported():
             raise ProvisionError("UNSUPPORTED")
         try:
-            with _private_dir(self._root, None, create=True) as root:
+            with _runtime_dir(self._root, create=True) as root:
                 with _private_dir(".setup-deferred-v1", root, create=True):
                     pass
                 os.fsync(root)

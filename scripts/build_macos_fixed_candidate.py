@@ -131,8 +131,10 @@ def validate_profile() -> dict[str, str]:
     return {**versions, "python": platform.python_version()}
 
 
-def inventory(app: Path, vtool: Path) -> tuple[list[dict[str, str | int]], list[Version]]:
-    native_roots = {"Contents/MacOS/syllva-shell", "Contents/MacOS/syllva-core/syllva-core"}
+def inventory(app: Path, vtool: Path,
+              entrypoints: Iterable[str] = ("Contents/MacOS/syllva-shell", "Contents/MacOS/syllva-core/syllva-core")
+              ) -> tuple[list[dict[str, str | int]], list[Version]]:
+    native_roots = set(entrypoints)
     items: list[dict[str, str | int]] = []
     minima: list[Version] = []
     size = 0
@@ -269,13 +271,16 @@ def stage_cargo_cache(origin: Path, staged: Path, lockfile: Path) -> None:
             raise CandidateError("Cargo archive does not match the committed lockfile")
 
 
-def build_rust(shell_workspace: Path, env: dict[str, str], toolchain_bin: Path) -> dict[str, str]:
+def build_rust(shell_workspace: Path, env: dict[str, str], toolchain_bin: Path, *,
+               feature: str = "local-candidate", validation_identifier: str | None = None) -> dict[str, str]:
     location = toolchain_bin.resolve(strict=True)
     cargo, rustc = (location / "cargo").resolve(strict=True), (location / "rustc").resolve(strict=True)
     if (cargo.name != "cargo" or rustc.name != "rustc" or cargo.parent != location or rustc.parent != location
             or not cargo.is_file() or not rustc.is_file() or cargo.samefile(rustc)):
         raise CandidateError("provide the actual installed cargo and rustc binaries, not rustup launchers")
     tool_env = {**env, "RUSTC": str(rustc), "PATH": f"{location}:{env['PATH']}"}
+    if validation_identifier is not None:
+        tool_env["TAURI_CONFIG"] = json.dumps({"identifier": validation_identifier})
     versions = {}
     for binary in (cargo, rustc):
         version = command([binary, "--version", "--verbose"], cwd=shell_workspace, env=tool_env, capture=True)
@@ -285,12 +290,13 @@ def build_rust(shell_workspace: Path, env: dict[str, str], toolchain_bin: Path) 
     versions["macos_sdk"] = command(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-version"],
                                    cwd=shell_workspace, env=tool_env, capture=True)
     command([cargo, "build", "--release", "--locked", "--offline", "-p", "syllva-shell",
-             "--features", "local-candidate"], cwd=shell_workspace, env=tool_env)
+             "--features", feature], cwd=shell_workspace, env=tool_env)
     return versions
 
 
 def build_inputs(scratch: Path, *, source: str, cargo_home: Path,
-                 toolchain_bin: Path) -> tuple[Path, Path, dict[str, str]]:
+                 toolchain_bin: Path, feature: str = "local-candidate",
+                 validation_identifier: str | None = None) -> tuple[Path, Path, dict[str, str]]:
     # The PyInstaller spec globs static resources and migrations. Import only
     # the exact committed tree, not ignored/untracked data from the checkout.
     exported = scratch / "source"
@@ -309,7 +315,8 @@ def build_inputs(scratch: Path, *, source: str, cargo_home: Path,
              "--workpath", scratch / "pybuild", "syllva-core.spec", "--", "--with-mlx-transcription"],
             cwd=exported / "packaging", env=env)
     build_parent(exported / "shell", ROOT)
-    versions = build_rust(exported / "shell", env, toolchain_bin)
+    versions = build_rust(exported / "shell", env, toolchain_bin, feature=feature,
+                          validation_identifier=validation_identifier)
     return scratch / "rust/release/syllva-shell", scratch / "dist/syllva-core", versions
 
 

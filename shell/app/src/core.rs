@@ -53,8 +53,21 @@ pub struct Core {
 /// The Core launch: the bundled sidecar (or, in debug builds, `SYLLVA_CORE_BIN`) with the allowlisted environment.
 pub fn core_command() -> Result<Command, String> {
     let exe = std::env::current_exe().ok();
-    let program = sidecar::core_program(std::env::var("SYLLVA_CORE_BIN").ok(), cfg!(debug_assertions), exe.as_deref())
-        .ok_or("cannot locate the Core")?;
+    let program = if cfg!(all(target_os = "macos", feature = "fixed-macos-helper")) {
+        let program = exe.as_deref().and_then(sidecar::macos_fixed_helper)
+            .ok_or("Cannot locate the embedded fixed-model Core.")?;
+        let marker = sidecar::macos_fixed_marker(&program).ok_or("Cannot locate fixed-model resources.")?;
+        if program.canonicalize().ok().as_deref() != Some(program.as_path())
+            || marker.canonicalize().ok().as_deref() != Some(marker.as_path())
+            || !std::fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file())
+        {
+            return Err("The embedded fixed-model Core is missing or incomplete.".into());
+        }
+        program
+    } else {
+        sidecar::core_program(std::env::var("SYLLVA_CORE_BIN").ok(), cfg!(debug_assertions), exe.as_deref())
+            .ok_or("cannot locate the Core")?
+    };
     let mut command = Command::new(program);
     command
         .args(["core", "--stdio"])
@@ -93,12 +106,17 @@ impl Core {
 
     /// `start` with an explicit launch command and lost-Core handler (tests drive a fake Core this way).
     pub fn start_with(mut command: Command, secret: &ShellSecret, on_lost: OnLost) -> Result<(Core, String), String> {
-        // The packaged PyInstaller onedir puts its immutable build marker in
-        // _internal (Core's sys._MEIPASS). Use that same artifact, not a user
-        // library, setting, renderer request or GPU guess. No new stdio field.
+        // Read the build marker from the selected embedded runtime, not a
+        // user library, renderer request, or GPU guess. No new stdio field.
         let fixed_speech_model = std::path::Path::new(command.get_program()).canonicalize().ok()
             .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some(sidecar::sidecar_name()))
-            .and_then(|path| path.parent().map(|root| root.join("_internal").join("syllva-buzz-mlx-v1")))
+            .and_then(|path| {
+                if cfg!(all(target_os = "macos", feature = "fixed-macos-helper")) {
+                    sidecar::macos_fixed_marker(&path)
+                } else {
+                    path.parent().map(|root| root.join("_internal").join("syllva-buzz-mlx-v1"))
+                }
+            })
             .is_some_and(|marker| marker.is_file());
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| format!("cannot start the Core: {}", e.kind()))?;
