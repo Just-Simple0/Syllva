@@ -435,6 +435,21 @@ def _clear_owned_tree(cache: int, slot: str) -> None:
         pass
 
 
+def _removal_stamp(cache: int, slot: str) -> tuple[int, int, tuple[tuple[int, ...], ...]]:
+    """Bind verification to the actual directory and regular files about to be removed."""
+    with _private_dir(slot, cache) as tree:
+        if set(os.listdir(tree)) != {name for name, _, _ in FILES}:
+            raise ProvisionError("UNSAFE_CACHE")
+        directory = os.fstat(tree)
+        stamps = []
+        for name, _, _ in FILES:
+            info = os.stat(name, dir_fd=tree, follow_symlinks=False)
+            if not _safe_file(info):
+                raise ProvisionError("UNSAFE_CACHE")
+            stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns))
+        return directory.st_dev, directory.st_ino, tuple(stamps)
+
+
 def _can_replace(cache: int) -> bool:
     # Never adopt or delete unknown user entries, symlinks or special files
     # that happen to be present at the managed final name.
@@ -535,6 +550,67 @@ class SpeechModelProvisioner:
                 os.fsync(root)
         except OSError:
             raise ProvisionError("CACHE_UNAVAILABLE") from None
+
+    @contextmanager
+    def _job_guard(self, *, exclusive: bool) -> Iterator[None]:
+        # This stable inode is separate from the publication lock: a repair
+        # keeps the #118 snapshot contract, but explicit removal waits for every
+        # previously admitted upload/inference (including another library/Core).
+        import fcntl
+
+        try:
+            with _private_dir(self._root, None) as fd:
+                try:
+                    fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise ProvisionError("BUSY") from None
+                yield
+        except FileNotFoundError:
+            raise ProvisionError("CACHE_MISSING") from None
+        except OSError:
+            raise ProvisionError("CACHE_UNAVAILABLE") from None
+
+    @contextmanager
+    def use_model(self) -> Iterator[None]:
+        """Pin against deletion from admission through inference, never for a preview."""
+        with self._job_guard(exclusive=False):
+            # A different Core might have removed the model since our readiness
+            # snapshot. Don't accept an upload against that obsolete snapshot.
+            with (_private_dir(self._root, None) as root, _private_dir("speech-models", root) as cache,
+                  _private_dir(DIRECTORY_NAME, cache)):
+                pass
+            yield
+
+    def remove(self) -> None:
+        """Forget only this build's verified, app-managed asset set, under both locks."""
+        if not _supported():
+            raise ProvisionError("UNSUPPORTED")
+        with self._job_guard(exclusive=True), _locked_cache(self._root, write=True) as cache:
+            stamp = _removal_stamp(cache, DIRECTORY_NAME)
+            if _verified(cache, _not_cancelled) != CacheStatus.READY:
+                # Foreign entries, symlinks, extra files and changed bytes are
+                # deliberately not a deletion target, even if readiness went stale.
+                raise ProvisionError("UNSAFE_CACHE")
+            try:
+                os.stat(_OLD, dir_fd=cache, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ProvisionError("UNSAFE_CACHE")
+            # Refuse before removing any bytes if the preference can't be saved.
+            self.defer()
+            os.rename(DIRECTORY_NAME, _OLD, src_dir_fd=cache, dst_dir_fd=cache)
+            try:
+                if _removal_stamp(cache, _OLD) != stamp:
+                    raise ProvisionError("UNSAFE_CACHE")
+                os.fsync(cache)
+            except (OSError, ProvisionError):
+                os.rename(_OLD, DIRECTORY_NAME, src_dir_fd=cache, dst_dir_fd=cache)
+                raise
+            # Logical removal is atomic. If the process dies here the next
+            # explicit install reclaims the known private slot, never user files.
+            _clear_owned_tree(cache, _OLD)
+            os.fsync(cache)
 
     def cache_status(self) -> CacheStatus:
         unavailable = self._unsupported()

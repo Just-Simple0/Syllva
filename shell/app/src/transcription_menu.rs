@@ -16,6 +16,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::archive_menu::native_dialog;
 
+pub const MANAGE: &str = "manage-fixed-speech-model";
 pub const CHOOSE: &str = "choose-transcription-model";
 pub const CLEAR: &str = "clear-transcription-model";
 static PICKING: AtomicBool = AtomicBool::new(false);

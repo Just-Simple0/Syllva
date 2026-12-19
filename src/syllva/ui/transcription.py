@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -53,6 +53,12 @@ class _Job:
     draft: str = ""
     error: str | None = None
     expires: float = 0.0
+    asset_use: ExitStack | None = None
+
+    def release_assets(self) -> None:
+        if self.asset_use is not None:
+            self.asset_use.close()
+            self.asset_use = None
 
 
 class TranscriptionApi:
@@ -90,6 +96,7 @@ class TranscriptionApi:
             error = "STT_ENGINE_FAILED"
         finally:
             with self._lock:
+                job.release_assets()
                 if not self._alive(job.owner):
                     self._job = None
                 else:
@@ -139,7 +146,13 @@ class TranscriptionApi:
                 return _error(503, "STT_UNAVAILABLE")
             if not self._alive(session.session_id):
                 return _error(401, "NO_SESSION")
-            job = self._job = _Job(secrets.token_urlsafe(18), session.session_id, name, language)
+            job = _Job(secrets.token_urlsafe(18), session.session_id, name, language)
+            if self._models is not None and self._models.setup is not None:
+                try:
+                    job.asset_use = self._models.setup.acquire_use()
+                except ProvisionError as exc:
+                    return _error(409, "STT_BUSY") if exc.code == "BUSY" else _error(503, "STT_UNAVAILABLE")
+            self._job = job
         spool: BinaryIO | None = None
         handed_off = False
         try:
@@ -169,6 +182,7 @@ class TranscriptionApi:
                 if spool is not None:
                     spool.close()
                 with self._lock:
+                    job.release_assets()
                     self._job = None
 
     async def status(self, request: Request, session: Session) -> Response:
@@ -260,17 +274,22 @@ class TranscriptionApi:
                 raw = await request.body()
                 try:
                     data = json.loads(raw)
-                    if (len(raw) > MAX_SETUP_BODY or not isinstance(data, dict) or set(data) != {"action", "version"}
-                            or not isinstance(data["action"], str) or data["action"] not in {"install", "retry", "skip", "cancel"}
+                    remove = isinstance(data, dict) and data.get("action") == "remove"
+                    keys = {"action", "version", "confirmed"} if remove else {"action", "version"}
+                    if (len(raw) > MAX_SETUP_BODY or not isinstance(data, dict) or set(data) != keys
+                            or (remove and data.get("confirmed") is not True)
+                            or not isinstance(data["action"], str) or data["action"] not in {"install", "retry", "skip", "cancel", "remove"}
                             or type(data["version"]) is not int or not 0 <= data["version"] <= 2**53 - 1):
                         return _error(400, "BAD_REQUEST")
                 except (ValueError, RecursionError):
                     return _error(400, "BAD_REQUEST")
                 # A revoked window cannot admit a new installer. Already accepted work
                 # belongs to this Core, not a particular frontend request/response.
-                with native_lease(session.session_id) as live:
+                with self._lock, native_lease(session.session_id) as live:
                     if not live:
                         return _error(401, "NO_SESSION")
+                    if remove and self._job is not None and self._job.state in {"UPLOADING", "RUNNING"}:
+                        return _error(409, "BUSY")
                     try:
                         setup.action(data["action"], data["version"])
                     except ProvisionError as exc:

@@ -38,13 +38,15 @@ w.fetch = async (url, init) => {
   if (url === "/api/speech-model/setup") {
     assert.equal(init.method, "POST");
     assert.equal(init.headers["X-Syllva-CSRF"], "test");
-    const body = JSON.parse(init.body); assert.deepEqual(Object.keys(body).sort(), ["action", "version"]);
+    const body = JSON.parse(init.body);
+    assert.deepEqual(Object.keys(body).sort(), body.action === "remove" ? ["action", "confirmed", "version"] : ["action", "version"]);
+    if (body.action === "remove") assert.equal(body.confirmed, true);
     assert.equal(body.version, version);
     actions.push(body.action);
     const pending = holdAction;
     holdAction = null;
     if (pending) await pending;
-    showPhase({install:"DOWNLOADING",skip:"DEFERRING",cancel:"CANCELLING",retry:"DOWNLOADING"}[body.action]);
+    showPhase({install:"DOWNLOADING",skip:"DEFERRING",cancel:"CANCELLING",retry:"DOWNLOADING",remove:"REMOVING"}[body.action]);
     if (loseReply) { loseReply = false; throw new Error("reply dropped, mutation accepted"); }
     return response({ok:true}, 202);
   }
@@ -174,7 +176,7 @@ const modelChanged = () => w.dispatchEvent(new w.Event("syllva-transcription-mod
     await poll();
     assert.equal(liveMutations.length, checkingAnnouncements);
     showPhase("READY");
-    await poll(); assert.ok(node("setup").hidden && !node("form").hidden);
+    await poll(); assert.ok(!node("setup").hidden && !node("form").hidden);
     focusAt("file");
     const completeAnnouncements = liveMutations.length;
     modelChanged();
@@ -187,8 +189,31 @@ const modelChanged = () => w.dispatchEvent(new w.Event("syllva-transcription-mod
     showPhase("CHECKING"); modelChanged(); await tick();
     showPhase("READY"); await poll();
     assert.equal(doc.activeElement, outside);
-    live.disconnect();
+    assert.ok(node("setup-install").hidden && node("setup-info").hidden);
+    w.dispatchEvent(new w.Event("syllva-open-speech-settings")); await tick();
+    focusAt("setup-heading");
+    await click("setup-remove");
+    focusAt("setup-keep");
+    assert.equal(node("setup-remove").getAttribute("aria-expanded"), "true");
+    assert.match(node("setup-warning").textContent, /학습 자료와 외부 모델 파일은 그대로/);
+    await click("setup-keep"); focusAt("setup-remove");
+    assert.equal(node("setup-remove").getAttribute("aria-expanded"), "false");
+    await click("setup-remove");
+    showPhase("READY"); modelChanged(); await tick();
+    assert.ok(node("setup-confirmation").hidden); focusAt("setup-remove");
+    node("setup-confirm").click(); await tick(); // stale control can't act
     assert.deepEqual(actions, ["skip","install","cancel","retry","retry"]);
+    await click("setup-remove");
+    const resumeRemove = pauseAction();
+    loseReply = true; activate("setup-confirm"); focusAt("setup-status");
+    resumeRemove(); await tick();
+    assert.ok(node("setup-remove").hidden && node("setup-progress").hidden);
+    focusAt("setup-status");
+    showPhase("DEFERRED"); received=0; await poll();
+    assert.ok(!node("setup-install").hidden && node("setup-confirmation").hidden);
+    focusAt("setup-status");
+    live.disconnect();
+    assert.deepEqual(actions, ["skip","install","cancel","retry","retry","remove"]);
     assert.equal(node("preview").textContent, "기존 초안");
     assert.equal(seen.filter(([url]) => url === "/api/transcription/existing").length, jobQueries);
     assert.ok(!seen.some(([url, method]) => method === "POST" && !["/api/session","/api/speech-model/setup"].includes(url)));

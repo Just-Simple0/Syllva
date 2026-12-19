@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import TypedDict, TypeVar
 
 from syllva.buzz_manifest import FILES
@@ -30,10 +31,11 @@ class FixedModelSetup:
     """Only action('install'/'retry') may start a download. Polls read RAM only."""
 
     def __init__(self, service: SpeechModelProvisioner, model_state: Callable[[], str],
-                 refresh: Callable[[], None]) -> None:
+                 refresh: Callable[[], None], refuse_use: Callable[[bool], None]) -> None:
         self._service = service
         self._model_state = model_state
         self._refresh = refresh
+        self._refuse_use = refuse_use
         self._lock = threading.Lock()
         self._total = sum(size for _, size, _ in FILES)
         self._received = 0
@@ -57,7 +59,9 @@ class FixedModelSetup:
                 self._hint_loaded, self._deferred = True, deferred
 
     def _state(self, model: str) -> str:
-        if self._phase in ("DOWNLOADING", "CANCELLING", "DEFERRING"):
+        if self._phase == "REMOVE_FAILED" and model == "FIXED_MODEL_READY":
+            return "REMOVE_FAILED"
+        if self._phase in ("DOWNLOADING", "CANCELLING", "DEFERRING", "REMOVING"):
             if self._phase == "DOWNLOADING" and self._received == self._total:
                 return "VERIFYING"
             return self._phase
@@ -81,14 +85,34 @@ class FixedModelSetup:
             engine, model = model_snapshot()
             state = self._state(model)
             return engine, model, {"state": state, "version": self._version, "received_bytes": self._received,
-                                   "total_bytes": self._total, "error": self._error if state == "FAILED" else None}
+                                   "total_bytes": self._total, "error": self._error if state in {"FAILED", "REMOVE_FAILED"} else None}
+
+    def acquire_use(self) -> ExitStack:
+        """Admission and removal use the same lock order; no gap before upload."""
+        with self._lock:
+            if self._closed or self._phase == "REMOVING":
+                raise ProvisionError("BUSY")
+            if self._model_state() != "FIXED_MODEL_READY":
+                raise ProvisionError("CACHE_UNAVAILABLE")
+            stack = ExitStack()
+            try:
+                stack.enter_context(self._service.use_model())
+            except ProvisionError as exc:
+                if exc.code != "BUSY":
+                    # A byte-valid model can still have an unsafe containing directory.
+                    # Do not re-advertise that old engine after a failed admission.
+                    self._refuse_use(exc.code == "CACHE_MISSING")
+                    self._version += 1
+                raise
+            return stack
 
     def action(self, action: str, version: int) -> None:
         """Admit a short mutation; its worker lives across window/session replacement."""
         with self._lock:
             if self._closed or version != self._version:
                 raise ProvisionError("SETUP_CHANGED")
-            state = self._state(self._model_state())
+            model = self._model_state()
+            state = self._state(model)
             if action == "cancel" and state in {"DOWNLOADING", "VERIFYING"}:
                 self._phase = "CANCELLING"
                 self._version += 1
@@ -96,10 +120,11 @@ class FixedModelSetup:
                 return
             allowed = (action == "skip" and state in {"MISSING", "INVALID", "FAILED", "CANCELLED"}
                        or action == "install" and state in {"MISSING", "INVALID", "DEFERRED"}
-                       or action == "retry" and state in {"FAILED", "CANCELLED"})
+                       or action == "retry" and state in {"FAILED", "CANCELLED"}
+                       or action == "remove" and model == "FIXED_MODEL_READY" and state in {"READY", "REMOVE_FAILED"})
             if self._thread is not None or not allowed:
                 raise ProvisionError("SETUP_CHANGED")
-            self._phase = "DEFERRING" if action == "skip" else "DOWNLOADING"
+            self._phase = {"skip": "DEFERRING", "remove": "REMOVING"}.get(action, "DOWNLOADING")
             self._received, self._error = 0, None
             self._version += 1
             self._stop = threading.Event()
@@ -122,6 +147,13 @@ class FixedModelSetup:
         try:
             if action == "skip":
                 self._service.defer()
+            elif action == "remove":
+                try:
+                    self._service.remove()
+                finally:
+                    # Never leave an old READY snapshot after another Core
+                    # removed or someone changed the cache.
+                    self._refresh()
             else:
                 self._service.install(cancelled=stop.is_set, progress=self._progress)
                 # Even when cancel arrived just after publish, the true verified result wins.
@@ -137,7 +169,9 @@ class FixedModelSetup:
                 self._version += 1
                 self._phase = "CANCELLED" if error == "CANCELLED" else "FAILED" if error else "IDLE"
                 self._error = error
-                if action == "skip" and not error:
+                if action == "remove" and error:
+                    self._phase = "REMOVE_FAILED"
+                if action in {"skip", "remove"} and not error:
                     self._hint_loaded = self._deferred = True
 
     def close(self) -> None:

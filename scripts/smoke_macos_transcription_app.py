@@ -88,7 +88,10 @@ def main() -> None:
             except (OSError, subprocess.SubprocessError):
                 raise SystemExit("relocated MLX Core GPU diagnostic failed") from None
             target = root / "staged-models" / DIRECTORY_NAME
-            target.mkdir(parents=True, mode=0o700)
+            target.parent.mkdir(mode=0o700)
+            target.mkdir(mode=0o700)
+            # A sibling belongs to neither this revision nor this removal.
+            (target.parent / "unrelated-fixture").write_bytes(b"preserve")
             for name, size, _ in FILES:
                 src = args.mlx_model / name
                 if src.is_symlink() or not src.is_file() or src.stat().st_size != size:
@@ -98,7 +101,7 @@ def main() -> None:
                 raise SystemExit("short test-owned WAV required")
             shutil.copyfile(args.synthetic_wav, root / "fixture.wav")
             mode, timeout = "--bundle-smoke-mlx", 240
-            expected = "unsigned release Shell: bundled MLX Core, authenticated first-run skip and GPU transcription preview, clean shutdown"
+            expected = "unsigned release Shell: fixed MLX settings, offline GPU preview and confirmed removal preserving draft, clean shutdown"
         else:
             try:
                 subprocess.run([bundled_core, "--self-check-transcription"], check=True, env=diagnostic_env,
@@ -116,6 +119,10 @@ def main() -> None:
             if smoke.returncode or stdout.strip() != expected:
                 terminate_group(smoke.pid)
                 raise SystemExit("release Shell smoke did not verify completion")
+            if args.mlx_model:
+                cache = root / "home/Library/Application Support/Syllva Runtime/speech-models"
+                if sorted(p.name for p in cache.iterdir()) != ["unrelated-fixture"] or (cache / "unrelated-fixture").read_bytes() != b"preserve":
+                    raise SystemExit("managed model was not completely removed or a sibling was changed")
             print(expected)
 
 

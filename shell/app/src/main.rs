@@ -60,6 +60,7 @@ fn main() {
     };
     let core = Arc::new(core);
     let port = core.port;
+    let fixed_model = core.fixed_speech_model;
     let jar: Arc<Mutex<Jar>> = Arc::new(Mutex::new(Jar::default()));
     let relay_secret = Arc::clone(&secret);
     let relay_jar = Arc::clone(&jar);
@@ -68,19 +69,30 @@ fn main() {
     let window_core = Arc::clone(&core);
     let menu_secret = Arc::clone(&secret);
     let app = tauri::Builder::default()
-        .menu(|handle| {
+        .menu(move |handle| {
             let menu = Menu::default(handle)?;
             let save = MenuItem::with_id(handle, archive_menu::ID, "보관 PDF 저장", true, None::<&str>)?;
             menu.append(&Submenu::with_items(handle, "자료", true, &[&save])?)?;
-            let model = MenuItem::with_id(handle, transcription_menu::CHOOSE, "로컬 모델 폴더 선택…", true, None::<&str>)?;
-            let clear = MenuItem::with_id(handle, transcription_menu::CLEAR, "모델 설정 해제…", true, None::<&str>)?;
-            menu.append(&Submenu::with_items(handle, "전사", true, &[&model, &clear])?)?;
+            if fixed_model {
+                let settings = MenuItem::with_id(handle, transcription_menu::MANAGE, "한국어 음성 모델 관리…", true, None::<&str>)?;
+                menu.append(&Submenu::with_items(handle, "전사", true, &[&settings])?)?;
+            } else {
+                let model = MenuItem::with_id(handle, transcription_menu::CHOOSE, "로컬 모델 폴더 선택…", true, None::<&str>)?;
+                let clear = MenuItem::with_id(handle, transcription_menu::CLEAR, "모델 설정 해제…", true, None::<&str>)?;
+                menu.append(&Submenu::with_items(handle, "전사", true, &[&model, &clear])?)?;
+            }
             Ok(menu)
         })
         .on_menu_event(move |app, event| {
             if event.id() == archive_menu::ID {
                 archive_menu::start(app, port, &menu_secret, &jar);
-            } else if event.id() == transcription_menu::CHOOSE || event.id() == transcription_menu::CLEAR {
+            } else if fixed_model && event.id() == transcription_menu::MANAGE {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_focus();
+                    // Static navigation only: never grant confirmation or trigger a download.
+                    let _ = window.eval("window.dispatchEvent(new Event('syllva-open-speech-settings'))");
+                }
+            } else if !fixed_model && (event.id() == transcription_menu::CHOOSE || event.id() == transcription_menu::CLEAR) {
                 transcription_menu::start(app, port, menu_secret.bytes(), &jar, event.id() == transcription_menu::CLEAR);
             }
         })

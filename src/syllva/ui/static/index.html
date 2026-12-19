@@ -19,6 +19,7 @@
       <p id="audio-model-status" role="status" tabindex="-1"></p>
       <button type="button" id="audio-model-retry" hidden>음성 모델 상태 다시 확인</button>
       <div id="audio-setup" role="group" aria-label="한국어 음성 모델 설정" hidden>
+        <h3 id="audio-setup-heading" tabindex="-1">한국어 음성 모델 관리</h3>
         <p id="audio-setup-info">전사를 쓰려면 Hugging Face에서 BuzzASR 한국어 음성 모델(1.65 GB)을 한 번 다운로드하세요. 녹음 파일과 학습 자료는 전송하지 않습니다. 받지 않아도 다른 기능을 사용할 수 있습니다.</p>
         <p id="audio-setup-status" role="status" tabindex="-1"></p>
         <p id="audio-setup-feedback" role="status"></p>
@@ -26,6 +27,12 @@
         <button type="button" id="audio-setup-install" hidden>음성 모델 다운로드</button>
         <button type="button" id="audio-setup-skip" hidden>나중에 받기</button>
         <button type="button" id="audio-setup-cancel" hidden>다운로드 취소</button>
+        <button type="button" id="audio-setup-remove" aria-expanded="false" aria-controls="audio-setup-confirmation" hidden>모델 삭제…</button>
+        <div id="audio-setup-confirmation" hidden>
+          <p id="audio-setup-warning">Syllva가 설치한 한국어 음성 모델(1.65 GB)만 삭제합니다. 전사하려면 모델을 다시 받아야 합니다. 녹음·전사문·학습 자료와 외부 모델 파일은 그대로 유지됩니다.</p>
+          <button type="button" id="audio-setup-keep">모델 유지</button>
+          <button type="button" id="audio-setup-confirm" aria-describedby="audio-setup-warning">이 기기의 모델 삭제</button>
+        </div>
       </div>
       <p id="audio-status" role="status">전사 설정을 확인하는 중…</p>
       <form id="audio-form" hidden>

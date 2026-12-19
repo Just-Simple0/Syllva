@@ -47,6 +47,7 @@ pub struct Core {
     child: Arc<Mutex<Child>>,
     state: Arc<AtomicU8>,
     pub port: u16,
+    pub fixed_speech_model: bool,
 }
 
 /// The Core launch: the bundled sidecar (or, in debug builds, `SYLLVA_CORE_BIN`) with the allowlisted environment.
@@ -92,6 +93,13 @@ impl Core {
 
     /// `start` with an explicit launch command and lost-Core handler (tests drive a fake Core this way).
     pub fn start_with(mut command: Command, secret: &ShellSecret, on_lost: OnLost) -> Result<(Core, String), String> {
+        // The packaged PyInstaller onedir puts its immutable build marker in
+        // _internal (Core's sys._MEIPASS). Use that same artifact, not a user
+        // library, setting, renderer request or GPU guess. No new stdio field.
+        let fixed_speech_model = std::path::Path::new(command.get_program()).canonicalize().ok()
+            .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some(sidecar::sidecar_name()))
+            .and_then(|path| path.parent().map(|root| root.join("_internal").join("syllva-buzz-mlx-v1")))
+            .is_some_and(|marker| marker.is_file());
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| format!("cannot start the Core: {}", e.kind()))?;
         let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("no stdin")?));
@@ -171,7 +179,7 @@ impl Core {
                 }
             }
         });
-        Ok((Core { stdin, replies: Mutex::new(rx), child, state, port }, bootstrap))
+        Ok((Core { stdin, replies: Mutex::new(rx), child, state, port, fixed_speech_model }, bootstrap))
     }
 
     /// One request, one reply (requests are serialized by the replies lock).
