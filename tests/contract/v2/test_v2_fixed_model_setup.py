@@ -402,3 +402,210 @@ def test_install_completion_cannot_mix_old_missing_model_with_new_idle_version(l
         resume.set()
         if worker.ident is not None:
             worker.join(3)
+
+
+def remove(client, version=None):
+    return client.post(MODEL_SETUP_PATH, json={
+        "action": "remove", "version": state(client)["version"] if version is None else version, "confirmed": True,
+    })
+
+
+def ready_client(lab):
+    app = lab.boot()
+    wait(app.client, "MISSING")
+    assert act(app.client, "install").status_code == 202
+    wait(app.client, "READY")
+    return app.client
+
+
+def test_confirmed_removal_fences_upload_and_inference_then_preserves_preview_and_external_data(lab, tmp_path):
+    client = ready_client(lab)
+    external = tmp_path / "external-legacy-model"
+    external.mkdir()
+    original = external / "model.bin"
+    original.write_bytes(b"synthetic external bytes")
+    preference = lab.db.layout.root / "transcription-model.json"
+    preference.write_bytes(b'"non-managed-model"')
+    other_revision = lab.rig.model.parent / "other-revision"
+    other_revision.mkdir()
+    (other_revision / "metadata").write_bytes(b"not ours")
+    before = state(client)["version"]
+    assert act(client, "remove", before).status_code == 400
+    for bad in (False, 1, "true", None):
+        assert client.post(MODEL_SETUP_PATH, json={"action": "remove", "version": before, "confirmed": bad}).status_code == 400
+    assert client.post(MODEL_SETUP_PATH, json={"action": "remove", "version": before, "confirmed": True,
+                                               "path": "/outside"}).status_code == 400
+    def body():
+        assert remove(client, before).json() == {"error": "BUSY"}
+        yield wav_bytes()
+    job = send(client, body()).json()["job_id"]
+    assert lab.engines[-1].active.wait(2)
+    assert remove(client, before).json() == {"error": "BUSY"}
+    lab.engines[-1].allow.set()
+    status = AUDIO_PATH + "/" + job
+    preview = finished(client, status)
+    assert preview["state"] == "READY" and preview["preview"]
+    assert remove(client, before).status_code == 202
+    wait(client, "DEFERRED")
+    assert remove(client, before).status_code == 409 and not lab.rig.model.exists()
+    assert not client.get(AUDIO_PATH).json()["enabled"] and client.get(status).json() == preview
+    assert client.get("/api/library/items").status_code == 200
+    assert client.post(status + "/import").json()["state"] == "NEEDS_REVIEW"
+    assert original.read_bytes() == b"synthetic external bytes" and preference.read_bytes() == b'"non-managed-model"'
+    assert (other_revision / "metadata").read_bytes() == b"not ours"
+    restarted = lab.boot().client
+    wait(restarted, "DEFERRED")
+    assert lab.rig.fetches == list(PAYLOADS)
+    assert act(restarted, "install").status_code == 202
+    wait(restarted, "READY")
+    assert lab.rig.fetches == list(PAYLOADS) * 2
+
+
+def test_separate_core_use_lease_blocks_removal_and_stale_ready_cannot_accept_upload(lab):
+    first = ready_client(lab)
+    other = lab.boot().client
+    wait(other, "READY")
+    job = send(other, wav_bytes()).json()["job_id"]
+    engine = lab.engines[-1]
+    assert engine.active.wait(2)
+    assert remove(first).status_code == 202
+    assert wait(first, "REMOVE_FAILED")["error"] == "BUSY"
+    assert lab.rig.model.is_dir()
+    engine.allow.set()
+    assert finished(other, AUDIO_PATH + "/" + job)["state"] == "READY"
+    assert other.delete(AUDIO_PATH + "/" + job).status_code == 200
+    assert remove(first).status_code == 202
+    wait(first, "DEFERRED")
+    assert send(other, wav_bytes()).json()["error"] == "STT_UNAVAILABLE"
+    wait(other, "MISSING", "DEFERRED")
+    assert not other.get(AUDIO_PATH).json()["enabled"]
+    assert lab.rig.fetches == list(PAYLOADS)
+
+
+def test_accepted_removal_blocks_new_upload_even_before_worker_takes_file_lock(lab, monkeypatch):
+    client = ready_client(lab)
+    entered, release = threading.Event(), threading.Event()
+    original = provision.SpeechModelProvisioner.remove
+    def delayed(self):
+        entered.set()
+        assert release.wait(3)
+        original(self)
+    monkeypatch.setattr(provision.SpeechModelProvisioner, "remove", delayed)
+    try:
+        assert remove(client).status_code == 202 and entered.wait(2)
+        assert state(client)["state"] == "REMOVING"
+        assert send(client, wav_bytes()).json()["error"] == "STT_BUSY"
+        assert not client.get(AUDIO_PATH).json()["job_id"] and client.get("/api/library/items").status_code == 200
+    finally:
+        release.set()
+    wait(client, "DEFERRED")
+
+
+@pytest.mark.parametrize("tamper", ["extra", "replace", "symlink", "hardlink"])
+def test_removal_never_adopts_unverified_bytes_or_links_at_the_managed_name(lab, tmp_path, tamper):
+    client = ready_client(lab)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"external")
+    target = lab.rig.model / "config.json"
+    if tamper == "extra":
+        (lab.rig.model / "unrelated").write_bytes(b"keep")
+    elif tamper == "replace":
+        target.write_bytes(b"other")
+    else:
+        target.unlink()
+        if tamper == "symlink":
+            target.symlink_to(outside)
+        else:
+            os.link(outside, target)
+    assert remove(client).status_code == 202
+    if tamper == "extra":
+        # Extra content does not execute or prevent model inference. It does
+        # prevent recursive deletion of a directory that contains user bytes.
+        assert wait(client, "REMOVE_FAILED")["error"] == "UNSAFE_CACHE"
+        assert (lab.rig.model / "unrelated").read_bytes() == b"keep"
+    else:
+        wait(client, "INVALID")
+    assert outside.read_bytes() == b"external" and target.exists() and lab.rig.model.is_dir()
+    assert len(lab.rig.fetches) == len(PAYLOADS)
+
+
+def test_byte_valid_but_nonprivate_cache_never_republishes_its_stale_ready_snapshot(lab):
+    client = ready_client(lab)
+    lab.rig.model.parent.chmod(0o755)
+    try:
+        assert send(client, wav_bytes()).json()["error"] == "STT_UNAVAILABLE"
+        assert wait(client, "INVALID")["state"] == "INVALID"
+        assert not client.get(AUDIO_PATH).json()["enabled"]
+        assert lab.rig.model.is_dir() and not lab.engines[-1].calls
+        assert client.get("/api/library/items").status_code == 200
+    finally:
+        lab.rig.model.parent.chmod(0o700)
+
+
+def test_file_swapped_after_hash_is_restored_not_unlinked(lab, monkeypatch):
+    client = ready_client(lab)
+    target = lab.rig.model / "config.json"
+    def replace_after_hash(self):
+        replacement = lab.rig.model / "replacement"
+        replacement.write_bytes(b"unrelated file with a known name")
+        replacement.replace(target)
+    monkeypatch.setattr(provision.SpeechModelProvisioner, "defer", replace_after_hash)
+    assert remove(client).status_code == 202
+    wait(client, "INVALID")
+    assert target.read_bytes() == b"unrelated file with a known name"
+    assert not (lab.rig.model.parent / provision._REMOVING).exists()
+
+
+def cleanup(client):
+    return client.post(MODEL_SETUP_PATH, json={
+        "action": "cleanup", "version": state(client)["version"], "confirmed": True,
+    })
+
+
+def test_interrupted_cleanup_survives_restart_and_retries_only_verified_remaining_bytes(lab, monkeypatch):
+    client = ready_client(lab)
+    slot = lab.rig.model.parent / provision._REMOVING
+    original = os.unlink
+    def fail_large_file(path, *args, **kwargs):
+        if path == "model.safetensors" and kwargs.get("dir_fd") is not None:
+            raise OSError("simulated storage failure")
+        return original(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(provision.os, "unlink", fail_large_file)
+        assert remove(client).status_code == 202
+        assert wait(client, "CLEANUP_REQUIRED")["error"] == "CLEANUP_PENDING"
+        assert not client.get(AUDIO_PATH).json()["enabled"] and not lab.rig.model.exists()
+        assert [p.name for p in slot.iterdir()] == ["model.safetensors"]
+        assert client.get("/api/library/items").status_code == 200
+    other = lab.boot().client
+    wait(other, "CLEANUP_REQUIRED")
+    assert act(other, "cleanup").status_code == 400  # no cleanup without a fresh confirmation
+    assert act(other, "install").status_code == 409
+    with pytest.raises(provision.ProvisionError, match="CLEANUP_PENDING"):
+        lab.rig.service.install()  # a stale second installer must not start the network either
+    assert cleanup(other).status_code == 202
+    wait(other, "DEFERRED")
+    assert not slot.exists() and not lab.rig.model.exists() and lab.rig.fetches == list(PAYLOADS)
+
+
+def test_changed_retired_file_is_preserved_and_never_mislabeled_as_completed(lab, monkeypatch):
+    client = ready_client(lab)
+    slot = lab.rig.model.parent / provision._REMOVING
+    remaining = slot / "model.safetensors"
+    original = os.unlink
+    def fixture_change(path, *args, **kwargs):
+        result = original(path, *args, **kwargs)
+        if path == "config.json" and kwargs.get("dir_fd") is not None:
+            remaining.write_bytes(b"updated local fixture")
+        return result
+    with monkeypatch.context() as patch:
+        patch.setattr(provision.os, "unlink", fixture_change)
+        assert remove(client).status_code == 202
+        assert wait(client, "CLEANUP_REQUIRED")["error"] == "CLEANUP_CHANGED"
+    assert remaining.read_bytes() == b"updated local fixture"
+    other = lab.boot().client
+    wait(other, "CLEANUP_REQUIRED")
+    assert cleanup(other).status_code == 202
+    assert wait(other, "CLEANUP_REQUIRED")["error"] == "CLEANUP_CHANGED"
+    assert remaining.read_bytes() == b"updated local fixture" and lab.rig.fetches == list(PAYLOADS)
+    assert not lab.rig.model.exists() and other.get("/api/library/items").status_code == 200

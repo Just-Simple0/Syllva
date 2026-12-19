@@ -37,6 +37,7 @@ _TRANSPORT_SLOTS = threading.BoundedSemaphore(2)  # a retry may overlap a stoppe
 _MAX_SECONDS = 6 * 60 * 60
 _STAGE = f".{DIRECTORY_NAME}.partial"
 _OLD = f".{DIRECTORY_NAME}.replaced"
+_REMOVING = f".{DIRECTORY_NAME}.removing"  # never collected by installer/repair
 # The anonymous pinned endpoint currently redirects Xet weights here. An upstream
 # CDN host change requires a reviewed allowlist update; never follow a wildcard.
 _CDN = frozenset({"us.aws.cdn.hf.co"})
@@ -373,40 +374,53 @@ def _locked_cache(root: Path, *, write: bool) -> Iterator[int]:
         yield cache
 
 
+def _file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns)
+
+
+def _verified_files(tree: int, cancelled: Cancel, *, partial: bool = False) -> dict[str, tuple[int, ...]] | None:
+    """Verify bytes of the opened directory and retain their identity for a destructive operation."""
+    names = set(os.listdir(tree))
+    expected = {name for name, _, _ in FILES}
+    if not names <= expected or (not partial and names != expected):
+        return None
+    stamps = {}
+    for name, size, digest in FILES:
+        if name not in names:
+            continue
+        _check(cancelled)
+        before = os.stat(name, dir_fd=tree, follow_symlinks=False)
+        if not _safe_file(before) or before.st_size != size:
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(name, flags, dir_fd=tree), "rb") as src:
+            info = os.fstat(src.fileno())
+            if not os.path.samestat(before, info) or not _safe_file(info) or info.st_size != size:
+                return None
+            seen = 0
+            check = hashlib.sha256()
+            while seen < size:
+                _check(cancelled)
+                block = src.read(min(_CHUNK, size - seen))
+                if not block:
+                    return None
+                check.update(block)
+                seen += len(block)
+            if src.read(1) or check.hexdigest() != digest:
+                return None
+            now = os.stat(name, dir_fd=tree, follow_symlinks=False)
+            if _file_stamp(info) != _file_stamp(now) or not _safe_file(now):
+                return None
+            stamps[name] = _file_stamp(info)
+    return stamps
+
+
 def _verified(cache: int, cancelled: Cancel, slot: str = DIRECTORY_NAME) -> CacheStatus:
     try:
         with _private_dir(slot, cache) as model:
-            if set(os.listdir(model)) != {name for name, _, _ in FILES}:
-                return CacheStatus.INVALID
-            for name, size, digest in FILES:
-                _check(cancelled)
-                before = os.stat(name, dir_fd=model, follow_symlinks=False)
-                if not _safe_file(before) or before.st_size != size:
-                    return CacheStatus.INVALID
-                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                with os.fdopen(os.open(name, flags, dir_fd=model), "rb") as src:
-                    info = os.fstat(src.fileno())
-                    if not os.path.samestat(before, info) or not _safe_file(info) or info.st_size != size:
-                        return CacheStatus.INVALID
-                    seen = 0
-                    check = hashlib.sha256()
-                    while seen < size:
-                        _check(cancelled)
-                        block = src.read(min(_CHUNK, size - seen))
-                        if not block:
-                            return CacheStatus.INVALID
-                        check.update(block)
-                        seen += len(block)
-                    if src.read(1) or check.hexdigest() != digest:
-                        return CacheStatus.INVALID
-                    now = os.stat(name, dir_fd=model, follow_symlinks=False)
-                    if (not os.path.samestat(info, now) or now.st_ctime_ns != info.st_ctime_ns
-                            or now.st_mtime_ns != info.st_mtime_ns):
-                        return CacheStatus.INVALID
-            return CacheStatus.READY
+            return CacheStatus.READY if _verified_files(model, cancelled) is not None else CacheStatus.INVALID
     except FileNotFoundError:
-        # A missing file within an existing final directory is damage, not an
-        # absent install. No network or filesystem changes on any status path.
+        # A missing file within an existing final directory is damage, not an absent install.
         try:
             os.stat(slot, dir_fd=cache, follow_symlinks=False)
         except FileNotFoundError:
@@ -416,7 +430,6 @@ def _verified(cache: int, cancelled: Cancel, slot: str = DIRECTORY_NAME) -> Cach
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             return CacheStatus.INVALID
         raise
-
 
 def _clear_owned_tree(cache: int, slot: str) -> None:
     """Remove only single-link owned regular files with exact manifest names."""
@@ -434,6 +447,42 @@ def _clear_owned_tree(cache: int, slot: str) -> None:
     except FileNotFoundError:
         pass
 
+
+def _exists_at(parent: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _same_tree(cache: int, slot: str, tree: int) -> bool:
+    return os.path.samestat(os.fstat(tree), os.stat(slot, dir_fd=cache, follow_symlinks=False))
+
+
+def _matches_stamp(tree: int, name: str, stamp: tuple[int, ...]) -> bool:
+    info = os.stat(name, dir_fd=tree, follow_symlinks=False)
+    return _safe_file(info) and _file_stamp(info) == stamp
+
+
+def _assert_set(cache: int, slot: str, tree: int, stamps: dict[str, tuple[int, ...]]) -> None:
+    if (not _same_tree(cache, slot, tree) or set(os.listdir(tree)) != set(stamps)
+            or not all(_matches_stamp(tree, name, stamp) for name, stamp in stamps.items())):
+        raise ProvisionError("UNSAFE_CACHE")
+
+
+def _unlink_verified(cache: int, tree: int, stamps: dict[str, tuple[int, ...]]) -> None:
+    # Never reopen the tree by name. Refuse changes after the hash, including
+    # a regular owned file substituted at an otherwise valid manifest name.
+    _assert_set(cache, _REMOVING, tree, stamps)
+    for name, stamp in stamps.items():
+        if not _same_tree(cache, _REMOVING, tree) or not _matches_stamp(tree, name, stamp):
+            raise ProvisionError("UNSAFE_CACHE")
+        os.unlink(name, dir_fd=tree)
+    if not _same_tree(cache, _REMOVING, tree) or os.listdir(tree):
+        raise ProvisionError("UNSAFE_CACHE")
+    os.rmdir(_REMOVING, dir_fd=cache)
+    os.fsync(cache)
 
 def _can_replace(cache: int) -> bool:
     # Never adopt or delete unknown user entries, symlinks or special files
@@ -536,6 +585,95 @@ class SpeechModelProvisioner:
         except OSError:
             raise ProvisionError("CACHE_UNAVAILABLE") from None
 
+    @contextmanager
+    def _job_guard(self, *, exclusive: bool) -> Iterator[None]:
+        # This stable inode is separate from the publication lock: a repair
+        # keeps the #118 snapshot contract, but explicit removal waits for every
+        # previously admitted upload/inference (including another library/Core).
+        import fcntl
+
+        try:
+            with _private_dir(self._root, None) as fd:
+                try:
+                    fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise ProvisionError("BUSY") from None
+                yield
+        except FileNotFoundError:
+            raise ProvisionError("CACHE_MISSING") from None
+        except OSError:
+            raise ProvisionError("CACHE_UNAVAILABLE") from None
+
+    @contextmanager
+    def use_model(self) -> Iterator[None]:
+        """Pin against deletion from admission through inference, never for a preview."""
+        with self._job_guard(exclusive=False):
+            # A different Core might have removed the model since our readiness
+            # snapshot. Don't accept an upload against that obsolete snapshot.
+            with (_private_dir(self._root, None) as root, _private_dir("speech-models", root) as cache,
+                  _private_dir(DIRECTORY_NAME, cache)):
+                pass
+            yield
+
+    def has_cleanup(self) -> bool:
+        """Off-thread startup hint. Never inspect contents or follow a retired slot."""
+        if not _supported():
+            return False
+        try:
+            with _private_dir(self._root, None) as root, _private_dir("speech-models", root) as cache:
+                return _exists_at(cache, _REMOVING)
+        except (OSError, ProvisionError):
+            return False
+
+    def remove(self) -> None:
+        """Detach only the exact verified revision, keeping its directory FD until reclaimed."""
+        if not _supported():
+            raise ProvisionError("UNSUPPORTED")
+        with self._job_guard(exclusive=True), _locked_cache(self._root, write=True) as cache:
+            if _exists_at(cache, _REMOVING):
+                raise ProvisionError("CLEANUP_PENDING")
+            with _private_dir(DIRECTORY_NAME, cache) as tree:
+                stamps = _verified_files(tree, _not_cancelled)
+                if stamps is None:
+                    raise ProvisionError("UNSAFE_CACHE")
+                # If saving the first-run preference or checking identity fails,
+                # leave the live path and all its bytes untouched.
+                self.defer()
+                _assert_set(cache, DIRECTORY_NAME, tree, stamps)
+                os.rename(DIRECTORY_NAME, _REMOVING, src_dir_fd=cache, dst_dir_fd=cache)
+                try:
+                    _assert_set(cache, _REMOVING, tree, stamps)
+                    os.fsync(cache)
+                except (OSError, ProvisionError):
+                    # Nothing has been unlinked. Roll back only our actual inode
+                    # into an unused live name, never overwrite another model.
+                    if not _exists_at(cache, DIRECTORY_NAME) and _same_tree(cache, _REMOVING, tree):
+                        os.rename(_REMOVING, DIRECTORY_NAME, src_dir_fd=cache, dst_dir_fd=cache)
+                        raise
+                    raise ProvisionError("CLEANUP_CHANGED") from None
+                try:
+                    _unlink_verified(cache, tree, stamps)
+                except ProvisionError:
+                    raise ProvisionError("CLEANUP_CHANGED") from None
+                except OSError:
+                    raise ProvisionError("CLEANUP_PENDING") from None
+
+    def retry_cleanup(self) -> None:
+        """A separate explicit confirmation, scoped to remaining verified files, never a download."""
+        if not _supported():
+            raise ProvisionError("UNSUPPORTED")
+        with self._job_guard(exclusive=True), _locked_cache(self._root, write=True) as cache:
+            if not _exists_at(cache, _REMOVING):
+                # Another Core may have finished; a prior final fsync may have
+                # failed. Confirm absence durably without touching the live slot.
+                os.fsync(cache)
+                return
+            with _private_dir(_REMOVING, cache) as tree:
+                stamps = _verified_files(tree, _not_cancelled, partial=True)
+                if stamps is None:
+                    raise ProvisionError("CLEANUP_CHANGED")
+                _unlink_verified(cache, tree, stamps)
+
     def cache_status(self) -> CacheStatus:
         unavailable = self._unsupported()
         if unavailable is not None:
@@ -565,6 +703,8 @@ class SpeechModelProvisioner:
         _check(cancelled)
         try:
             with _locked_cache(self._root, write=True) as cache:
+                if _exists_at(cache, _REMOVING):
+                    raise ProvisionError("CLEANUP_PENDING")
                 state = _verified(cache, cancelled)
                 if state == CacheStatus.READY:
                     # A killed process may have published successfully but not

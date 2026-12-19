@@ -80,7 +80,7 @@ class TranscriptionModels:
         self._fixed_check_running = False
         self.setup = FixedModelSetup(
             SpeechModelProvisioner(mac_model_root(Path.home()), runtime_available=gpu_self_check),
-            lambda: self.snapshot()[1], self.refresh_fixed,
+            lambda: self.snapshot()[1], self.refresh_fixed, self._refuse_fixed_use,
         ) if self._fixed else None
         if not self._runtime:
             return
@@ -106,6 +106,14 @@ class TranscriptionModels:
                 self._engine, self._state = LocalWhisper(path), "SAVED_MODEL"
         except (OSError, ValueError, TypeError, RecursionError, TranscriptionRefused):
             self._state = "SAVED_MODEL_INVALID"
+
+    def _refuse_fixed_use(self, missing: bool) -> None:
+        """A cached READY verdict is not an admission lease after an external change."""
+        with self._lock:
+            if self._state == "FIXED_MODEL_READY":
+                self._attempt += 1
+                self._engine = None
+                self._state = "FIXED_MODEL_MISSING" if missing else "FIXED_MODEL_INVALID"
 
     def refresh_fixed(self) -> None:
         """Called after atomic installation/removal, not on a renderer poll."""

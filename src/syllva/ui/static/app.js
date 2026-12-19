@@ -702,7 +702,7 @@ function bindAudio() {
     FIXED_MODEL_CHECKING: "한국어 음성 모델 파일을 확인하는 중입니다.",
     FIXED_MODEL_MISSING: "한국어 음성 모델이 아직 설치되지 않았습니다.",
     FIXED_MODEL_INVALID: "한국어 음성 모델 파일을 확인할 수 없습니다.",
-    FIXED_MODEL_READY: "이 기기의 한국어 음성 모델로 오프라인 전사합니다.",
+    FIXED_MODEL_READY: "BuzzASR 한국어 음성 모델이 설치되어 있습니다. 녹음은 이 기기에서만 오프라인 전사합니다.",
     MODEL_NOT_SET: "앱 메뉴 전사 → 로컬 모델 폴더 선택에서 준비한 CTranslate2 모델을 선택하세요.",
     SAVED_MODEL: "로컬 모델 폴더가 설정됐습니다. 전사 메뉴에서 변경하거나 해제할 수 있습니다.",
     SAVED_MODEL_INVALID: "저장한 모델 폴더를 사용할 수 없습니다. 전사 메뉴에서 다시 선택하세요.",
@@ -712,29 +712,35 @@ function bindAudio() {
   };
   const setup = get("setup"), info = get("setup-info"), setupStatus = get("setup-status");
   const bar = get("setup-progress"), install = get("setup-install"), skip = get("setup-skip"), cancel = get("setup-cancel");
-  const activeSetup = new Set(["DEFERRING", "DOWNLOADING", "CANCELLING", "VERIFYING"]);
+  const heading = get("setup-heading"), remove = get("setup-remove"), confirmation = get("setup-confirmation");
+  const keepModel = get("setup-keep"), confirmRemove = get("setup-confirm"), warning = get("setup-warning");
+  const removalWarning = warning.textContent;
+  const activeSetup = new Set(["DEFERRING", "DOWNLOADING", "CANCELLING", "VERIFYING", "REMOVING"]);
   const setupErrors = {
     INSUFFICIENT_SPACE: "저장 공간이 부족합니다. 여유 공간을 확보한 뒤 다시 받으세요.",
     UNSAFE_CACHE: "모델 저장 위치를 안전하게 사용할 수 없습니다. 파일을 임의로 지우지 않았습니다.",
     CACHE_UNAVAILABLE: "모델을 저장할 수 없습니다. 저장 공간과 접근 권한을 확인하세요.",
-    BUSY: "다른 Syllva가 모델을 준비 중입니다. 잠시 뒤 다시 시도하세요.",
+    BUSY: "전사 또는 모델 작업이 진행 중입니다. 끝난 뒤 다시 시도하세요.",
+    CLEANUP_CHANGED: "예상과 다른 파일이 있어 그대로 보존했습니다. 저장 공간 정리가 완료되지 않았습니다.",
+    CLEANUP_PENDING: "모델 파일 일부가 기기에 남아 있습니다. 다운로드 없이 남은 파일 정리를 다시 시도할 수 있습니다.",
     TRANSPORT_BUSY: "이전 연결을 정리하는 중입니다. 잠시 뒤 다시 시도하세요.",
     INTEGRITY_FAILED: "받은 파일이 고정된 원본과 일치하지 않아 설치하지 않았습니다.",
     UNSUPPORTED: "이 기기에서는 이 음성 모델을 사용할 수 없습니다.",
     RUNTIME_UNAVAILABLE: "이 Mac의 전사 구성 요소를 사용할 수 없어 다운로드하지 않았습니다.",
   };
   const setupFeedback = get("setup-feedback");
-  const buttons = [cancel, install, skip];
-  let lastSetup = null, mutatingSetup = false;
+  const buttons = [cancel, install, skip, remove, keepModel, confirmRemove];
+  let lastSetup = null, mutatingSetup = false, confirmingVersion = null;
   const updateModelText = (target, message) => {
     if (target.textContent === message) return false;
     target.textContent = message;
     return true;
   };
   function drawSetup(value, fromRecovery = false) {
-    const focused = document.activeElement;
+    const focused = document.activeElement, previous = lastSetup?.state;
+    if (!value || value.version !== confirmingVersion || !["READY", "REMOVE_FAILED", "CLEANUP_REQUIRED"].includes(value.state)) confirmingVersion = null;
     lastSetup = value || null;
-    if (!value || value.state === "READY") {
+    if (!value) {
       // Move focus before hiding its parent. Don't interrupt another section,
       // a recording selection or an existing draft while setup completes.
       if (setup.contains(focused) || fromRecovery) (form.hidden ? modelStatus : input).focus();
@@ -750,11 +756,22 @@ function bindAudio() {
       phase === "INVALID" ? "음성 모델 다시 받기" : "음성 모델 다운로드");
     cancel.hidden = !["DOWNLOADING", "VERIFYING"].includes(phase);
     skip.hidden = !eligible || phase === "DEFERRED";
+    const cleanup = phase === "CLEANUP_REQUIRED";
+    remove.hidden = !["READY", "REMOVE_FAILED", "CLEANUP_REQUIRED"].includes(phase);
+    updateModelText(remove, cleanup ? "남은 모델 파일 정리…" : "모델 삭제…");
+    updateModelText(keepModel, cleanup ? "지금은 정리하지 않기" : "모델 유지");
+    updateModelText(confirmRemove, cleanup ? "남은 모델 파일 정리" : "이 기기의 모델 삭제");
+    updateModelText(warning, cleanup ?
+      "이전에 삭제를 요청한 모델의 남은 파일만 다시 검증해 정리합니다. 다른 파일은 지우지 않으며 다운로드하지 않습니다." :
+      removalWarning);
+    confirmation.hidden = confirmingVersion === null;
+    const expanded = String(!confirmation.hidden);
+    if (remove.getAttribute("aria-expanded") !== expanded) remove.setAttribute("aria-expanded", expanded);
     for (const button of buttons) button.disabled = mutatingSetup || !state.csrf;
     if (!state.csrf && (eligible || active)) updateModelText(setupFeedback, "설정하려면 앱을 다시 열어 주세요.");
     // Keep streaming bytes out of live regions. Received bytes are not
     // evidence of verified readiness.
-    bar.hidden = !active || phase === "DEFERRING";
+    bar.hidden = !["DOWNLOADING", "VERIFYING", "CANCELLING"].includes(phase);
     if (!bar.hidden) {
       const percent = Math.floor(100 * value.received_bytes / value.total_bytes);
       const amount = n => (n / 1000000).toLocaleString("ko-KR", { maximumFractionDigits: 1 });
@@ -763,6 +780,9 @@ function bindAudio() {
       if (updateModelText(bar, detail)) bar.setAttribute("aria-valuetext", detail);
     }
     const texts = {
+      REMOVING: "다른 작업이 사용 중인지 확인한 뒤 검증된 모델 파일만 정리합니다.",
+      CLEANUP_REQUIRED: setupErrors[value.error] || "이전에 요청한 모델 삭제가 끝나지 않았습니다. 남은 파일만 다시 확인해 정리할 수 있습니다.",
+      REMOVE_FAILED: setupErrors[value.error] || "모델을 삭제하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요.",
       CHECKING: "이 Mac에서 모델을 사용할 수 있는지 확인 중입니다.",
       DOWNLOADING: "음성 모델을 다운로드하는 중입니다.",
       VERIFYING: "파일을 모두 받았습니다. 설치 전 원본과 대조하는 중입니다.",
@@ -774,25 +794,36 @@ function bindAudio() {
       FAILED: setupErrors[value.error] || "모델을 받지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.",
     };
     const changed = updateModelText(setupStatus, mutatingSetup ? "모델 설정 요청을 확인하는 중입니다." : texts[phase] || "");
-    if (fromRecovery || (buttons.includes(focused) && (focused.hidden || focused.disabled))
+    if (phase === "READY" && !mutatingSetup && (fromRecovery ||
+        (previous && !["READY", "REMOVE_FAILED"].includes(previous) && setup.contains(focused)))) {
+      // First-run completion still lands on file selection. Keeping a visible
+      // management panel must not steal focus from another task or a draft.
+      (form.hidden ? modelStatus : input).focus();
+    } else if (fromRecovery || (buttons.includes(focused) && (focused.closest("[hidden]") || focused.disabled))
         || (focused === setupStatus && changed)) {
       // Follow the current action only while the user is still in setup.
       // After Skip, land on the deferral result, not the download action.
-      const next = phase === "DEFERRED" ? setupStatus : buttons.find(b => !b.hidden && !b.disabled) || setupStatus;
+      const next = phase === "DEFERRED" ? setupStatus : buttons.find(b => !b.closest("[hidden]") && !b.disabled) || setupStatus;
       if (document.activeElement !== next) next.focus();
     }
   }
   async function setupAction(action) {
     if (mutatingSetup || !lastSetup) return;
     const version = lastSetup.version;
+    const destructive = action === "remove" || action === "cleanup";
+    if (destructive && (confirmingVersion !== version || confirmation.hidden)) return;
+    confirmingVersion = null;
     mutatingSetup = true;
     updateModelText(setupFeedback, "");
     drawSetup(lastSetup);
     ++modelRead; // Invalidate an already-in-flight earlier GET.
     try {
-      const reply = await api("POST", "/api/speech-model/setup", { action, version });
+      const body = destructive ? {action, version, confirmed: true} : {action, version};
+      const reply = await api("POST", "/api/speech-model/setup", body);
       if (reply.status === 401 || reply.status === 403) {
         updateModelText(setupFeedback, "이 창에서는 설정할 수 없습니다. 앱을 다시 열어 주세요.");
+      } else if (!reply.ok && reply.data?.error === "BUSY") {
+        updateModelText(setupFeedback, setupErrors.BUSY);
       } else if (!reply.ok && reply.status < 500) {
         updateModelText(setupFeedback, "설정 요청이 적용되지 않았습니다. 현재 상태를 확인하세요.");
       }
@@ -805,6 +836,24 @@ function bindAudio() {
   }
   install.addEventListener("click", () => {
     void setupAction(["FAILED", "CANCELLED"].includes(lastSetup?.state) ? "retry" : "install");
+  });
+  remove.addEventListener("click", () => {
+    if (mutatingSetup || !lastSetup || remove.hidden) return;
+    confirmingVersion = lastSetup.version;
+    drawSetup(lastSetup);
+    keepModel.focus();
+  });
+  keepModel.addEventListener("click", () => {
+    confirmingVersion = null;
+    drawSetup(lastSetup);
+    remove.focus();
+  });
+  confirmRemove.addEventListener("click", () => { void setupAction(lastSetup?.state === "CLEANUP_REQUIRED" ? "cleanup" : "remove"); });
+  window.addEventListener("syllva-open-speech-settings", async () => {
+    const previous = document.activeElement;
+    if (!setup.hidden) heading.focus();
+    await readModel(true);
+    if (!setup.hidden && document.activeElement === previous) heading.focus();
   });
   skip.addEventListener("click", () => { void setupAction("skip"); });
   cancel.addEventListener("click", () => { void setupAction("cancel"); });
@@ -831,7 +880,8 @@ function bindAudio() {
         form.hidden = !config.data.enabled;
         max = config.data.max_bytes;
         seconds = config.data.max_seconds;
-        updateModelText(modelStatus, modelText[config.data.model_state] || "");
+        updateModelText(modelStatus, config.data.model_setup?.state === "UNAVAILABLE" ?
+          "이 기기에서는 고정 한국어 음성 모델을 실행할 수 없습니다." : modelText[config.data.model_state] || "");
         const state = config.data.model_state || "";
         fixedModel = Boolean(config.data.model_setup) || state.startsWith("FIXED_MODEL_") || (fixedModel && state === "RUNTIME_UNAVAILABLE");
         const fromRecovery = Boolean(config.data.model_setup) && document.activeElement === modelRetry;
@@ -852,7 +902,9 @@ function bindAudio() {
           lastSetup = null; // don't submit commands using an obsolete attempt version
           updateModelText(setupStatus, "설치 상태를 확인하지 못했습니다. 요청을 반복하지 않고 상태만 다시 확인합니다.");
           if (buttons.includes(focused)) setupStatus.focus();
-          install.hidden = skip.hidden = cancel.hidden = bar.hidden = true;
+          confirmingVersion = null;
+          remove.setAttribute("aria-expanded", "false");
+          install.hidden = skip.hidden = cancel.hidden = bar.hidden = remove.hidden = confirmation.hidden = true;
         }
         if (continuing || fixedModel) modelRetry.hidden = false;
         if (continuing) pollModel();

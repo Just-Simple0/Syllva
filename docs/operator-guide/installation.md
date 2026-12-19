@@ -114,3 +114,19 @@ A cancelled or interrupted transfer can be restarted here. No download starts at
 on update, or when a recording is opened. Verified files live outside the app and course
 library, so an app restart, app update or library change does not require another copy.
 This setup is separate from the older CTranslate2 developer build above.
+
+In this build the **전사 → 한국어 음성 모델 관리…** menu opens model status, not a folder picker.
+**모델 삭제…** opens a confirmation with **모델 유지** (cancel) focused. Confirming removes
+only the verified managed revision. An active upload or inference prevents removal; a
+finished preview can still be explicitly imported after removing the model. External
+models, course data, transcripts and other model revisions are untouched. To reinstall,
+choose **음성 모델 다운로드**. A disabled or unsupported runtime leaves library features available.
+
+This describes the fixed runtime variant, not every Syllva binary. The default cross-platform
+CI Core and the older CTranslate2 smoke build are not the Apple Silicon fixed-model release
+candidate. See the [release acceptance checklist](https://github.com/Just-Simple0/Syllva/issues/120).
+
+If storage cleanup is interrupted, the app keeps showing **남은 모델 파일 정리…**, including
+after restarting. Confirm this action to re-verify and remove only remaining model bytes;
+it does not download anything. Files that no longer match are preserved, not deleted to
+force success. Do not remove your library or unrelated models to recover disk space.

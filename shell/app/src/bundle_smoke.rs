@@ -57,7 +57,7 @@ pub fn run(mlx: bool) -> Result<(), &'static str> {
     }
     run_core(if mlx { Mode::Fixed } else { Mode::Legacy })?;
     if mlx {
-        println!("unsigned release Shell: bundled MLX Core, authenticated first-run skip and GPU transcription preview, clean shutdown");
+        println!("unsigned release Shell: fixed MLX settings, offline GPU preview and confirmed removal preserving draft, clean shutdown");
     } else {
         println!("unsigned release Shell: bundled Core ready, relay authenticated, model setup and clear verified, clean shutdown");
     }
@@ -70,7 +70,9 @@ enum Mode { Legacy, FirstRun, Fixed }
 fn run_core(mode: Mode) -> Result<(), &'static str> {
     let secret = ShellSecret::generate();
     let (core, bootstrap) = Core::start(&secret).map_err(|_| "release Core did not become ready")?;
-    let checked = check_relay(&core, &secret, bootstrap, mode);
+    let checked = if core.fixed_speech_model == matches!(mode, Mode::FirstRun | Mode::Fixed) {
+        check_relay(&core, &secret, bootstrap, mode)
+    } else { Err("release menu capability does not match bundled Core") };
     let graceful = core.smoke_shutdown();
     checked?;
     if !graceful {
@@ -242,7 +244,34 @@ fn check_mlx(core: &Core, secret: &ShellSecret, jar: &Mutex<Jar>, csrf: &str) ->
                         && [1,2,4,5,7,8].iter().all(|i| b[*i].is_ascii_digit())
                         && !line[11..].trim().is_empty()
                 });
-                return if valid && !preview.is_empty() { Ok(()) } else { Err("preview lacks timestamped speech") };
+                if !valid || preview.is_empty() { return Err("preview lacks timestamped speech"); }
+                let state = get(base)?;
+                let version = &state["model_setup"]["version"];
+                let submit = |payload: Value| -> Result<u16, &'static str> {
+                    let req = Request::post("syllva://localhost/api/speech-model/setup")
+                        .header("Origin", "syllva://localhost").header("X-Syllva-CSRF", csrf)
+                        .header("Content-Type", "application/json").body(payload.to_string().into_bytes())
+                        .map_err(|_| "invalid model removal request")?;
+                    Ok(relay::handle(core.port, secret.bytes(), "main", jar, req).response.status().as_u16())
+                };
+                if submit(json!({"action":"remove","version":version}))? != 400
+                    || submit(json!({"action":"remove","version":version,"confirmed":true}))? != 202 {
+                    return Err("explicit model removal confirmation failed");
+                }
+                let until = Instant::now() + Duration::from_secs(90);
+                loop {
+                    let next = get(base)?;
+                    match next["model_setup"]["state"].as_str() {
+                        Some("DEFERRED") if next["enabled"] == false && next["job_id"] == id => break,
+                        Some("CHECKING" | "REMOVING") if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+                        _ => return Err("confirmed removal did not converge"),
+                    }
+                }
+                if get(&format!("{base}/{id}"))? != status {
+                    return Err("completed preview changed on removal");
+                }
+                get("syllva://localhost/api/library/items")?;
+                return Ok(());
             }
             _ => return Err("bundled GPU speech probe did not produce a preview"),
         }
