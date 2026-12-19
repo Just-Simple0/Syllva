@@ -35,6 +35,9 @@ WHEEL_TAGS = {
 APP_NAME = "Syllva.app"
 APP_ID = "app.syllva.desktop.candidate"
 VOLUME = "Syllva Local QA"
+SYSTEM_BUILD_PARENT = Path("/private/tmp")
+CRATES_IO = "index.crates.io-1949cf8c6b5b557f"
+CRATES_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 PAYLOAD_LIMIT = 768 * 1024**2
 PROHIBITED_ASSETS = {".safetensors", ".gguf", ".ckpt", ".wav", ".mp3", ".m4a", ".sqlite", ".sqlite3"}
 MACHO_MAGIC = {bytes.fromhex(s) for s in (
@@ -203,27 +206,84 @@ def export_tracked_source(commit: str, destination: Path) -> None:
         archive.extractall(destination, filter="data")
 
 
-def build_inputs(scratch: Path, *, source: str, cargo_home: Path | None) -> tuple[Path, Path]:
+def build_parent(system: Path, checkout: Path) -> Path:
+    parent = system.resolve(strict=True)
+    if not parent.is_dir() or parent.is_relative_to(checkout.resolve()):
+        raise CandidateError("build scratch must be outside the source checkout")
+    # Cargo walks ancestors of its working directory. An arbitrary output
+    # parent (or TMPDIR) must not lend a configuration to the archived source.
+    for ancestor in (parent, *parent.parents):
+        for name in ("config", "config.toml"):
+            config = ancestor / ".cargo" / name
+            if config.exists() or config.is_symlink():
+                raise CandidateError("the system temporary build parent has ancestor Cargo configuration")
+    return parent
+
+
+def stage_cargo_cache(origin: Path, staged: Path, lockfile: Path) -> None:
+    """Use only the public sparse index and the locked crate archives, not user config or source caches."""
+    origin = origin.resolve(strict=True)
+    if not origin.is_dir():
+        raise CandidateError("Cargo cache must be an existing pre-fetched public registry cache")
+    registry = origin / "registry"
+    sparse = registry / "index" / CRATES_IO / ".cache"
+    if not sparse.resolve().is_relative_to(origin) or not sparse.is_dir():
+        raise CandidateError("pre-fetch the public Cargo sparse registry for this candidate")
+    if any(path.is_symlink() for path in sparse.rglob("*")):
+        raise CandidateError("the public Cargo sparse cache may not contain symlinks")
+    index = staged / "registry/index" / CRATES_IO
+    cache = staged / "registry/cache" / CRATES_IO
+    index.mkdir(parents=True, mode=0o700)
+    cache.mkdir(parents=True, mode=0o700)
+    shutil.copytree(sparse, index / ".cache")
+    (index / "config.json").write_text(
+        '{"dl":"https://static.crates.io/crates","api":"https://crates.io"}\n', encoding="ascii",
+    )
+    with lockfile.open("rb") as stream:
+        entries = tomllib.load(stream)["package"]
+    for pkg in entries:
+        source = pkg.get("source")
+        if source is None:
+            continue
+        if source != CRATES_SOURCE:
+            raise CandidateError("this candidate supports only locked crates.io dependencies")
+        name = f'{pkg["name"]}-{pkg["version"]}.crate'
+        if not re.fullmatch(r"[a-zA-Z0-9_.+\-]+\.crate", name):
+            raise CandidateError("invalid locked Cargo archive name")
+        archive = registry / "cache" / CRATES_IO / name
+        # Cross-platform entries will be absent from a target-specific fetch.
+        # A missing applicable crate stops the offline cargo build.
+        if not archive.exists() and not archive.is_symlink():
+            continue
+        if archive.is_symlink() or not archive.is_file() or not archive.resolve().is_relative_to(origin):
+            raise CandidateError("Cargo archive must be inside the public cache")
+        copied = cache / name
+        shutil.copyfile(archive, copied)
+        if digest(copied) != pkg.get("checksum"):
+            raise CandidateError("Cargo archive does not match the committed lockfile")
+
+
+def build_inputs(scratch: Path, *, source: str, cargo_home: Path) -> tuple[Path, Path]:
     # The PyInstaller spec globs static resources and migrations. Import only
     # the exact committed tree, not ignored/untracked data from the checkout.
     exported = scratch / "source"
     export_tracked_source(source, exported)
-    home, temporary = scratch / "home", scratch / "tmp"
+    home, temporary, cargo = scratch / "home", scratch / "tmp", scratch / "cargo"
+    stage_cargo_cache(cargo_home, cargo, exported / "shell/Cargo.lock")
     for directory in (home, temporary):
         directory.mkdir(mode=0o700)
     env = {
         "PATH": os.environ["PATH"], "LANG": "en_US.UTF-8", "HOME": str(home), "TMPDIR": str(temporary),
         "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PIP_NO_INDEX": "1",
         "PYTHONPATH": str(exported / "src"), "PYINSTALLER_CONFIG_DIR": str(scratch / "pyinstaller"),
-        "CARGO_TARGET_DIR": str(scratch / "rust"), "CARGO_NET_OFFLINE": "true",
+        "CARGO_HOME": str(cargo), "CARGO_TARGET_DIR": str(scratch / "rust"), "CARGO_NET_OFFLINE": "true",
     }
-    if cargo_home is not None:
-        env["CARGO_HOME"] = str(cargo_home)
     if rustup_home := os.environ.get("RUSTUP_HOME"):
         env["RUSTUP_HOME"] = rustup_home
     command([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", scratch / "dist",
              "--workpath", scratch / "pybuild", "syllva-core.spec", "--", "--with-mlx-transcription"],
             cwd=exported / "packaging", env=env)
+    build_parent(exported / "shell", ROOT)
     command(["cargo", "build", "--release", "--locked", "--offline", "-p", "syllva-shell",
              "--features", "local-candidate"], cwd=exported / "shell", env=env)
     return scratch / "rust/release/syllva-shell", scratch / "dist/syllva-core"
@@ -243,7 +303,7 @@ def new_output_path(output: Path) -> Path:
     return output
 
 
-def build(output: Path, declared: str | None, cargo_home: Path | None) -> tuple[str, Version]:
+def build(output: Path, declared: str | None, cargo_home: Path) -> tuple[str, Version]:
     output = new_output_path(output)
     if declared is not None:
         os_version(declared)
@@ -253,13 +313,10 @@ def build(output: Path, declared: str | None, cargo_home: Path | None) -> tuple[
         version = tomllib.load(stream)["project"]["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise CandidateError("candidate bundle requires the numeric repository version")
-    if cargo_home is not None:
-        cargo_home = cargo_home.resolve(strict=True)
-        if not cargo_home.is_dir():
-            raise CandidateError("Cargo cache must be an existing directory")
+    outside = build_parent(SYSTEM_BUILD_PARENT, ROOT)
     vtool = Path(command(["/usr/bin/xcrun", "--find", "vtool"], capture=True))
     name = f"Syllva-{version}-arm64-LOCAL-QA-UNSIGNED"
-    with tempfile.TemporaryDirectory(prefix=".syllva-candidate-", dir=output.parent) as tmp:
+    with tempfile.TemporaryDirectory(prefix="syllva-candidate-", dir=outside) as tmp:
         scratch = Path(tmp).resolve()
         shell, core = build_inputs(scratch, source=source, cargo_home=cargo_home)
         stage = scratch / "image"
@@ -295,8 +352,8 @@ def build(output: Path, declared: str | None, cargo_home: Path | None) -> tuple[
             raise CandidateError("the committed source changed during the build")
         # Reserve only a fresh directory after verifying all outputs; never update an install.
         output.mkdir(mode=0o700, exist_ok=False)
-        app.rename(output / APP_NAME)
-        image.rename(output / image.name)
+        shutil.move(app, output / APP_NAME)
+        shutil.move(image, output / image.name)
         (output / "candidate.json").write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         (output / "SHA256SUMS").write_text(f"{image_hash}  {image.name}\n", encoding="ascii")
     return name, minimum
@@ -306,7 +363,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="an absent local output directory")
     parser.add_argument("--minimum-macos", help="optional minimum; not lower than the actual embedded code")
-    parser.add_argument("--cargo-home", type=Path, help="existing pre-fetched Cargo cache; no online build")
+    parser.add_argument("--cargo-home", type=Path, required=True,
+                        help="pre-fetched public Cargo cache; only locked archives and index are copied")
     args = parser.parse_args()
     try:
         name, floor = build(args.output, args.minimum_macos, args.cargo_home)

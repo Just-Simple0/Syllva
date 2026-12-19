@@ -160,3 +160,47 @@ def test_build_export_cannot_admit_untracked_static_or_ignored_migration_files(t
     assert sorted(p.name for p in (exported / static.relative_to(checkout)).iterdir()) == ["index.html"]
     assert sorted(p.name for p in (exported / migrations.relative_to(checkout)).iterdir()) == ["001.sql"]
     assert (exported / static.relative_to(checkout) / "index.html").read_text(encoding="utf-8") == "tracked"
+
+
+@pytest.mark.parametrize("config_name", ["config", "config.toml"])
+def test_build_parent_rejects_ancestor_cargo_options_and_checkout_subdirectories(tmp_path, config_name):
+    checkout, outside = tmp_path / "repo", tmp_path / "system"
+    checkout.mkdir()
+    outside.mkdir()
+    nested = checkout / "output"
+    nested.mkdir()
+    assert builder.build_parent(outside, checkout) == outside.resolve()
+    with pytest.raises(builder.CandidateError, match="outside the source checkout"):
+        builder.build_parent(nested, checkout)
+    config = tmp_path / ".cargo"
+    config.mkdir()
+    (config / config_name).write_text("[build]\ntarget-dir = 'wrong-fixture'\n", encoding="utf-8")
+    with pytest.raises(builder.CandidateError, match="ancestor Cargo configuration"):
+        builder.build_parent(outside, checkout)
+
+
+def test_copied_cargo_home_has_only_offline_public_index_and_locked_crates(tmp_path):
+    origin, staged = tmp_path / "original-cargo", tmp_path / "private-cargo"
+    source = origin / "registry"
+    sparse = source / "index" / builder.CRATES_IO / ".cache"
+    crates = source / "cache" / builder.CRATES_IO
+    for folder in (sparse, crates, source / "src"):
+        folder.mkdir(parents=True)
+    (origin / "config.toml").write_text("[build]\ntarget-dir = 'ignored-fixture'\n", encoding="utf-8")
+    (origin / "A.txt").write_text("not a crate", encoding="utf-8")
+    (source / "src/foo.rs").write_text("not trusted compile input", encoding="utf-8")
+    (sparse / "index-entry").write_bytes(b"synthetic sparse metadata")
+    crate = crates / "example-1.2.3.crate"
+    crate.write_bytes(b"synthetic locked crate data")
+    (crates / "unrelated-1.0.0.crate").write_bytes(b"not a locked crate")
+    lock = tmp_path / "Cargo.lock"
+    lock.write_text(f'[[package]]\nname = "example"\nversion = "1.2.3"\n'
+                    f'source = "{builder.CRATES_SOURCE}"\nchecksum = "{builder.digest(crate)}"\n', encoding="utf-8")
+    builder.stage_cargo_cache(origin, staged, lock)
+    assert (staged / crate.relative_to(origin)).read_bytes() == crate.read_bytes()
+    assert (staged / sparse.relative_to(origin) / "index-entry").is_file()
+    for name in ("config.toml", "A.txt", "registry/src", str(crates.relative_to(origin) / "unrelated-1.0.0.crate")):
+        assert not (staged / name).exists()
+    crate.write_bytes(b"unexpected local fixture change")
+    with pytest.raises(builder.CandidateError, match="does not match the committed lockfile"):
+        builder.stage_cargo_cache(origin, tmp_path / "unaccepted", lock)

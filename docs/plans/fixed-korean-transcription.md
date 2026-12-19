@@ -51,7 +51,10 @@ python scripts/build_macos_fixed_candidate.py \
 ```
 
 `NEW_LOCAL_QA_DIR`는 부모 디렉터리가 있지만 자체는 아직 없는 로컬 경로여야 한다.
-패키저는 정확한 커밋의 추적 파일만 임시 경로에 내보내 Core와 Shell을 직접 빌드한다. 미추적/무시 파일은 입력에 포함되지 않는다.
+패키저는 정확한 커밋의 추적 파일만 시스템 임시 경로에 내보내 Core와 Shell을 직접 빌드한다.
+미추적/무시 파일과 출력 경로의 [상위 Cargo 설정](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure)은 빌드에 들어가지 않는다. 지정한 Cargo 캐시에서는
+공개 인덱스와 `Cargo.lock`의 SHA-256에 맞는 압축 파일만 새 임시 캐시에 복사한다.
+기존 Cargo 설정이나 압축 해제된 소스는 읽지 않는다.
 Apple 계정이나 서명 자격 증명을 조회하지 않으며, Apple 공증·GitHub 업로드·앱 설치·모델 다운로드를
 하지 않는다. 테스트용 `Syllva.app`, `*-LOCAL-QA-UNSIGNED.dmg`, 파일별 SHA-256·빌드 환경을 기록한
 `candidate.json`, DMG 검증용 `SHA256SUMS`를 생성한다. SHA-256은 산출물 무결성 확인용이지 배포자 서명이 아니다.
