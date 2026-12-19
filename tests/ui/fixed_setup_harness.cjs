@@ -80,6 +80,8 @@ const modelChanged = () => w.dispatchEvent(new w.Event("syllva-transcription-mod
     assert.deepEqual(actions, []);
     assert.ok(!node("setup").hidden && !node("setup-info").hidden);
     assert.match(node("setup-info").textContent, /1\.65 GB/);
+    const homeHint = doc.getElementById("today-model-hint");
+    assert.equal(homeHint.hidden, false);
     assert.equal(node("preview").textContent, "기존 초안");
     const jobQueries = seen.filter(([url]) => url === "/api/transcription/existing").length;
     assert.equal(node("setup").getAttribute("role"), "group");
@@ -97,6 +99,7 @@ const modelChanged = () => w.dispatchEvent(new w.Event("syllva-transcription-mod
     focusAt("setup-status");
     assert.ok(node("setup-info").hidden && !node("setup-install").hidden);
     assert.match(node("setup-status").textContent, /받지 않고 계속/);
+    assert.equal(homeHint.hidden, true, "deferring setup also dismisses the home hint");
 
     loseReply = true;
     const resumeInstall = pauseAction();
