@@ -138,12 +138,20 @@ mkdir -m 700 "$QA_PROFILE/home" "$QA_PROFILE/data"
 env -i PATH=/usr/bin:/bin LANG=ko_KR.UTF-8 \
   HOME="$QA_PROFILE/home" SYLLVA_DATA_DIR="$QA_PROFILE/data" \
   "$QA_APP/Contents/MacOS/syllva-shell" --layout-gui-smoke
+
+mkdir -m 700 "$QA_PROFILE/data-reopened"
+env -i PATH=/usr/bin:/bin LANG=ko_KR.UTF-8 \
+  HOME="$QA_PROFILE/home" SYLLVA_DATA_DIR="$QA_PROFILE/data-reopened" \
+  "$QA_APP/Contents/MacOS/syllva-shell" --layout-gui-smoke-reopen
 ```
 
 검증 전용 코드는 일반 변형에는 없으며, 명시적인 플래그와 새 라이브러리 없이 실행되지 않는다.
 실제 앱과 인증 릴레이로 첫 실행 페이지에 접근해 모델이 없는 상태에서 다운로드 동의/건너뛰기가
-나타나고, 건너뛰기 후에도 전사 외 기능을 사용할 수 있는지 확인한다. 전체 다운로드나 실강의를
-검증하는 절차가 아니다. 일반 변형의 기존 WebView 저장 방식은 바뀌지 않는다.
+나타나며 별도의 사용자 선택 전에는 모델 설정 요청이 없음을 확인한다. 완전히 빈 테스트 홈에서
+건너뛰면 그 선택만 저장한다. 두 번째 실행은 기존 테스트 홈에 건너뛰기 표식만 있고 새 빈
+라이브러리를 쓰는 경우에만 허용된다. 두 실행 모두 실제 인증 릴레이를 통해 라이브러리를
+조회한다. 전체 다운로드나 실강의를 검증하는 절차가 아니다. 일반 변형의 기존 WebView
+저장 방식은 바뀌지 않는다.
 
 **배포 전 별도 승인·검증:** [Apple의 배포용 서명 절차](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/)에
 따라 네이티브 의존성부터 Core, 바깥 앱 순으로 각각 서명하고, 같은 팀의 Developer ID

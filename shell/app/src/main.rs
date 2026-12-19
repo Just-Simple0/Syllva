@@ -60,10 +60,10 @@ fn main() {
     }
     let context = tauri::generate_context!();
     #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
-    if let Err(error) = macos_layout_gui::preflight(&context.config().identifier) {
+    let gui_smoke_mode = macos_layout_gui::preflight(&context.config().identifier).unwrap_or_else(|error| {
         eprintln!("macOS layout GUI smoke: {error}");
         std::process::exit(78);
-    }
+    });
     let secret = Arc::new(ShellSecret::generate());
     let (core, bootstrap) = match core::Core::start(&secret) {
         Ok(started) => started,
@@ -113,6 +113,10 @@ fn main() {
         .manage(Arc::clone(&core))
         .manage(Arc::clone(&secret))
         .register_asynchronous_uri_scheme_protocol("syllva", move |ctx, request, responder| {
+            #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
+            if request.method() == tauri::http::Method::POST && request.uri().path() == "/api/speech-model/setup" {
+                macos_layout_gui::record_setup_post();
+            }
             // the window identity comes from Tauri (the webview that made the request), never from page content
             let label = ctx.webview_label().to_string();
             let app = ctx.app_handle().clone();
@@ -148,7 +152,7 @@ fn main() {
             #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
             {
                 let window = window_builder.incognito(true).visible(false).build()?;
-                macos_layout_gui::probe(window);
+                macos_layout_gui::probe(window, gui_smoke_mode);
             }
             #[cfg(not(all(feature = "fixed-macos-gui-smoke", target_os = "macos")))]
             window_builder.build()?;
