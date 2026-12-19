@@ -1518,11 +1518,14 @@ async function changeCanvasConnection(method, endpoint, body, success, failure) 
   await loadActivities();
 }
 
-function renderCanvasCourse(course, caption, index) {
+function renderCanvasCourse(course, caption, index, showId) {
   const entry = el("li");
   const title = el("span", caption);
   title.id = "canvas-course-title-" + index;
-  entry.appendChild(title);
+  const identity = el("small", "Canvas 과목 ID " + course.canvas_course_id);
+  identity.id = title.id + "-identity";
+  identity.className = showId ? "canvas-course-id" : "canvas-course-id canvas-course-id-quiet";
+  entry.append(title, identity);
   const form = el("form");
   const key = el("input", null, { type: "text" });
   key.value = course.linked_course_key || "";
@@ -1530,7 +1533,7 @@ function renderCanvasCourse(course, caption, index) {
   keyLabel.id = title.id + "-key";
   label.append(keyLabel, key);
   // Reuse the visible identity without putting Canvas-provided text into attributes.
-  key.setAttribute("aria-labelledby", keyLabel.id + " " + title.id);
+  key.setAttribute("aria-labelledby", identity.id + " " + keyLabel.id + " " + title.id);
   const link = el("button", course.linked_course_key ? "연결 변경" : "연결", { type: "submit" });
   if (course.linked_course_key) entry.appendChild(el("small", " · 현재 연결: " + course.linked_course_key +
     " (키를 비우고 연결 변경을 누르면 연결을 해제합니다.)"));
@@ -1578,7 +1581,7 @@ function renderCanvasCourse(course, caption, index) {
     } finally {
       busy = false;
       view.writes -= 1;
-      if (applied && current()) entry.replaceWith(renderCanvasCourse(course, caption, index));
+      if (applied && current()) entry.replaceWith(renderCanvasCourse(course, caption, index, showId));
       for (const control of controls) control.disabled = false;
       updateCanvasCourseLoad();
     }
@@ -1604,13 +1607,16 @@ function renderCanvasCourse(course, caption, index) {
 function renderCanvasCourses(courses) {
   const list = document.getElementById("canvas-courses");
   clear(list);
-  const titles = courses.map(course => course.name + " · " + course.code);
-  const names = titles.map(title => title.replace(/\s+/g, " ").trim());
+  const ids = courses.map(course => course?.canvas_course_id);
+  // Keep the exact digit string (Canvas IDs can exceed JS's safe integer range).
+  if (ids.some(id => typeof id !== "string" || !/^[0-9]{1,64}$/.test(id)) || new Set(ids).size !== ids.length)
+    throw new Error("Invalid Canvas course identities");
+  const titles = courses.map(course => course.name + " · " + course.code + " · " + course.term_name);
+  const visibleKeys = titles.map(title => title.normalize().replace(/\s+/g, " ").trim());
   const counts = new Map();
-  for (const name of names) counts.set(name, (counts.get(name) || 0) + 1);
+  for (const key of visibleKeys) counts.set(key, (counts.get(key) || 0) + 1);
   courses.forEach((course, index) => {
-    const distinct = counts.get(names[index]) > 1 ? " · Canvas 과목 ID " + course.canvas_course_id : "";
-    list.appendChild(renderCanvasCourse(course, titles[index] + " · " + course.term_name + distinct, index));
+    list.appendChild(renderCanvasCourse(course, titles[index], index, counts.get(visibleKeys[index]) > 1));
   });
 }
 

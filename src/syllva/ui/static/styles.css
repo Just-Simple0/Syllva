@@ -91,6 +91,12 @@ li > button, li > select { margin: .12rem .22rem .12rem 0; }
 #canvas-management > summary { cursor: pointer; font-weight: 650; color: var(--accent); padding-block: .5rem; }
 #canvas-management[open] > summary { margin-block-end: .5rem; }
 #canvas-management h3 { margin-block-start: 1.2rem; }
+#canvas-courses .canvas-course-id { margin-inline-start: .35rem; }
+#canvas-courses .canvas-course-id-quiet {
+  /* Still the first part of the accessible field name when the visible title is unique. */
+  position: absolute; inline-size: 1px; block-size: 1px; clip-path: inset(50%); overflow: hidden;
+  white-space: nowrap;
+}
 @media (max-width: 44rem) {
   :root { --nav-offset: .875rem; }
   body { display: block; }

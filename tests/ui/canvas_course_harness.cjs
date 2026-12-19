@@ -84,7 +84,7 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     const [firstForm, secondForm] = list.querySelectorAll("form");
     const fieldNames = () => [...list.querySelectorAll("input")].map(input => {
       const ids = input.getAttribute("aria-labelledby").split(" ");
-      assert.equal(ids.length, 2);
+      assert.equal(ids.length, 3);
       return ids.map(id => {
         const label = doc.getElementById(id);
         assert.ok(label && input.closest("li").contains(label));
@@ -92,8 +92,12 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
       }).join(" ");
     });
     const labels = fieldNames();
-    assert.deepEqual(labels, ["기존 로컬 과목 키 Synthetic <b>course</b> · TEST · Fall", "기존 로컬 과목 키 Other · TEST · Fall"]);
-    assert.equal(new Set([...list.querySelectorAll("[id]")].map(n => n.id)).size, 4);
+    assert.deepEqual(labels, [
+      "Canvas 과목 ID 1234 기존 로컬 과목 키 Synthetic <b>course</b> · TEST · Fall",
+      "Canvas 과목 ID 5678 기존 로컬 과목 키 Other · TEST · Fall",
+    ]);
+    assert.equal(new Set([...list.querySelectorAll("[id]")].map(n => n.id)).size, 6);
+    assert.equal(list.querySelectorAll(".canvas-course-id-quiet").length, 2);
     const submit = (form) => form.dispatchEvent(new w.Event("submit", { cancelable: true }));
     one.click();
     one.click();
@@ -308,13 +312,31 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     load.click();
     await tick();
     const duplicateLabels = fieldNames();
-    assert.deepEqual(duplicateLabels, [
-      labels[0] + " · Canvas 과목 ID 1234", labels[0] + " · Canvas 과목 ID 5678",
-    ]);
+    assert.deepEqual(duplicateLabels, [labels[0], labels[0].replace("1234", "5678")]);
+    assert.equal(list.querySelectorAll(".canvas-course-id-quiet").length, 0);
     discovered = [...discovered].reverse();
     load.click();
     await tick();
     assert.deepEqual(fieldNames(), [...duplicateLabels].reverse(), "the disambiguator follows the remote course, not row order");
+
+    // Different metadata fields can create the same visible title after joining separators.
+    // Even IDs that would collapse to the same JS Number must remain distinct.
+    const left = "9007199254740992", right = "9007199254740993";
+    discovered = [
+      { ...selected, canvas_course_id: left, name: "교양", code: "LAB · 실습", term_name: "2026" },
+      { ...selected, canvas_course_id: right, name: "교양", code: "LAB", term_name: "실습 · 2026" },
+    ];
+    load.click();
+    await tick();
+    const repeatedTitle = "기존 로컬 과목 키 교양 · LAB · 실습 · 2026";
+    assert.deepEqual(fieldNames(), ["Canvas 과목 ID " + left + " " + repeatedTitle,
+      "Canvas 과목 ID " + right + " " + repeatedTitle]);
+    assert.equal(list.querySelectorAll(".canvas-course-id-quiet").length, 0);
+    discovered[1].canvas_course_id = left;
+    load.click();
+    await tick();
+    assert.equal(list.children.length, 0);
+    assert.match(doc.getElementById("canvas-course-list-state").textContent, /과목 목록을 조회하지 못했습니다/);
   } finally {
     dom.window.close();
   }
