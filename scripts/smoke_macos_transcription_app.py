@@ -54,13 +54,19 @@ def terminate_group(pid: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("shell", type=Path)
-    parser.add_argument("core_onedir", type=Path)
+    parser.add_argument("shell", type=Path, nargs="?")
+    parser.add_argument("core_onedir", type=Path, nargs="?")
+    parser.add_argument("--assembled-app", type=Path, help="optional existing local unsigned fixed-model candidate")
     parser.add_argument("--mlx-model", type=Path, help="already provisioned exact Buzz snapshot")
     parser.add_argument("--synthetic-wav", type=Path, help="test-owned short spoken 16 kHz mono PCM WAV")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         parser.error("Apple Silicon macOS required")
+    if args.assembled_app is not None:
+        if args.shell or args.core_onedir or not args.mlx_model:
+            parser.error("--assembled-app requires only the fixed-model test fixtures")
+    elif not (args.shell and args.core_onedir):
+        parser.error("provide shell and core_onedir, or --assembled-app")
     if bool(args.mlx_model) != bool(args.synthetic_wav):
         parser.error("supply both --mlx-model and --synthetic-wav, or neither")
     # A caller accidentally passing the ordinary (non-transcription) Core must fail.
@@ -68,7 +74,19 @@ def main() -> None:
         root = Path(temporary).resolve()
         for name in ("home", "data", "diagnostic-home", "diagnostic-data"):
             (root / name).mkdir(mode=0o700)
-        exe = assemble(root, args.shell, args.core_onedir)
+        if args.assembled_app is not None:
+            src = args.assembled_app
+            try:
+                info = plistlib.loads((src / "Contents/Info.plist").read_bytes())
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                raise SystemExit("invalid local candidate plist") from None
+            if (src.name != "Syllva.app" or info.get("CFBundleIdentifier") != "app.syllva.desktop.candidate"
+                    or info.get("SyllvaLocalUnsignedCandidate") is not True):
+                raise SystemExit("expected the local unsigned Syllva candidate .app")
+            shutil.copytree(src, root / "Syllva.app", symlinks=True)
+            exe = root / "Syllva.app/Contents/MacOS/syllva-shell"
+        else:
+            exe = assemble(root, args.shell, args.core_onedir)
         bundled_core = exe.parent / "syllva-core" / "syllva-core"
         require_arm64(exe, "release Shell")
         require_arm64(bundled_core, "transcription Core")
