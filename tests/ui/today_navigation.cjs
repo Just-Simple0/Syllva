@@ -10,6 +10,12 @@ const dom = new JSDOM(fs.readFileSync(path.join(dir, "index.html"), "utf8"), {
 });
 const w = dom.window, doc = w.document;
 const get = id => doc.getElementById(id);
+const sidebar = doc.querySelector(".sidebar");
+let resizeSidebar;
+w.ResizeObserver = class {
+  constructor(callback) { resizeSidebar = callback; }
+  observe(node) { assert.equal(node, sidebar); }
+};
 const tick = () => new Promise(resolve => setTimeout(resolve, 20));
 const route = (data, code = 200) => ({ ok: code < 400, status: code, json: async () => structuredClone(data) });
 function row(title, due_at, more = {}) {
@@ -212,6 +218,39 @@ const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;(
     await oldProfile;
     assert.deepEqual(names(),["개인 과제"]);
     assert.match(get("canvas-status").textContent,/연결되지 않음/);
+
+    // Layout is faked here; real WebKit verifies wrapping and navigation geometry.
+    const measuredOffset = () => doc.documentElement.style.getPropertyValue("--sticky-sidebar-block-size");
+    sidebar.style.setProperty("--allow-sticky-header", "1");
+    w.innerHeight = 780;
+    let headerHeight = 175, top = 45;
+    sidebar.getBoundingClientRect = () => ({ height:headerHeight });
+    resizeSidebar();
+    assert.equal(measuredOffset(), "175px");
+    assert.equal(sidebar.hasAttribute("data-sticky"), true);
+    const field = get("canvas-origin"), adjustments = [];
+    field.getBoundingClientRect = () => ({ top,bottom:top+30 });
+    field.scrollIntoView = options => { adjustments.push(options.block); top = headerHeight + 14; };
+    field.focus({ preventScroll:true });
+    assert.deepEqual(adjustments, ["start"]);
+    // Compact header cannot cover the currently focused field when it grows.
+    headerHeight = 226;
+    resizeSidebar();
+    assert.deepEqual(adjustments, ["start","start"]);
+    assert.equal(measuredOffset(), "226px");
+    // Too tall to pin: keep all the content in natural page flow.
+    headerHeight = 300;
+    resizeSidebar();
+    assert.equal(sidebar.hasAttribute("data-sticky"), false);
+    assert.equal(measuredOffset(), "0px");
+    headerHeight = 115;
+    resizeSidebar();
+    assert.equal(sidebar.hasAttribute("data-sticky"), true);
+    assert.equal(measuredOffset(), "115px");
+    sidebar.style.removeProperty("--allow-sticky-header");
+    w.dispatchEvent(new w.Event("resize"));
+    assert.equal(measuredOffset(), "0px");
+    assert.equal(sidebar.hasAttribute("data-sticky"), false);
     process.stdout.write("Today navigation and local activity states passed\n");
   } finally {
     w.close();

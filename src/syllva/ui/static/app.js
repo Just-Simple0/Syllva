@@ -31,6 +31,30 @@ function clear(node) {
 function bindWorkspaceNavigation() {
   const nav = [...document.querySelectorAll("#workspace-nav [data-jump]")];
   const spaces = nav.map((button) => document.getElementById(button.dataset.jump));
+  const sidebar = document.querySelector(".sidebar");
+  const main = document.getElementById("app");
+  const canMeasure = typeof window.ResizeObserver === "function";
+  let stickyBlockSize = 0;
+  const measureHeader = () => {
+    if (!canMeasure) return;
+    const allowed = getComputedStyle(sidebar).getPropertyValue("--allow-sticky-header").trim() === "1";
+    const size = allowed ? Math.ceil(sidebar.getBoundingClientRect().height) : 0;
+    // Very long notices must not take over the scroll viewport.
+    const next = size <= window.innerHeight / 3 ? size : 0;
+    if (next === stickyBlockSize) return;
+    stickyBlockSize = next;
+    sidebar.toggleAttribute("data-sticky", next > 0);
+    // A measured number of pixels, never an API/user string.
+    document.documentElement.style.setProperty("--sticky-sidebar-block-size", next + "px");
+  };
+  const revealCoveredFocus = () => {
+    const target = document.activeElement;
+    if (!stickyBlockSize || !main.contains(target)) return;
+    const rect = target.getBoundingClientRect();
+    // Don't pull an off-screen selection back when the student is scrolling
+    // elsewhere; do reveal a focused control clipped by the header.
+    if (rect.bottom > 0 && rect.top < stickyBlockSize + 6) target.scrollIntoView?.({ block: "start" });
+  };
   const setCurrent = (id) => {
     for (const button of nav) {
       if (button.dataset.jump === id) {
@@ -44,6 +68,7 @@ function bindWorkspaceNavigation() {
     button.addEventListener("click", () => {
       const heading = document.getElementById(button.dataset.jump);
       if (!heading) return;
+      measureHeader();
       const workspace = heading.closest(".workspace").getAttribute("aria-labelledby");
       if (workspace === "today-heading") renderUpcoming();
       setCurrent(workspace);
@@ -58,13 +83,23 @@ function bindWorkspaceNavigation() {
     window.requestAnimationFrame(() => {
       scheduled = false;
       // Match the destination's scroll margin, including the compact header.
-      const edge = (parseFloat(getComputedStyle(spaces[0]).scrollMarginBlockStart) || 0) + 2;
+      const edge = stickyBlockSize + (parseFloat(getComputedStyle(spaces[0]).scrollMarginBlockStart) || 0) + 2;
       const current = spaces.filter(heading => heading.getBoundingClientRect().top <= edge).pop();
       setCurrent((current || spaces[0]).id);
     });
   };
+  const layoutChanged = () => {
+    measureHeader();
+    revealCoveredFocus();
+    syncLocation();
+  };
+  if (canMeasure) {
+    new window.ResizeObserver(layoutChanged).observe(sidebar);
+    main.addEventListener("focusin", revealCoveredFocus);
+    measureHeader();
+  }
   window.addEventListener("scroll", syncLocation, { passive: true });
-  window.addEventListener("resize", syncLocation);
+  window.addEventListener("resize", layoutChanged);
   window.addEventListener("focus", renderUpcoming);
   document.addEventListener("visibilitychange", renderUpcoming);
 }
