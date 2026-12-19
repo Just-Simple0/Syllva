@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import plistlib
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -70,15 +72,22 @@ def test_never_overwrite_existing_directory_file_or_dangling_link(tmp_path):
     directory, file, link = [parent / name for name in ("existing-dir", "file", "dangling")]
     directory.mkdir()
     file.write_text("keep", encoding="utf-8")
-    link.symlink_to(parent / "absent")
-    for path in (directory, file, link):
+    paths = [directory, file]
+    if os.name != "nt":
+        link.symlink_to(parent / "absent")
+        paths.append(link)
+    for path in paths:
         with pytest.raises(builder.CandidateError, match="nothing will be overwritten"):
             builder.new_output_path(path)
-    assert file.read_text(encoding="utf-8") == "keep" and link.is_symlink()
+    assert file.read_text(encoding="utf-8") == "keep"
+    if os.name != "nt":
+        assert link.is_symlink()
 
 
 @pytest.fixture
 def fake_app(tmp_path, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("native candidate inventory requires POSIX executable modes and symlinks")
     root = tmp_path.resolve() / "Syllva.app"
     shell = root / "Contents/MacOS/syllva-shell"
     core = shell.parent / "syllva-core/syllva-core"
@@ -124,3 +133,30 @@ def test_inventory_refuses_bad_input_without_changing_it(fake_app, tmp_path, mon
     assert core.exists()
     if kind == "escape":
         assert (root.parent / "outside").read_bytes() == b"keep"
+
+
+def test_build_export_cannot_admit_untracked_static_or_ignored_migration_files(tmp_path, monkeypatch):
+    checkout = tmp_path / "source"
+    checkout.mkdir()
+    static = checkout / "src/syllva/ui/static"
+    migrations = checkout / "src/syllva/state/v2"
+    for folder in (static, migrations):
+        folder.mkdir(parents=True)
+    git = lambda *args: subprocess.check_output(["git", *args], cwd=checkout, text=True)
+    git("init")
+    (static / "index.html").write_text("tracked", encoding="utf-8")
+    (migrations / "001.sql").write_text("-- tracked", encoding="utf-8")
+    git("add", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-m", "synthetic packaging fixture")
+    commit = git("rev-parse", "HEAD").strip()
+    (checkout / ".git/info/exclude").write_text("private-local.sql\n", encoding="utf-8")
+    (static / "private-local.txt").write_text("untracked ordinary text", encoding="utf-8")
+    (migrations / "private-local.sql").write_text("-- ignored fixture", encoding="utf-8")
+    (static / "index.html").write_text("uncommitted replacement", encoding="utf-8")
+    monkeypatch.setattr(builder, "ROOT", checkout)
+    exported = tmp_path / "exact"
+    builder.export_tracked_source(commit, exported)
+    assert sorted(p.name for p in (exported / static.relative_to(checkout)).iterdir()) == ["index.html"]
+    assert sorted(p.name for p in (exported / migrations.relative_to(checkout)).iterdir()) == ["001.sql"]
+    assert (exported / static.relative_to(checkout) / "index.html").read_text(encoding="utf-8") == "tracked"

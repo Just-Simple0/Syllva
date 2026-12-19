@@ -51,7 +51,7 @@ python scripts/build_macos_fixed_candidate.py \
 ```
 
 `NEW_LOCAL_QA_DIR`는 부모 디렉터리가 있지만 자체는 아직 없는 로컬 경로여야 한다.
-패키저는 작업 트리의 커밋을 확인한 뒤 격리 경로에서 Core와 Shell을 직접 빌드한다.
+패키저는 정확한 커밋의 추적 파일만 임시 경로에 내보내 Core와 Shell을 직접 빌드한다. 미추적/무시 파일은 입력에 포함되지 않는다.
 Apple 계정이나 서명 자격 증명을 조회하지 않으며, Apple 공증·GitHub 업로드·앱 설치·모델 다운로드를
 하지 않는다. 테스트용 `Syllva.app`, `*-LOCAL-QA-UNSIGNED.dmg`, 파일별 SHA-256·빌드 환경을 기록한
 `candidate.json`, DMG 검증용 `SHA256SUMS`를 생성한다. SHA-256은 산출물 무결성 확인용이지 배포자 서명이 아니다.
@@ -78,10 +78,8 @@ python scripts/smoke_macos_transcription_app.py \
   --mlx-model "$VERIFIED_BUZZ_SNAPSHOT" --synthetic-wav "$TEST_SPOKEN_WAV"
 ```
 
-이 후보의 일반 진입은 비활성이다. 별도로 창을 시험할 때만
-`--candidate-qa-ui`와 함께 이름이 `syllva-bundle-smoke-`로 시작하는 소유자 전용 임시
-디렉터리 아래 비어 있는 `home`·`data`를 각각 `HOME`·`SYLLVA_DATA_DIR`로 넣는다.
-개인 Apple/Canvas 계정은 연결하지 않는다. 정상 Finder 설치·Gatekeeper 검증으로 보지 않는다.
+이 후보는 격리된 릴레이 검사 진입만 허용한다. 일반 실행은 WebView와 기존 사용자 프로필을
+열기 전에 거부한다. 실제 창·Finder 설치·Gatekeeper나 개인 Apple/Canvas 계정 연결은 검사하지 않는다.
 
 **정식 배포 차단 사항:** 현재 `Contents/MacOS/syllva-core/`는 frozen §13.6/E31의
 테스트 배치이다. PyInstaller onedir의 코드와 리소스가 섞인 위치를 Developer ID 배포

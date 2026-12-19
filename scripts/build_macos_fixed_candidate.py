@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import platform
@@ -13,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 from collections.abc import Iterable
@@ -192,14 +194,27 @@ def write_plist(app: Path, version: str, source: str, minimum: Version) -> None:
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps(plist))
 
 
-def build_inputs(scratch: Path, *, cargo_home: Path | None) -> tuple[Path, Path]:
+def export_tracked_source(commit: str, destination: Path) -> None:
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+        raise CandidateError("expected an exact Git commit")
+    data = subprocess.check_output(["git", "archive", "--format=tar", commit], cwd=ROOT)
+    destination.mkdir(mode=0o700)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        archive.extractall(destination, filter="data")
+
+
+def build_inputs(scratch: Path, *, source: str, cargo_home: Path | None) -> tuple[Path, Path]:
+    # The PyInstaller spec globs static resources and migrations. Import only
+    # the exact committed tree, not ignored/untracked data from the checkout.
+    exported = scratch / "source"
+    export_tracked_source(source, exported)
     home, temporary = scratch / "home", scratch / "tmp"
     for directory in (home, temporary):
         directory.mkdir(mode=0o700)
     env = {
         "PATH": os.environ["PATH"], "LANG": "en_US.UTF-8", "HOME": str(home), "TMPDIR": str(temporary),
         "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PIP_NO_INDEX": "1",
-        "PYTHONPATH": str(ROOT / "src"), "PYINSTALLER_CONFIG_DIR": str(scratch / "pyinstaller"),
+        "PYTHONPATH": str(exported / "src"), "PYINSTALLER_CONFIG_DIR": str(scratch / "pyinstaller"),
         "CARGO_TARGET_DIR": str(scratch / "rust"), "CARGO_NET_OFFLINE": "true",
     }
     if cargo_home is not None:
@@ -208,9 +223,9 @@ def build_inputs(scratch: Path, *, cargo_home: Path | None) -> tuple[Path, Path]
         env["RUSTUP_HOME"] = rustup_home
     command([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", scratch / "dist",
              "--workpath", scratch / "pybuild", "syllva-core.spec", "--", "--with-mlx-transcription"],
-            cwd=ROOT / "packaging", env=env)
+            cwd=exported / "packaging", env=env)
     command(["cargo", "build", "--release", "--locked", "--offline", "-p", "syllva-shell",
-             "--features", "local-candidate"], cwd=ROOT / "shell", env=env)
+             "--features", "local-candidate"], cwd=exported / "shell", env=env)
     return scratch / "rust/release/syllva-shell", scratch / "dist/syllva-core"
 
 
@@ -246,7 +261,7 @@ def build(output: Path, declared: str | None, cargo_home: Path | None) -> tuple[
     name = f"Syllva-{version}-arm64-LOCAL-QA-UNSIGNED"
     with tempfile.TemporaryDirectory(prefix=".syllva-candidate-", dir=output.parent) as tmp:
         scratch = Path(tmp).resolve()
-        shell, core = build_inputs(scratch, cargo_home=cargo_home)
+        shell, core = build_inputs(scratch, source=source, cargo_home=cargo_home)
         stage = scratch / "image"
         app = stage / APP_NAME
         macos = app / "Contents/MacOS"

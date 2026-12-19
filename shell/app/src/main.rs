@@ -50,11 +50,10 @@ fn main() {
             }
         }
     }
-    #[cfg(all(feature = "local-candidate", target_os = "macos", not(debug_assertions)))]
-    if std::env::args_os().nth(1).as_deref().and_then(|value| value.to_str()) != Some("--candidate-qa-ui")
-        || bundle_smoke::scratch_data().is_err()
-    {
-        eprintln!("Local unsigned Syllva candidate: launch requires an isolated QA home and library.");
+    // The local packaging fixture is relay-only. Never create a WebView or
+    // load the default desktop profile, even with an otherwise private HOME.
+    if cfg!(all(feature = "local-candidate", target_os = "macos", not(debug_assertions))) {
+        eprintln!("Local unsigned Syllva candidate: only the isolated relay smoke entry is available.");
         std::process::exit(78);
     }
     let secret = Arc::new(ShellSecret::generate());
