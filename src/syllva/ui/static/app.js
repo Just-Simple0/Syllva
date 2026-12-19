@@ -759,6 +759,7 @@ async function loadLocalCatalog() {
     renderedMaterials = signature;
   }
   renderCourseChoices(result?.ok ? result.data?.courses : null);
+  applyCourseFilter("activity");
   applyCourseFilter("material");
   if (focusedMaterial) {
     const replacement = [...document.querySelectorAll("#library-list [data-material]")]
@@ -1262,51 +1263,71 @@ const courseLists = {
 };
 let courseStatus = null, localCollectionStamp = null;
 const courseActivityState = new WeakMap();
-let courseNames = new Map();
+let courseNames = new Map(), courseCatalogReady = false, intendedCourseKey = null;
 // Keys and names can contain arbitrary source text. Keep identities out of attributes/selectors.
 const courseOptionKeys = new WeakMap(), courseRowKeys = new WeakMap();
 function chosenCourse() {
   const select = document.getElementById("course-choice");
-  return courseOptionKeys.get(select.options[select.selectedIndex]);
+  return courseCatalogReady ? courseOptionKeys.get(select.options[select.selectedIndex]) : undefined;
 }
-let courseBriefingHeadings = new Map();
+
+function courseLabel(key) {
+  return courseNames.has(key) ? courseNames.get(key) + " · " + key : key;
+}
+
+let renderedBriefing = null;
+const courseBriefingHeadings = new Map();
 
 function renderCourseChoices(rows) {
   const select = document.getElementById("course-choice");
-  const valid = Array.isArray(rows) && rows.every(c => c && typeof c.course_key === "string" && c.course_key &&
+  const directory = document.getElementById("course-directory");
+  const status = document.getElementById("course-directory-state");
+  courseCatalogReady = Array.isArray(rows) && rows.every(c => c && typeof c.course_key === "string" && c.course_key &&
     typeof c.name === "string") && new Set(rows.map(c => c.course_key)).size === rows.length;
-  const next = valid ? new Map(rows.map(c => [c.course_key, c.name])) : new Map();
+  if (!courseCatalogReady) {
+    // A read failure says nothing about the intended course. Keep its key and current filters.
+    directory.hidden = true;
+    status.textContent = "로컬 과목 목록을 읽지 못했습니다. 로컬 기록 새로고침으로 다시 시도하세요.";
+    return;
+  }
+  const next = new Map(rows.map(c => [c.course_key, c.name]));
   if (next.size !== courseNames.size || [...next].some(([key, name]) => courseNames.get(key) !== name)) {
-    const last = chosenCourse();
     clear(select);
+    if (next.size && intendedCourseKey !== null && !next.has(intendedCourseKey)) {
+      const placeholder = el("option", "다른 과목을 선택하세요");
+      placeholder.disabled = true;
+      select.appendChild(placeholder);
+    }
     for (const [key, name] of next) {
       const option = el("option", name + " · " + key);
       option.value = String(select.options.length);
       courseOptionKeys.set(option, key);
       select.appendChild(option);
-      if (key === last) option.selected = true;
+      if (key === intendedCourseKey) option.selected = true;
     }
+    if (next.size && intendedCourseKey !== null && !next.has(intendedCourseKey)) select.selectedIndex = 0;
   }
+  intendedCourseKey ??= chosenCourse() ?? null;
   courseNames = next;
-  document.getElementById("course-directory").hidden = !next.size;
-  document.getElementById("course-directory-state").textContent = !valid
-    ? "로컬 과목 목록을 읽지 못했습니다. 로컬 기록 새로고침으로 다시 시도하세요."
-    : next.size ? "이 기기에 저장된 과목 " + next.size + "개"
+  directory.hidden = !next.size;
+  status.textContent = next.size ? "이 기기에 저장된 과목 " + next.size + "개"
     : "아직 이 기기에 만든 과목이 없습니다. Canvas에서 가져오려면 연결·관리를 여세요.";
 }
 
 function applyCourseFilter(kind) {
   const target = courseLists[kind], key = target.filter;
   const rows = document.getElementById(target.list).children;
+  const missing = key !== null && courseCatalogReady && !courseNames.has(key);
   let visible = 0;
   for (const row of rows) {
-    row.hidden = key !== null && (!target.available || courseRowKeys.get(row) !== key);
+    row.hidden = key !== null && (missing || !target.available || courseRowKeys.get(row) !== key);
     if (!row.hidden) visible++;
   }
   document.getElementById(kind + "-filter-clear").hidden = key === null;
-  const who = key === null ? "" : (courseNames.get(key) || key) + " · ";
-  document.getElementById(kind + "-filter-note").textContent = !target.available
-    ? who + "로컬 " + target.label + " 목록을 확인하지 못했습니다."
+  const who = key === null ? "" : courseLabel(key) + " · ";
+  document.getElementById(kind + "-filter-note").textContent = missing
+    ? who + "최근 로컬 목록에 없는 과목입니다."
+    : !target.available ? who + "로컬 " + target.label + " 목록을 확인하지 못했습니다."
     : who + "이 기기에 저장된 " + target.label + " " + visible + "건";
 }
 
@@ -1329,7 +1350,19 @@ function courseFailure(code) {
 
 function renderCourseState() {
   const key = chosenCourse();
-  if (!key || !courseNames.has(key)) return;
+  if (!courseCatalogReady) return;
+  if (!key || !courseNames.has(key)) {
+    document.getElementById("course-connection-state").textContent = courseNames.size
+      ? "이전에 선택한 과목을 찾지 못했습니다: " + intendedCourseKey : "";
+    document.getElementById("course-last-check").textContent = "";
+    document.getElementById("course-record-summary").textContent = "";
+    for (const id of ["course-activities", "course-materials", "course-changes"]) {
+      document.getElementById(id).disabled = true;
+    }
+    document.getElementById("course-activities").textContent = "로컬 과제";
+    document.getElementById("course-materials").textContent = "보관 자료";
+    return;
+  }
   const linked = courseStatus?.courses.find(c => c.course_key === key);
   const last = linked?.last;
   const known = Boolean(courseStatus && (!courseStatus.error || linked));
@@ -1369,7 +1402,14 @@ function renderCourseState() {
 
 function bindCourseDirectory(focusWorkspaceTarget) {
   const key = chosenCourse;
-  document.getElementById("course-choice").addEventListener("change", renderCourseState);
+  document.getElementById("course-choice").addEventListener("change", () => {
+    const next = key();
+    if (!courseNames.has(next)) return;
+    intendedCourseKey = next;
+    // A deliberate choice changes only views already narrowed to the course selector.
+    for (const kind of Object.keys(courseLists)) if (courseLists[kind].filter !== null) setCourseFilter(kind, next);
+    renderCourseState();
+  });
   for (const [kind, id, heading] of [["activity", "course-activities", "activities-heading"],
                                     ["material", "course-materials", "library-items-heading"]]) {
     document.getElementById(id).addEventListener("click", () => {
@@ -1383,7 +1423,7 @@ function bindCourseDirectory(focusWorkspaceTarget) {
     });
   }
   document.getElementById("course-changes").addEventListener("click", () => {
-    if (courseNames.has(key())) focusWorkspaceTarget(courseBriefingHeadings.get(key()));
+    if (courseNames.has(key())) focusWorkspaceTarget(courseBriefingHeadings.get(key())?.node);
   });
   const reload = document.getElementById("course-reload");
   reload.addEventListener("click", async () => {
@@ -1750,9 +1790,23 @@ const BRIEFING_KINDS = new Map([["ASSIGNMENT", "과제"], ["ANNOUNCEMENT", "공�
 const BRIEFING_CHANGES = new Map([["NEW", "새 항목"], ["UPDATED", "항목 변경"], ["DUE_CHANGED", "마감 변경"],
   ["RETURNED", "목록에 다시 나타남"], ["NO_LONGER_LISTED", "현재 목록에 없음"]]);
 
+function resetCourseBriefing(message = "") {
+  renderedBriefing = null;
+  courseBriefingHeadings.clear();
+  courseStatus = null;
+  document.getElementById("canvas-briefing").textContent = message;
+}
+
 function renderBriefing(status) {
+  const signature = JSON.stringify(status);
+  if (signature === renderedBriefing?.signature) return;
   const pane = document.getElementById("canvas-briefing");
-  courseBriefingHeadings = new Map();
+  const generation = status.connection_generation;
+  const active = document.activeElement;
+  // Restore only the heading removed by this render, and only in a proven scope.
+  const focused = isConnectionGeneration(generation) && renderedBriefing?.generation === generation
+    ? [...courseBriefingHeadings].find(([, entry]) => entry.node === active) : null;
+  courseBriefingHeadings.clear();
   clear(pane);
   if (status.running) {
     pane.appendChild(el("p", "Canvas를 확인하는 중…"));
@@ -1768,7 +1822,7 @@ function renderBriefing(status) {
     const heading = el("h3", course.name);
     heading.tabIndex = -1;
     card.appendChild(heading);
-    courseBriefingHeadings.set(course.course_key, heading);
+    courseBriefingHeadings.set(course.course_key, { node: heading, canvasId: course.canvas_course_id });
     const last = course.last;
     const briefing = course.briefing;
     if (last && last.status !== "COMPLETE" && last.status !== "RUNNING") {
@@ -1816,6 +1870,14 @@ function renderBriefing(status) {
     pane.appendChild(card);
   }
   if (status.inbox) appendInboxBriefing(pane, status.inbox);
+  renderedBriefing = { signature, generation };
+  const replacement = focused ? courseBriefingHeadings.get(focused[0]) : null;
+  if (replacement && typeof replacement.canvasId === "string" && replacement.canvasId &&
+      replacement.canvasId === focused[1].canvasId &&
+      status.courses.filter(c => c.course_key === focused[0] || c.canvas_course_id === replacement.canvasId).length === 1 &&
+      (document.activeElement === document.body || document.activeElement === document.documentElement)) {
+    replacement.node.focus({ preventScroll: true });
+  }
 }
 
 function appendInboxBriefing(pane, inbox) {
@@ -1873,10 +1935,8 @@ function retireCanvasBriefing() {
   // A late read or a failed refresh must not restore another binding's inventory.
   ++canvasReadSequence;
   if (canvasRefresh) canvasRefresh.retired = true;
-  clear(document.getElementById("canvas-briefing"));
+  resetCourseBriefing();
   clear(document.getElementById("canvas-sync-status"));
-  courseStatus = null;
-  courseBriefingHeadings.clear();
   courseLists.activity.available = false;
   applyCourseFilter("activity");
   renderCourseState();
@@ -1900,10 +1960,8 @@ async function loadActivities({ polling = false, retryStatus = false } = {}) {
   receiveUpcoming(stored);
   if (!status?.ok || typeof status.data?.running !== "boolean" || !Array.isArray(status.data?.courses) ||
       status.data.courses.some(c => !c || typeof c !== "object")) {
-    document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
+    resetCourseBriefing("Canvas 확인 상태를 불러오지 못했습니다.");
     document.getElementById("canvas-sync-status").replaceChildren(el("li", "최근 동기화 상태를 읽지 못했습니다."));
-    courseStatus = null;
-    courseBriefingHeadings.clear();
     renderCourseState();
     if (retryStatus && (!status || status.status >= 500)) return RETRY_CANVAS_STATUS;
     observeNoteCanvasStatus(null);
@@ -2004,6 +2062,7 @@ function isConnectionGeneration(value) {
 }
 
 async function requestCanvasSync(interactive, expectedGeneration) {
+  const requestView = canvasCourseView;
   const settle = beginNoteSourceMutation();
   let known = false;
   let generation = expectedGeneration;
@@ -2052,7 +2111,10 @@ async function requestCanvasSync(interactive, expectedGeneration) {
     const snapshot = await pollCanvas({ fresh: true });
     known = snapshot !== null && !snapshot.error;
   } catch (error) {
-    document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
+    if (requestView === canvasCourseView) {
+      resetCourseBriefing("Canvas 확인 상태를 불러오지 못했습니다.");
+      renderCourseState();
+    }
   } finally {
     settle(known);
   }

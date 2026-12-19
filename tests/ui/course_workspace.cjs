@@ -19,6 +19,7 @@ const activity = key => ({ activity_id: key === "B" ? "B-A01" : "A-A01", title: 
 let catalog = () => route({ courses, items: [item("A<>"), item("B")] });
 let activities = () => route({ activities: [activity("A<>"), activity("B")] });
 const linked = { course_key: "B", canvas_course_id: "22", name: "학교에서의 다른 이름", last: null, briefing: null };
+const generation = "a".repeat(32), successor = "b".repeat(32);
 let status = () => route({ running: false, courses: [linked] });
 let school = () => route({ courses: [] }), disconnect = () => route({});
 let account = () => route({ connected: true, courses: [], display_name: "학교", origin: "fixture" });
@@ -62,7 +63,7 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     assert.match(get("course-connection-state").textContent, /Canvas 연결 과목/);
     assert.match(get("course-last-check").textContent, /처음 동기화하기 전/);
     assert.match(get("course-record-summary").textContent, /현재 과제 1건/);
-    status = () => route({ running: false, courses: [{ ...linked, last: { status: "COMPLETE", attempt_id: 1 },
+    status = () => route({ running: false, connection_generation: generation, courses: [{ ...linked, last: { status: "COMPLETE", attempt_id: 1 },
       briefing: { since: "2026-12-01", through: "2026-12-02", count: 2, changes: [] },
       archive_changes: { previous: false, checked_at: "2026-12-02", changes: [{ change: "NEW_LOCAL_PDF", title: "PDF" }] }
     }] });
@@ -77,11 +78,44 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     get("course-changes").click();
     assert.equal(doc.activeElement.textContent, linked.name);
     assert.ok(get("canvas-briefing").contains(doc.activeElement));
+    const firstHeading = doc.activeElement;
+    await actions.loadActivities();
+    assert.equal(doc.activeElement, firstHeading, "identical snapshot must keep the heading");
+    const scoped = (round, scope = generation, id = linked.canvas_course_id) => () => route({
+      running: false, connection_generation: scope, courses: [{ ...linked, canvas_course_id: id,
+        last: { status: "COMPLETE", attempt_id: round }, briefing: {
+          since: "2026-12-01", through: "2026-12-02", count: round, changes: [],
+        },
+      }],
+    });
+    status = scoped(2);
+    await actions.loadActivities();
+    assert.equal(firstHeading.isConnected, false);
+    assert.equal(doc.activeElement, get("canvas-briefing").querySelector("h3"),
+      "a changed snapshot restores focus in the same proven course");
+    const away = get("notes-body");
+    away.focus();
+    assert.equal(doc.activeElement, away);
+    status = scoped(3);
+    await actions.loadActivities();
+    assert.equal(doc.activeElement, away, "never steal focus after navigating away");
+    get("course-changes").click();
+    assert.equal(doc.activeElement, get("canvas-briefing").querySelector("h3"));
+    status = scoped(4, successor);
+    await actions.loadActivities();
+    assert.notEqual(doc.activeElement, get("canvas-briefing").querySelector("h3"),
+      "identical course key and remote ID cannot prove a different connection");
+    get("course-changes").click();
+    assert.equal(doc.activeElement, get("canvas-briefing").querySelector("h3"));
+    status = scoped(5, successor, "33");
+    await actions.loadActivities();
+    assert.notEqual(doc.activeElement, get("canvas-briefing").querySelector("h3"),
+      "a different Canvas course ID cannot inherit focus");
     choose(2);
     assert.match(get("course-materials").textContent, /0건/);
     get("course-materials").click();
     assert.equal(visible("library-list").length, 0);
-    assert.match(get("material-filter-note").textContent, /빈 <b>과목<\/b> · 이 기기에 저장된 보관 자료 0건/);
+    assert.match(get("material-filter-note").textContent, /빈 <b>과목<\/b> · Z · 이 기기에 저장된 보관 자료 0건/);
     choose(1);
     status = () => route({ running: false, courses: [{ ...linked, last: { status: "FAILED", reason: "INVALID_CREDENTIAL" } }] });
     await actions.loadActivities();
@@ -129,20 +163,67 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     releaseDisconnect(route({ ok: true })); await tick();
     assert.match(get("canvas-status").textContent, /연결되지 않음/);
 
+    const beforeRecovery = calls.filter(([u]) => u === "/api/canvas/courses").length;
+    status = () => route({ running: false, courses: [] });
+    activities = () => route({ activities: [activity("A<>"), activity("B")] });
+    await actions.loadActivities();
+    choose(1);
+    get("course-activities").click();
+    get("course-materials").click();
+    const names = () => get("course-choice").options[get("course-choice").selectedIndex]?.textContent;
+    assert.equal(names(), "같은 이름 · B");
+    assert.equal(visible("activity-list").length, 1);
+    assert.match(visible("activity-list")[0], /B 과제/);
+    assert.match(visible("library-list")[0], /B 자료/);
+    assert.match(get("material-filter-note").textContent, /같은 이름 · B ·/);
+
     let late; catalog = () => new Promise(resolve => { late = resolve; });
     const old = actions.loadLocalCatalog();
     catalog = () => route({}, 503);
-    await actions.loadLocalCatalog();
-    late(route({ courses, items: [item("B")] })); await old;
+    get("course-reload").click(); await tick();
+    late(route({ courses, items: [item("A<>")] })); await old;
     assert.equal(get("course-directory").hidden, true);
     assert.match(get("course-directory-state").textContent, /읽지 못했습니다/);
+    assert.match(get("activity-filter-note").textContent, /같은 이름 · B ·/);
+    assert.equal(visible("activity-list").length, 1);
+    assert.match(visible("activity-list")[0], /B 과제/);
+    assert.equal(visible("library-list").length, 0);
+    assert.doesNotMatch(get("course-directory-state").textContent, /아직 이 기기에 만든 과목이 없습니다/);
+
+    catalog = () => route({ courses: courses.slice(0,2), items: [item("A<>"), item("B")] });
+    get("course-reload").click(); await tick();
+    assert.equal(get("course-directory").hidden, false);
+    assert.equal(names(), "같은 이름 · B");
+    assert.equal(visible("activity-list").length, 1);
+    assert.match(visible("activity-list")[0], /B 과제/);
+    assert.equal(visible("library-list").length, 1);
+    assert.match(visible("library-list")[0], /B 자료/);
+    assert.equal(calls.filter(([u]) => u === "/api/canvas/courses").length, beforeRecovery);
+
     catalog = () => route({ courses: [], items: [] });
     await actions.loadLocalCatalog();
+    assert.equal(get("course-directory").hidden, true);
     assert.match(get("course-directory-state").textContent, /아직 이 기기에 만든 과목이 없습니다/);
-    catalog = () => route({ courses, items: [] });
+    assert.equal(visible("activity-list").length, 0);
+    assert.match(get("activity-filter-note").textContent, /B · 최근 로컬 목록에 없는 과목/);
+    catalog = () => route({ courses: [courses[0]], items: [item("A<>")] });
+    await actions.loadLocalCatalog();
+    assert.equal(names(), "다른 과목을 선택하세요");
+    assert.equal(get("course-activities").disabled, true);
+    assert.equal(get("course-materials").disabled, true);
+    assert.equal(visible("activity-list").length, 0);
+    assert.equal(visible("library-list").length, 0);
+
+    catalog = () => route({ courses, items: [item("A<>"), item("B")] });
     await actions.loadLocalCatalog();
     assert.match(get("course-directory-state").textContent, /3개/);
-    assert.equal(get("course-directory").hidden, false);
+    assert.equal(names(), "같은 이름 · B");
+    assert.match(visible("activity-list")[0], /B 과제/);
+    assert.match(visible("library-list")[0], /B 자료/);
+    choose(0); // a deliberate selection updates both existing scoped lists
+    assert.equal(names(), "같은 이름 · A<>");
+    assert.match(visible("activity-list")[0], /A<> 과제/);
+    assert.match(visible("library-list")[0], /A<> 자료/);
     console.log("Course workspace: exact-key records, offline/auth/unknown, local recovery and explicit onboarding passed");
   } finally { w.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
