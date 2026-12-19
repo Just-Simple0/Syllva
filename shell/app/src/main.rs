@@ -50,6 +50,12 @@ fn main() {
             }
         }
     }
+    // The local packaging fixture is relay-only. Never create a WebView or
+    // load the default desktop profile, even with an otherwise private HOME.
+    if cfg!(all(feature = "local-candidate", target_os = "macos", not(debug_assertions))) {
+        eprintln!("Local unsigned Syllva candidate: only the isolated relay smoke entry is available.");
+        std::process::exit(78);
+    }
     let secret = Arc::new(ShellSecret::generate());
     let (core, bootstrap) = match core::Core::start(&secret) {
         Ok(started) => started,

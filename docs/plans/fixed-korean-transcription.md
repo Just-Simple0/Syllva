@@ -30,3 +30,67 @@ python scripts/smoke_macos_transcription_app.py \
 - 삭제는 확인 두 단계다. 이번 빌드가 관리하는 고정 리비전의 원본 일치를 검증하고 나서만 삭제한다. 다른 앱·라이브러리의 전사 접수/실행 중이면 삭제를 거부한다. 완료된 미리보기는 지우지 않고, 외부 폴더나 라이브러리 데이터, 다른 리비전은 탐색/삭제하지 않는다. 다시 받기도 명시적이다.
 - **배포 후보 필수 구성:** 지원 Apple Silicon에서 위 MLX 빌드로 만든 arm64 Core와 release Shell을 같은 앱에 패키징한다. Shell은 번들 Core의 고정 모델 마커로 메뉴를 선택하며, 실제 런타임과 Metal 사용 가능 여부는 Core가 확인한다. 가중치는 배포물에 넣지 않는다. CI에서 기본 또는 CT2 Core 검사만 통과한 산출물을 고정 모델 설치판으로 배포하지 않는다.
 - **남은 게이트 [#120](https://github.com/Just-Simple0/Syllva/issues/120):** 정확한 배포 후보로 실제 전체 HTTPS 다운로드·중단 후 복구, 설치/업데이트·오프라인 재실행, 실제 장시간 파일과 구간별 정답 대조, 자원 사용을 확인한다. 정식 서명·공증된 배포판의 동작은 임시 unsigned 앱의 합성 발화 테스트로 대체하지 않는다. 실제 녹음이나 라이브러리를 이 저장소에 올리지 않는다.
+
+## Apple Silicon 로컬 설치 이미지 검증 후보 (#120)
+
+이 빌드는 **로컬 검증용**이다. 일반 Syllva 설치판을 바꾸거나 GitHub에 배포하지 않는다.
+고정 모델의 가중치는 이미지에 넣지 않는다. 기존 Windows·Linux·일반 Core·CT2 개발 빌드는 그대로다.
+
+Apple Silicon에서 macOS 26 계열, Xcode 도구, arm64 CPython 3.12.15 및 Rust 1.100.1을 준비한다.
+아래 명령은 각각 이 후보의 Python 의존성 설치, Rust 공개 의존성 캐시 준비,
+그리고 별도의 로컬 이미지 생성이다. Apple Silicon의 macOS 26.0 wheel 쌍을 고정하므로
+다른 macOS 계열에서 임의로 wheel을 고르면 후보 빌더가 거부한다.
+
+```sh
+python -m pip install -c packaging/macos-fixed-candidate-constraints.txt \
+  -e '.[web,pdf,keyring,bundle,transcription-mlx]'
+(cd shell && cargo +1.100.1 fetch --locked --target aarch64-apple-darwin)
+python scripts/build_macos_fixed_candidate.py \
+  --cargo-home "${CARGO_HOME:-$HOME/.cargo}" \
+  --rust-toolchain-bin "$(dirname "$(rustup +1.100.1 which rustc)")" \
+  --output "$NEW_LOCAL_QA_DIR"
+```
+
+`NEW_LOCAL_QA_DIR`는 부모 디렉터리가 있지만 자체는 아직 없는 로컬 경로여야 한다.
+패키저는 정확한 커밋의 추적 파일만 시스템 임시 경로에 내보내 Core와 Shell을 직접 빌드한다.
+미추적/무시 파일과 출력 경로의 [상위 Cargo 설정](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure)은 빌드에 들어가지 않는다. 지정한 Cargo 캐시에서는
+공개 인덱스와 `Cargo.lock`의 SHA-256에 맞는 압축 파일만 새 임시 캐시에 복사한다.
+기존 Cargo 설정이나 압축 해제된 소스는 읽지 않는다. 실제 arm64 Rust/Cargo 1.100.1 바이너리로
+검사와 빌드를 같은 격리 환경에서 실행하며, Git의 실행 환경에 지정된 외부 워크트리나 설정은 무시한다.
+Apple 계정이나 서명 자격 증명을 조회하지 않으며, Apple 공증·GitHub 업로드·앱 설치·모델 다운로드를
+하지 않는다. 테스트용 `Syllva.app`, `*-LOCAL-QA-UNSIGNED.dmg`, 파일별 SHA-256·빌드 환경을 기록한
+`candidate.json`, DMG 검증용 `SHA256SUMS`를 생성한다. SHA-256은 산출물 무결성 확인용이지 배포자 서명이 아니다.
+같은 절차로 다시 만들 수 있으나 Xcode/의존성 빌드나 디스크 이미지의 바이트 단위 재현성을 약속하지 않는다.
+
+최소 OS는 눈에 보이는 wheel 태그가 아니라 동봉된 모든 arm64 Mach-O와 wheel의 하한 중
+가장 높은 값이다. [MLX 0.33.0](https://pypi.org/project/mlx/0.33.0/#files)과
+[mlx-metal 0.33.0](https://pypi.org/project/mlx-metal/0.33.0/#files)은 여러 macOS용 wheel을 올리지만,
+검증에 사용한 **26.0 태그 쌍의 실제 바이너리 하한은 26.2**다.
+`--minimum-macos`로 그보다 낮게 표기할 수 없다. 이 값은 OS 메타데이터 하한이며 실제 실행
+검증은 26.7.3에서 진행한다. macOS 15용 wheel 쌍·다른 OS·Intel 지원은 별도 검증 없이는 주장하지 않는다.
+
+### 읽기 전용 이미지와 오프라인 검증
+
+`SHA256SUMS`를 대조하고 DMG를 테스트용 임시 위치에 **읽기 전용**으로 마운트한다.
+디스크에 포함된 앱으로 다음 검사를 실행한다. 실행기는 앱을 다시 임시 위치로 복사하고
+사용자 앱, 라이브러리, 토큰 또는 실제 녹음을 열지 않는다. 외부 네트워크를 차단한 테스트 환경에서
+내부 루프백만 허용한다. 검증된 고정 모델 스냅샷과 짧은 **합성 발화**만 테스트 경로로 전달한다.
+이 복사본은 DMG나 배포물의 일부가 아니다.
+
+```sh
+python scripts/smoke_macos_transcription_app.py \
+  --assembled-app "$READ_ONLY_MOUNT/Syllva.app" \
+  --mlx-model "$VERIFIED_BUZZ_SNAPSHOT" --synthetic-wav "$TEST_SPOKEN_WAV"
+```
+
+이 후보는 격리된 릴레이 검사 진입만 허용한다. 일반 실행은 WebView와 기존 사용자 프로필을
+열기 전에 거부한다. 실제 창·Finder 설치·Gatekeeper나 개인 Apple/Canvas 계정 연결은 검사하지 않는다.
+
+**정식 배포 차단 사항:** 현재 `Contents/MacOS/syllva-core/`는 frozen §13.6/E31의
+테스트 배치이다. PyInstaller onedir의 코드와 리소스가 섞인 위치를 Developer ID 배포
+레이아웃으로 가정하지 않는다. [Apple 번들 배치 안내](https://developer.apple.com/documentation/bundleresources/placing-content-in-a-bundle)와
+[비표준 코드 구조 안내](https://developer.apple.com/documentation/xcode/embedding-nonstandard-code-structures-in-a-bundle)에 맞춰 nested Core 배치를
+확정하고, 테스트 전용 기능을 끈 Shell을 다시 빌드해 서명된 최종 후보를 검증해야 한다.
+Developer ID Application과 공증 권한은 실제 배포를 승인한 소유자가 제공할 별도 단계이며
+개인 자격 증명을 소스·로그·PR에 넣지 않는다. 공증 및 Gatekeeper가 정상 동작하는 배포판을
+만들기 전 이 이미지를 일반 사용자에게 공개하거나 보안 설정을 변경해 열지 않는다.

@@ -9,6 +9,8 @@ publish = false
 [features]
 # CI-only entry for exercising the release executable before the window is created.
 bundle-smoke = []
+# Unsigned, not for distribution. Refuses to open with the default user library.
+local-candidate = ["bundle-smoke"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
