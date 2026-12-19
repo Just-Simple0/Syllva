@@ -38,6 +38,7 @@ VOLUME = "Syllva Local QA"
 SYSTEM_BUILD_PARENT = Path("/private/tmp")
 CRATES_IO = "index.crates.io-1949cf8c6b5b557f"
 CRATES_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 PAYLOAD_LIMIT = 768 * 1024**2
 PROHIBITED_ASSETS = {".safetensors", ".gguf", ".ckpt", ".wav", ".mp3", ".m4a", ".sqlite", ".sqlite3"}
 MACHO_MAGIC = {bytes.fromhex(s) for s in (
@@ -127,15 +128,7 @@ def validate_profile() -> dict[str, str]:
                 raise CandidateError(f"use the tested macOS 26.0 arm64 wheel for {name}")
     except PackageNotFoundError as exc:
         raise CandidateError("install the documented candidate build dependencies") from exc
-    rust = command(["rustc", "--version"], capture=True)
-    if rust.split()[1:2] != [RUST]:
-        raise CandidateError(f"use the tested Rust {RUST} toolchain")
-    return {
-        **versions,
-        "python": platform.python_version(),
-        "rustc": rust,
-        "macos_sdk": command(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-version"], capture=True),
-    }
+    return {**versions, "python": platform.python_version()}
 
 
 def inventory(app: Path, vtool: Path) -> tuple[list[dict[str, str | int]], list[Version]]:
@@ -197,10 +190,23 @@ def write_plist(app: Path, version: str, source: str, minimum: Version) -> None:
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps(plist))
 
 
+def git_context() -> dict[str, str]:
+    # Never let environment injections select another source, read user config,
+    # or apply a HOME-controlled filter. The checked out Git root is fixed.
+    env = {
+        "PATH": SYSTEM_PATH, "LANG": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+    }
+    where = command(["git", "rev-parse", "--show-toplevel"], cwd=ROOT, env=env, capture=True)
+    if Path(where).resolve(strict=True) != ROOT.resolve():
+        raise CandidateError("Git source root must be this Syllva checkout")
+    return env
+
+
 def export_tracked_source(commit: str, destination: Path) -> None:
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
         raise CandidateError("expected an exact Git commit")
-    data = subprocess.check_output(["git", "archive", "--format=tar", commit], cwd=ROOT)
+    data = subprocess.check_output(["git", "archive", "--format=tar", commit], cwd=ROOT, env=git_context())
     destination.mkdir(mode=0o700)
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
         archive.extractall(destination, filter="data")
@@ -263,7 +269,28 @@ def stage_cargo_cache(origin: Path, staged: Path, lockfile: Path) -> None:
             raise CandidateError("Cargo archive does not match the committed lockfile")
 
 
-def build_inputs(scratch: Path, *, source: str, cargo_home: Path) -> tuple[Path, Path]:
+def build_rust(shell_workspace: Path, env: dict[str, str], toolchain_bin: Path) -> dict[str, str]:
+    location = toolchain_bin.resolve(strict=True)
+    cargo, rustc = (location / "cargo").resolve(strict=True), (location / "rustc").resolve(strict=True)
+    if (cargo.name != "cargo" or rustc.name != "rustc" or cargo.parent != location or rustc.parent != location
+            or not cargo.is_file() or not rustc.is_file() or cargo.samefile(rustc)):
+        raise CandidateError("provide the actual installed cargo and rustc binaries, not rustup launchers")
+    tool_env = {**env, "RUSTC": str(rustc), "PATH": f"{location}:{env['PATH']}"}
+    versions = {}
+    for binary in (cargo, rustc):
+        version = command([binary, "--version", "--verbose"], cwd=shell_workspace, env=tool_env, capture=True)
+        if f"release: {RUST}" not in version.splitlines() or "host: aarch64-apple-darwin" not in version.splitlines():
+            raise CandidateError(f"use the tested arm64 Rust {RUST} toolchain")
+        versions[binary.name] = version.splitlines()[0]
+    versions["macos_sdk"] = command(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-version"],
+                                   cwd=shell_workspace, env=tool_env, capture=True)
+    command([cargo, "build", "--release", "--locked", "--offline", "-p", "syllva-shell",
+             "--features", "local-candidate"], cwd=shell_workspace, env=tool_env)
+    return versions
+
+
+def build_inputs(scratch: Path, *, source: str, cargo_home: Path,
+                 toolchain_bin: Path) -> tuple[Path, Path, dict[str, str]]:
     # The PyInstaller spec globs static resources and migrations. Import only
     # the exact committed tree, not ignored/untracked data from the checkout.
     exported = scratch / "source"
@@ -273,26 +300,24 @@ def build_inputs(scratch: Path, *, source: str, cargo_home: Path) -> tuple[Path,
     for directory in (home, temporary):
         directory.mkdir(mode=0o700)
     env = {
-        "PATH": os.environ["PATH"], "LANG": "en_US.UTF-8", "HOME": str(home), "TMPDIR": str(temporary),
+        "PATH": SYSTEM_PATH, "LANG": "en_US.UTF-8", "HOME": str(home), "TMPDIR": str(temporary),
         "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PIP_NO_INDEX": "1",
         "PYTHONPATH": str(exported / "src"), "PYINSTALLER_CONFIG_DIR": str(scratch / "pyinstaller"),
         "CARGO_HOME": str(cargo), "CARGO_TARGET_DIR": str(scratch / "rust"), "CARGO_NET_OFFLINE": "true",
     }
-    if rustup_home := os.environ.get("RUSTUP_HOME"):
-        env["RUSTUP_HOME"] = rustup_home
     command([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", scratch / "dist",
              "--workpath", scratch / "pybuild", "syllva-core.spec", "--", "--with-mlx-transcription"],
             cwd=exported / "packaging", env=env)
     build_parent(exported / "shell", ROOT)
-    command(["cargo", "build", "--release", "--locked", "--offline", "-p", "syllva-shell",
-             "--features", "local-candidate"], cwd=exported / "shell", env=env)
-    return scratch / "rust/release/syllva-shell", scratch / "dist/syllva-core"
+    versions = build_rust(exported / "shell", env, toolchain_bin)
+    return scratch / "rust/release/syllva-shell", scratch / "dist/syllva-core", versions
 
 
 def source_commit() -> str:
-    if command(["git", "status", "--porcelain", "--untracked-files=no"], capture=True):
+    env = git_context()
+    if command(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, env=env, capture=True):
         raise CandidateError("build from a clean, committed source revision")
-    return command(["git", "rev-parse", "--verify", "HEAD"], capture=True)
+    return command(["git", "rev-parse", "--verify", "HEAD"], cwd=ROOT, env=env, capture=True)
 
 
 def new_output_path(output: Path) -> Path:
@@ -303,14 +328,14 @@ def new_output_path(output: Path) -> Path:
     return output
 
 
-def build(output: Path, declared: str | None, cargo_home: Path) -> tuple[str, Version]:
+def build(output: Path, declared: str | None, cargo_home: Path, toolchain_bin: Path) -> tuple[str, Version]:
     output = new_output_path(output)
     if declared is not None:
         os_version(declared)
     versions = validate_profile()
     source = source_commit()
-    with (ROOT / "pyproject.toml").open("rb") as stream:
-        version = tomllib.load(stream)["project"]["version"]
+    pyproject = command(["git", "show", f"{source}:pyproject.toml"], cwd=ROOT, env=git_context(), capture=True)
+    version = tomllib.loads(pyproject)["project"]["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise CandidateError("candidate bundle requires the numeric repository version")
     outside = build_parent(SYSTEM_BUILD_PARENT, ROOT)
@@ -318,7 +343,9 @@ def build(output: Path, declared: str | None, cargo_home: Path) -> tuple[str, Ve
     name = f"Syllva-{version}-arm64-LOCAL-QA-UNSIGNED"
     with tempfile.TemporaryDirectory(prefix="syllva-candidate-", dir=outside) as tmp:
         scratch = Path(tmp).resolve()
-        shell, core = build_inputs(scratch, source=source, cargo_home=cargo_home)
+        shell, core, toolchain = build_inputs(scratch, source=source, cargo_home=cargo_home,
+                                              toolchain_bin=toolchain_bin)
+        versions.update(toolchain)
         stage = scratch / "image"
         app = stage / APP_NAME
         macos = app / "Contents/MacOS"
@@ -365,9 +392,11 @@ def main() -> None:
     parser.add_argument("--minimum-macos", help="optional minimum; not lower than the actual embedded code")
     parser.add_argument("--cargo-home", type=Path, required=True,
                         help="pre-fetched public Cargo cache; only locked archives and index are copied")
+    parser.add_argument("--rust-toolchain-bin", type=Path, required=True,
+                        help="directory of the actual installed arm64 1.100.1 cargo/rustc binaries")
     args = parser.parse_args()
     try:
-        name, floor = build(args.output, args.minimum_macos, args.cargo_home)
+        name, floor = build(args.output, args.minimum_macos, args.cargo_home, args.rust_toolchain_bin)
     except (CandidateError, OSError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"local candidate not built: {exc}\n")
     print(f"{name}.dmg: built local-only candidate for arm64 macOS {version_text(floor)} or later; not a signed release")

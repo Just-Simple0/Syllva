@@ -135,6 +135,7 @@ def test_inventory_refuses_bad_input_without_changing_it(fake_app, tmp_path, mon
         assert (root.parent / "outside").read_bytes() == b"keep"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="candidate Git context uses the system Unix tools")
 def test_build_export_cannot_admit_untracked_static_or_ignored_migration_files(tmp_path, monkeypatch):
     checkout = tmp_path / "source"
     checkout.mkdir()
@@ -204,3 +205,57 @@ def test_copied_cargo_home_has_only_offline_public_index_and_locked_crates(tmp_p
     crate.write_bytes(b"unexpected local fixture change")
     with pytest.raises(builder.CandidateError, match="does not match the committed lockfile"):
         builder.stage_cargo_cache(origin, tmp_path / "unaccepted", lock)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="candidate Git context uses the system Unix tools")
+def test_ambient_git_directory_worktree_and_config_do_not_change_source(tmp_path, monkeypatch):
+    root, other = tmp_path / "expected", tmp_path / "other"
+    def repo(path, note):
+        path.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=path, text=True)
+        git("init")
+        (path / "preview.txt").write_text(note, encoding="utf-8")
+        git("add", "preview.txt")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-m", "fixture")
+        return git("rev-parse", "HEAD").strip()
+    wanted = repo(root, "expected committed bytes")
+    wrong = repo(other, "other committed bytes")
+    assert wanted != wrong
+    monkeypatch.setattr(builder, "ROOT", root.resolve())
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.worktree")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(other))
+    assert builder.source_commit() == wanted
+    dest = tmp_path / "archive"
+    builder.export_tracked_source(wanted, dest)
+    assert (dest / "preview.txt").read_text(encoding="utf-8") == "expected committed bytes"
+
+
+def test_rust_versions_and_build_share_exact_workspace_and_filtered_environment(tmp_path, monkeypatch):
+    location, workspace = tmp_path / "bin", tmp_path / "archived-source/shell"
+    location.mkdir()
+    workspace.mkdir(parents=True)
+    for tool in ("cargo", "rustc"):
+        (location / tool).write_bytes(b"synthetic native tool fixture")
+    calls = []
+    def fake(argv, *, cwd, env, capture=False):
+        calls.append((argv, cwd, env.copy(), capture))
+        assert cwd == workspace and env["RUSTC"] == str(location / "rustc")
+        assert env["HOME"] == "isolated-home" and "RUSTUP_TOOLCHAIN" not in env
+        if "--version" in argv:
+            return f"{Path(argv[0]).name} {builder.RUST} (fixture)\nrelease: {builder.RUST}\nhost: aarch64-apple-darwin"
+        return "27.3" if "--show-sdk-version" in argv else ""
+    monkeypatch.setenv("RUSTUP_TOOLCHAIN", "not-the-candidate")
+    monkeypatch.setattr(builder, "command", fake)
+    versions = builder.build_rust(workspace, {"HOME": "isolated-home", "PATH": builder.SYSTEM_PATH}, location)
+    assert versions == {"cargo": f"cargo {builder.RUST} (fixture)", "rustc": f"rustc {builder.RUST} (fixture)",
+                        "macos_sdk": "27.3"}
+    assert [c[0][0] for c in calls if "--version" in c[0] or "build" in c[0]] == [
+        location / "cargo", location / "rustc", location / "cargo",
+    ]
+    assert "--offline" in calls[-1][0] and "--locked" in calls[-1][0]
+    assert all(c[2] == calls[-1][2] for c in calls)

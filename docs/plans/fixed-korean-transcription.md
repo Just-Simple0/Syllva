@@ -44,9 +44,10 @@ Apple Silicon에서 macOS 26 계열, Xcode 도구, arm64 CPython 3.12.15 및 Rus
 ```sh
 python -m pip install -c packaging/macos-fixed-candidate-constraints.txt \
   -e '.[web,pdf,keyring,bundle,transcription-mlx]'
-(cd shell && cargo fetch --locked --target aarch64-apple-darwin)
+(cd shell && cargo +1.100.1 fetch --locked --target aarch64-apple-darwin)
 python scripts/build_macos_fixed_candidate.py \
-  --cargo-home "$(printf '%s' "${CARGO_HOME:-$HOME/.cargo}")" \
+  --cargo-home "${CARGO_HOME:-$HOME/.cargo}" \
+  --rust-toolchain-bin "$(dirname "$(rustup +1.100.1 which rustc)")" \
   --output "$NEW_LOCAL_QA_DIR"
 ```
 
@@ -54,7 +55,8 @@ python scripts/build_macos_fixed_candidate.py \
 패키저는 정확한 커밋의 추적 파일만 시스템 임시 경로에 내보내 Core와 Shell을 직접 빌드한다.
 미추적/무시 파일과 출력 경로의 [상위 Cargo 설정](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure)은 빌드에 들어가지 않는다. 지정한 Cargo 캐시에서는
 공개 인덱스와 `Cargo.lock`의 SHA-256에 맞는 압축 파일만 새 임시 캐시에 복사한다.
-기존 Cargo 설정이나 압축 해제된 소스는 읽지 않는다.
+기존 Cargo 설정이나 압축 해제된 소스는 읽지 않는다. 실제 arm64 Rust/Cargo 1.100.1 바이너리로
+검사와 빌드를 같은 격리 환경에서 실행하며, Git의 실행 환경에 지정된 외부 워크트리나 설정은 무시한다.
 Apple 계정이나 서명 자격 증명을 조회하지 않으며, Apple 공증·GitHub 업로드·앱 설치·모델 다운로드를
 하지 않는다. 테스트용 `Syllva.app`, `*-LOCAL-QA-UNSIGNED.dmg`, 파일별 SHA-256·빌드 환경을 기록한
 `candidate.json`, DMG 검증용 `SHA256SUMS`를 생성한다. SHA-256은 산출물 무결성 확인용이지 배포자 서명이 아니다.
