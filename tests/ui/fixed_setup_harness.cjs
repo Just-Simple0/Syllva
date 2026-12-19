@@ -17,13 +17,20 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 12));
 const actions = [], seen = [];
 const TOTAL = 1650679458;
 let phase = "MISSING", version = 0, received = 0, loseReply = false, failStatus = false, error = null;
+let holdAction = null;
+const pauseAction = () => {
+  let resume;
+  holdAction = new Promise(resolve => { resume = resolve; });
+  return resume;
+};
+const showPhase = value => { phase = value; version += 1; };
 const response = (data, status=200) => ({ ok: status < 400, status, json: async () => data });
 w.fetch = async (url, init) => {
   seen.push([url, init.method]);
   if (url === "/api/session") return response({ window_label: "main", csrf: "test" });
   if (url === "/api/transcription") {
     if (failStatus) throw new Error("interrupted read");
-    return response({ enabled: phase === "READY", model_state: phase === "READY" ? "FIXED_MODEL_READY" : "FIXED_MODEL_MISSING",
+    return response({ enabled: phase === "READY", model_state: ({READY:"FIXED_MODEL_READY",CHECKING:"FIXED_MODEL_CHECKING"})[phase] || "FIXED_MODEL_MISSING",
       max_bytes: 209715200, max_seconds: 7200, job_id: "existing",
       model_setup: {state: phase, version, error, received_bytes: received, total_bytes: TOTAL} });
   }
@@ -34,8 +41,10 @@ w.fetch = async (url, init) => {
     const body = JSON.parse(init.body); assert.deepEqual(Object.keys(body).sort(), ["action", "version"]);
     assert.equal(body.version, version);
     actions.push(body.action);
-    phase = {install:"DOWNLOADING",skip:"DEFERRED",cancel:"CANCELLED",retry:"DOWNLOADING"}[body.action];
-    version += 1;
+    const pending = holdAction;
+    holdAction = null;
+    if (pending) await pending;
+    showPhase({install:"DOWNLOADING",skip:"DEFERRING",cancel:"CANCELLING",retry:"DOWNLOADING"}[body.action]);
     if (loseReply) { loseReply = false; throw new Error("reply dropped, mutation accepted"); }
     return response({ok:true}, 202);
   }
@@ -47,7 +56,21 @@ const poll = async () => {
   assert.equal(timers.size, 1);
   const [key, fn] = [...timers.entries()][0]; timers.delete(key); fn(); await tick();
 };
-const click = async id => { const n = node(id); assert.ok(!n.hidden && !n.disabled); n.click(); await tick(); };
+function activate(id) {
+  const n = node(id);
+  assert.ok(!n.hidden && !n.disabled);
+  // jsdom doesn't move focus on click. Explicit focus models a keyboard activation.
+  n.focus();
+  assert.equal(doc.activeElement, n);
+  n.click();
+}
+const click = async id => { activate(id); await tick(); };
+const focusAt = id => {
+  assert.equal(doc.activeElement, node(id), "focus should remain in the current setup task: " + id);
+  assert.equal(doc.activeElement.closest("[hidden]"), null);
+  assert.notEqual(doc.activeElement.disabled, true);
+};
+const modelChanged = () => w.dispatchEvent(new w.Event("syllva-transcription-model-changed"));
 (async () => {
   try {
     w.eval(fs.readFileSync(path.join(dir,"app.js"), "utf8"));
@@ -57,40 +80,118 @@ const click = async id => { const n = node(id); assert.ok(!n.hidden && !n.disabl
     assert.match(node("setup-info").textContent, /1\.65 GB/);
     assert.equal(node("preview").textContent, "기존 초안");
     const jobQueries = seen.filter(([url]) => url === "/api/transcription/existing").length;
-    await click("setup-skip");
+    assert.equal(node("setup").getAttribute("role"), "group");
+    assert.match(node("setup").getAttribute("aria-label"), /음성 모델 설정/);
+    assert.equal(node("setup-status").getAttribute("role"), "status");
+    assert.equal(node("setup-status").tabIndex, -1);
+    const resumeSkip = pauseAction();
+    activate("setup-skip");
+    focusAt("setup-status");
+    resumeSkip();
+    await tick();
+    focusAt("setup-status");
+    showPhase("DEFERRED");
+    await poll();
+    focusAt("setup-status");
     assert.ok(node("setup-info").hidden && !node("setup-install").hidden);
     assert.match(node("setup-status").textContent, /받지 않고 계속/);
+
     loseReply = true;
-    await click("setup-install");
-    assert.deepEqual(actions, ["skip","install"]); assert.ok(!node("setup-cancel").hidden);
+    const resumeInstall = pauseAction();
+    activate("setup-install");
+    focusAt("setup-status");
+    resumeInstall();
+    await tick();
+    assert.deepEqual(actions, ["skip","install"]);
+    focusAt("setup-cancel");
+    assert.match(node("setup-status").textContent, /다운로드하는 중/);
+    const liveMutations = [];
+    const live = new w.MutationObserver(records => liveMutations.push(...records));
+    for (const id of ["setup-status", "model-status", "setup-feedback"]) {
+      live.observe(node(id), {childList: true, subtree: true, characterData: true});
+    }
     received = 720000000;
     await poll();
     assert.equal(node("setup-progress").getAttribute("role"), "progressbar");
+    assert.equal(node("setup-progress").getAttribute("aria-live"), "off");
     assert.equal(node("setup-progress").getAttribute("aria-valuenow"), String(Math.floor(100 * received / TOTAL)));
-    assert.match(node("setup-progress").textContent, /43%/);
-    assert.match(node("setup-status").textContent, /720/);
-    // No automatic retry on a status/POST failure and no timed stop during a healthy long download.
-    for (let i=0;i<32;i++) await poll();
+    assert.match(node("setup-progress").textContent, /720.*43%/);
+    assert.equal(node("setup-progress").getAttribute("aria-valuetext"), node("setup-progress").textContent);
+    assert.doesNotMatch(node("setup-status").textContent, /720|MB/);
+    // Repeated, changing progress never rewrites the three live status regions
+    // and doesn't stop polling during healthy downloads that take many minutes.
+    for (let i=0;i<32;i++) { received += 10000000; await poll(); }
+    assert.match(node("setup-progress").textContent, /1,040/);
+    assert.deepEqual(liveMutations, []);
+    focusAt("setup-cancel");
+
     failStatus = true;
     await poll();
+    focusAt("setup-status");
     assert.ok(node("setup-cancel").hidden && !node("model-retry").hidden);
+    const disconnectAnnouncements = liveMutations.length;
+    assert.ok(disconnectAnnouncements > 0);
+    await poll();
+    assert.equal(liveMutations.length, disconnectAnnouncements);
     failStatus = false;
     await click("model-retry");
-    await click("setup-cancel");
+    focusAt("setup-cancel");
+    const resumeCancel = pauseAction();
+    activate("setup-cancel");
+    focusAt("setup-status");
+    resumeCancel();
+    await tick();
+    focusAt("setup-status");
+    assert.match(node("setup-status").textContent, /취소하는 중/);
+    showPhase("CANCELLED");
+    await poll();
+    focusAt("setup-install");
     assert.match(node("setup-status").textContent, /취소했습니다/);
     await click("setup-install");
-    error = "INSUFFICIENT_SPACE"; phase = "FAILED"; version += 1;
+    focusAt("setup-cancel");
+    error = "INSUFFICIENT_SPACE"; showPhase("FAILED");
     await poll();
+    focusAt("setup-install");
     assert.match(node("setup-status").textContent, /저장 공간/);
-    await click("setup-install");
-    received = TOTAL; phase = "VERIFYING";
+
+    // It's possible to leave setup while a button request is in flight.
+    const resumeRetry = pauseAction();
+    activate("setup-install");
+    focusAt("setup-status");
+    const outside = doc.getElementById("study-load");
+    outside.focus();
+    resumeRetry();
+    await tick();
+    assert.equal(doc.activeElement, outside, "an async POST/GET cannot take focus back from another section");
+    received = TOTAL; showPhase("VERIFYING");
     await poll(); assert.match(node("setup-status").textContent, /원본과 대조/);
-    phase = "READY"; version += 1;
+    assert.equal(doc.activeElement, outside, "background setup polls must not move outside focus");
+    node("setup-cancel").focus();
+    showPhase("CHECKING");
+    await poll();
+    focusAt("setup-status");
+    const checkingAnnouncements = liveMutations.length;
+    await poll();
+    assert.equal(liveMutations.length, checkingAnnouncements);
+    showPhase("READY");
     await poll(); assert.ok(node("setup").hidden && !node("form").hidden);
+    focusAt("file");
+    const completeAnnouncements = liveMutations.length;
+    modelChanged();
+    await tick();
+    assert.equal(liveMutations.length, completeAnnouncements);
+    focusAt("file");
+
+    // A ready state can also appear without the user being in setup at all.
+    outside.focus();
+    showPhase("CHECKING"); modelChanged(); await tick();
+    showPhase("READY"); await poll();
+    assert.equal(doc.activeElement, outside);
+    live.disconnect();
     assert.deepEqual(actions, ["skip","install","cancel","retry","retry"]);
     assert.equal(node("preview").textContent, "기존 초안");
     assert.equal(seen.filter(([url]) => url === "/api/transcription/existing").length, jobQueries);
     assert.ok(!seen.some(([url, method]) => method === "POST" && !["/api/session","/api/speech-model/setup"].includes(url)));
-    console.log("fixed-setup: explicit first-run controls, progress, cancellation, retry, recovery and existing draft passed");
+    console.log("fixed-setup: explicit first-run controls, progress, focus transitions, live status, recovery and existing draft passed");
   } finally { w.close(); }
 })().catch(err => { console.error(err); process.exitCode = 1; });

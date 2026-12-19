@@ -697,7 +697,7 @@ function bindAudio() {
   const path = "/api/transcription";
   let job = null, max = 0, seconds = 0, busy = false, timer = null, modelRead = 0;
   let modelTimer = null, fixedModel = false;
-  const modelRetry = get("model-retry");
+  const modelRetry = get("model-retry"), modelStatus = get("model-status");
   const modelText = {
     FIXED_MODEL_CHECKING: "한국어 음성 모델 파일을 확인하는 중입니다.",
     FIXED_MODEL_MISSING: "한국어 음성 모델이 아직 설치되지 않았습니다.",
@@ -724,32 +724,47 @@ function bindAudio() {
     RUNTIME_UNAVAILABLE: "이 Mac의 전사 구성 요소를 사용할 수 없어 다운로드하지 않았습니다.",
   };
   const setupFeedback = get("setup-feedback");
+  const buttons = [cancel, install, skip];
   let lastSetup = null, mutatingSetup = false;
-  function drawSetup(value) {
+  const updateModelText = (target, message) => {
+    if (target.textContent === message) return false;
+    target.textContent = message;
+    return true;
+  };
+  function drawSetup(value, fromRecovery = false) {
+    const focused = document.activeElement;
     lastSetup = value || null;
-    setup.hidden = !value || value.state === "READY";
-    if (setup.hidden) return;
+    if (!value || value.state === "READY") {
+      // Move focus before hiding its parent. Don't interrupt another section,
+      // a recording selection or an existing draft while setup completes.
+      if (setup.contains(focused) || fromRecovery) (form.hidden ? modelStatus : input).focus();
+      setup.hidden = true;
+      return;
+    }
+    setup.hidden = false;
     const phase = value.state, active = activeSetup.has(phase);
     const eligible = ["MISSING", "INVALID", "DEFERRED", "FAILED", "CANCELLED"].includes(phase);
     info.hidden = !eligible || phase === "DEFERRED";
     install.hidden = !eligible;
-    install.textContent = ["FAILED", "CANCELLED"].includes(phase) ? "다운로드 다시 시도" :
-      phase === "INVALID" ? "음성 모델 다시 받기" : "음성 모델 다운로드";
+    updateModelText(install, ["FAILED", "CANCELLED"].includes(phase) ? "다운로드 다시 시도" :
+      phase === "INVALID" ? "음성 모델 다시 받기" : "음성 모델 다운로드");
     cancel.hidden = !["DOWNLOADING", "VERIFYING"].includes(phase);
     skip.hidden = !eligible || phase === "DEFERRED";
-    for (const button of [install, skip, cancel]) button.disabled = mutatingSetup || !state.csrf;
-    if (!state.csrf && (eligible || active)) setupFeedback.textContent = "설정하려면 앱을 다시 열어 주세요.";
-    // Received bytes are not evidence of verified readiness.
+    for (const button of buttons) button.disabled = mutatingSetup || !state.csrf;
+    if (!state.csrf && (eligible || active)) updateModelText(setupFeedback, "설정하려면 앱을 다시 열어 주세요.");
+    // Keep streaming bytes out of live regions. Received bytes are not
+    // evidence of verified readiness.
     bar.hidden = !active || phase === "DEFERRING";
     if (!bar.hidden) {
       const percent = Math.floor(100 * value.received_bytes / value.total_bytes);
-      bar.setAttribute("aria-valuenow", String(percent));
-      bar.textContent = "수신 " + percent + "%";
+      const amount = n => (n / 1000000).toLocaleString("ko-KR", { maximumFractionDigits: 1 });
+      const detail = amount(value.received_bytes) + " / " + amount(value.total_bytes) + " MB (" + percent + "%)";
+      if (bar.getAttribute("aria-valuenow") !== String(percent)) bar.setAttribute("aria-valuenow", String(percent));
+      if (updateModelText(bar, detail)) bar.setAttribute("aria-valuetext", detail);
     }
-    const amount = n => (n / 1000000).toLocaleString("ko-KR", { maximumFractionDigits: 1 });
     const texts = {
       CHECKING: "이 Mac에서 모델을 사용할 수 있는지 확인 중입니다.",
-      DOWNLOADING: "다운로드 중: " + amount(value.received_bytes) + " / " + amount(value.total_bytes) + " MB",
+      DOWNLOADING: "음성 모델을 다운로드하는 중입니다.",
       VERIFYING: "파일을 모두 받았습니다. 설치 전 원본과 대조하는 중입니다.",
       CANCELLING: "다운로드를 취소하는 중입니다.",
       CANCELLED: "다운로드를 취소했습니다. 나중에 다시 받을 수 있습니다.",
@@ -758,21 +773,28 @@ function bindAudio() {
       UNAVAILABLE: "이 Mac에서는 고정 모델을 준비할 수 없습니다. 다른 학습 기능은 그대로 사용할 수 있습니다.",
       FAILED: setupErrors[value.error] || "모델을 받지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.",
     };
-    setupStatus.textContent = texts[phase] || "";
+    const changed = updateModelText(setupStatus, mutatingSetup ? "모델 설정 요청을 확인하는 중입니다." : texts[phase] || "");
+    if (fromRecovery || (buttons.includes(focused) && (focused.hidden || focused.disabled))
+        || (focused === setupStatus && changed)) {
+      // Follow the current action only while the user is still in setup.
+      // After Skip, land on the deferral result, not the download action.
+      const next = phase === "DEFERRED" ? setupStatus : buttons.find(b => !b.hidden && !b.disabled) || setupStatus;
+      if (document.activeElement !== next) next.focus();
+    }
   }
   async function setupAction(action) {
     if (mutatingSetup || !lastSetup) return;
     const version = lastSetup.version;
     mutatingSetup = true;
-    setupFeedback.textContent = "";
+    updateModelText(setupFeedback, "");
     drawSetup(lastSetup);
     ++modelRead; // Invalidate an already-in-flight earlier GET.
     try {
       const reply = await api("POST", "/api/speech-model/setup", { action, version });
       if (reply.status === 401 || reply.status === 403) {
-        setupFeedback.textContent = "이 창에서는 설정할 수 없습니다. 앱을 다시 열어 주세요.";
+        updateModelText(setupFeedback, "이 창에서는 설정할 수 없습니다. 앱을 다시 열어 주세요.");
       } else if (!reply.ok && reply.status < 500) {
-        setupFeedback.textContent = "설정 요청이 적용되지 않았습니다. 현재 상태를 확인하세요.";
+        updateModelText(setupFeedback, "설정 요청이 적용되지 않았습니다. 현재 상태를 확인하세요.");
       }
     } catch {
       // Don't replay an uncertain mutation. Read the process-owned status below.
@@ -809,11 +831,12 @@ function bindAudio() {
         form.hidden = !config.data.enabled;
         max = config.data.max_bytes;
         seconds = config.data.max_seconds;
-        get("model-status").textContent = modelText[config.data.model_state] || "";
+        updateModelText(modelStatus, modelText[config.data.model_state] || "");
         const state = config.data.model_state || "";
         fixedModel = Boolean(config.data.model_setup) || state.startsWith("FIXED_MODEL_") || (fixedModel && state === "RUNTIME_UNAVAILABLE");
+        const fromRecovery = Boolean(config.data.model_setup) && document.activeElement === modelRetry;
+        drawSetup(config.data.model_setup, fromRecovery);
         modelRetry.hidden = true;
-        drawSetup(config.data.model_setup);
         if (activeSetup.has(lastSetup?.state)) pollModel(30); // a healthy download can take many minutes
         else if (state === "FIXED_MODEL_CHECKING") pollModel();
       }
@@ -823,11 +846,13 @@ function bindAudio() {
       // refresh may update only the latest model status, not the active job.
       if (!reportFailure) throw error;
       if (isCurrent()) {
-        get("model-status").textContent = "모델 설정의 현재 상태를 확인하지 못했습니다.";
-        if (lastSetup) {
+        updateModelText(modelStatus, "모델 설정의 현재 상태를 확인하지 못했습니다.");
+        if (lastSetup && !setup.hidden) {
+          const focused = document.activeElement;
           lastSetup = null; // don't submit commands using an obsolete attempt version
-          install.hidden = skip.hidden = cancel.hidden = true;
-          setupStatus.textContent = "설치 상태를 확인하지 못했습니다. 요청을 반복하지 않고 상태만 다시 확인합니다.";
+          updateModelText(setupStatus, "설치 상태를 확인하지 못했습니다. 요청을 반복하지 않고 상태만 다시 확인합니다.");
+          if (buttons.includes(focused)) setupStatus.focus();
+          install.hidden = skip.hidden = cancel.hidden = bar.hidden = true;
         }
         if (continuing || fixedModel) modelRetry.hidden = false;
         if (continuing) pollModel();
