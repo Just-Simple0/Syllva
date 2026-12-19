@@ -751,20 +751,24 @@ async function loadLocalCatalog() {
   const readable = Array.isArray(rows) && rows.every(row => row && typeof row === "object");
   courseLists.material.available = readable && rows.every(row => typeof row.course_key === "string" && row.course_key);
   const signature = readable ? JSON.stringify(rows) : null;
-  let focusedMaterial = null;
+  const list = document.getElementById("library-list");
+  const active = document.activeElement;
+  const focusedMaterial = list.contains(active) && !active.closest("[hidden]") ? active.dataset.material : null;
   if (readable && signature !== renderedMaterials) {
-    const active = document.activeElement;
-    if (document.getElementById("library-list").contains(active)) focusedMaterial = active.dataset.material;
     renderLibrary(rows);
     renderedMaterials = signature;
   }
   renderCourseChoices(result?.ok ? result.data?.courses : null);
   applyCourseFilter("activity");
   applyCourseFilter("material");
-  if (focusedMaterial) {
-    const replacement = [...document.querySelectorAll("#library-list [data-material]")]
-      .find(button => button.dataset.material === focusedMaterial && !button.parentElement.hidden);
-    replacement?.focus({ preventScroll: true });
+  const current = document.activeElement;
+  // Recover only focus displaced by this refresh, not a deliberate move while reading.
+  if (focusedMaterial && (!active.isConnected || active.closest("[hidden]")) &&
+      (current === active || current === document.body || current === document.documentElement)) {
+    const replacement = [...list.querySelectorAll("[data-material]")]
+      .find(button => button.dataset.material === focusedMaterial && !button.closest("[hidden]"));
+    if (replacement) replacement.focus({ preventScroll: true });
+    else document.getElementById("library-items-heading").focus();
   }
   renderCourseState();
 }

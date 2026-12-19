@@ -63,6 +63,50 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     assert.equal(doc.querySelector("#workspace-nav [aria-current]").dataset.jump, "library-heading");
     assert.equal(visible("library-list").length, 1);
     assert.match(visible("library-list")[0], /A<> 자료/);
+
+    // Focus follows the exact visible material, never a sibling with the same title.
+    const libraryHeading = get("library-items-heading");
+    const materialButton = id => [...get("library-list").querySelectorAll("[data-material]")]
+      .find(button => button.dataset.material === id);
+    const focusMaterial = () => {
+      const button = materialButton("A-M01");
+      button.focus();
+      assert.equal(doc.activeElement, button);
+      return button;
+    };
+    const keep = { ...item("A<>"), title: "같은 자료 제목" };
+    const neighbor = { ...keep, material_id: "A-M02" };
+    const readCatalog = items => {
+      catalog = () => route({ courses, items });
+      return actions.loadLocalCatalog();
+    };
+    const original = focusMaterial();
+    await readCatalog([neighbor, item("B"), keep]);
+    assert.equal(original.isConnected, false);
+    assert.equal(doc.activeElement, materialButton("A-M01"));
+    await readCatalog([neighbor, item("B")]);
+    assert.equal(materialButton("A-M01"), undefined);
+    assert.equal(doc.activeElement, libraryHeading, "a removed material returns focus to the list heading");
+
+    await readCatalog([neighbor, item("B"), keep]);
+    assert.equal(doc.activeElement, libraryHeading); // recovery never steals focus from the heading
+    focusMaterial();
+    await readCatalog([neighbor, item("B"), { ...keep, course_key: "B" }]);
+    assert.equal(materialButton("A-M01").closest("li").hidden, true);
+    assert.equal(doc.activeElement, libraryHeading, "a filtered replacement must not receive focus");
+
+    await readCatalog([neighbor, item("B"), keep]);
+    focusMaterial();
+    let finishCatalog;
+    catalog = () => new Promise(resolve => { finishCatalog = resolve; });
+    const delayedCatalog = actions.loadLocalCatalog();
+    const awayFromLibrary = get("course-reload");
+    awayFromLibrary.focus();
+    finishCatalog(route({ courses, items: [neighbor, item("B")] }));
+    await delayedCatalog;
+    assert.equal(doc.activeElement, awayFromLibrary, "an in-flight refresh must not pull focus back");
+    await readCatalog([item("A<>"), item("B")]);
+
     get("material-filter-clear").click();
     assert.equal(visible("library-list").length, 2);
     assert.equal(doc.activeElement, get("library-items-heading"));
