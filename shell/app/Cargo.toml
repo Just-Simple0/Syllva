@@ -11,6 +11,10 @@ publish = false
 bundle-smoke = []
 # Unsigned, not for distribution. Refuses to open with the default user library.
 local-candidate = ["bundle-smoke"]
+# Opt-in normal macOS layout; no legacy sidecar fallback.
+fixed-macos-helper = []
+# The same normal WKWebView binary path, strictly guarded and nonpersistent.
+fixed-macos-gui-smoke = ["fixed-macos-helper"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -94,3 +94,61 @@ python scripts/smoke_macos_transcription_app.py \
 Developer ID Application과 공증 권한은 실제 배포를 승인한 소유자가 제공할 별도 단계이며
 개인 자격 증명을 소스·로그·PR에 넣지 않는다. 공증 및 Gatekeeper가 정상 동작하는 배포판을
 만들기 전 이 이미지를 일반 사용자에게 공개하거나 보안 설정을 변경해 열지 않는다.
+
+## 일반 macOS 번들 배치 검사 (#128)
+
+기존 릴레이 전용 DMG와 별도다. 위와 같은 고정 도구/의존성을 사용하고 아래 명령에
+새 출력 디렉터리를 지정한다. 모델이나 녹음 없이 일반 데스크톱 진입점을 가진 **배치 검사용**
+`Syllva.app`과 SHA-256 파일 목록 `layout.json`을 만든다. DMG, Developer ID 서명, 공증,
+앱 설치, 자동 모델 다운로드, 업로드는 하지 않는다. 기본 및 CT2 패키징에 영향을 주지 않는다.
+
+```sh
+python -m scripts.build_macos_fixed_app \
+  --cargo-home "${CARGO_HOME:-$HOME/.cargo}" \
+  --rust-toolchain-bin "$(dirname "$(rustup +1.100.1 which rustc)")" \
+  --output "$NEW_UNSIGNED_LAYOUT_DIR"
+```
+
+- 바깥 Shell은 `Contents/MacOS`, 별도 ID를 갖는 Core 앱은 `Contents/Helpers/SyllvaCore.app`에
+  둔다. 새 Shell은 파일 위치가 다른 Core 또는 개발용 경로로 자동 전환하지 않는다.
+- Core의 실행 파일은 자체 `Contents/MacOS`, 나머지 실제 Mach-O는 바로
+  `Contents/Frameworks`, 데이터는 `Contents/Resources`에 둔다. Python import를 위한
+  상대 심볼릭 링크만 남긴다. 동명 Python 확장은 각 원래 경로에 기반한 다른 이름으로 배치하고
+  원래 import 위치가 가리키는 파일을 보존한다. Metal 셰이더도 리소스로 봉인할 수 있게 두되,
+  MLX가 `libmlx` 옆에서 찾을 수 있도록 내부 상대 링크를 둔다.
+- [Apple 번들 배치 가이드](https://developer.apple.com/documentation/bundleresources/placing-content-in-a-bundle)와
+  [비표준 코드 구조 가이드](https://developer.apple.com/documentation/xcode/embedding-nonstandard-code-structures-in-a-bundle)를
+  적용한다. [PyInstaller 6.22.3의 부트로더](https://github.com/pyinstaller/pyinstaller/blob/v6.22.3/bootloader/src/pyi_main.c)는
+  앱 안의 실행 파일에서 `Frameworks`를 찾고,
+  [MLX 0.33.0](https://github.com/ml-explore/mlx/blob/v0.33.0/mlx/backend/metal/device.cpp)은
+  물리적인 라이브러리 위치에서 기본 셰이더를 찾는다.
+- 번들 밖/존재하지 않는 심볼릭 링크, Apple 시스템 경로 외 의존성, 번들 밖에서 라이브러리를
+  찾는 런패스, 가중치·오디오·라이브러리 파일은 허용하지 않는다. 동봉 Mach-O와 wheel 하한을
+  다시 검사해 두 앱의 최소 macOS를 표기한다. 런패스를 수정한 arm64 파일의 기존 서명은
+  해당 파일에 한해서만 로컬 ad-hoc 무결성 서명으로 복원한다. 이 서명은 배포자 서명이 아니다.
+
+**일반 UI 검증:** 같은 명령에 `--gui-smoke`를 추가해 별도의 새 폴더에 재빌드한다.
+별도 ID와 비영구 WKWebView 저장소를 쓰는 검증 전용 변형이다. 번들을 검증용 경로에 복사한 뒤,
+외부 네트워크는 차단하고 내부 루프백만 허용한 별도 테스트 환경에서 실행한다. 아래에서
+`QA_APP`은 복사한 검증용 앱이다. 기존 앱과 프로필, 계정, 실녹음은 사용하지 않는다.
+
+```sh
+QA_PROFILE="$(mktemp -d /private/tmp/syllva-layout-validation-XXXXXX)"
+mkdir -m 700 "$QA_PROFILE/home" "$QA_PROFILE/data"
+env -i PATH=/usr/bin:/bin LANG=ko_KR.UTF-8 \
+  HOME="$QA_PROFILE/home" SYLLVA_DATA_DIR="$QA_PROFILE/data" \
+  "$QA_APP/Contents/MacOS/syllva-shell" --layout-gui-smoke
+```
+
+검증 전용 코드는 일반 변형에는 없으며, 명시적인 플래그와 새 라이브러리 없이 실행되지 않는다.
+실제 앱과 인증 릴레이로 첫 실행 페이지에 접근해 모델이 없는 상태에서 다운로드 동의/건너뛰기가
+나타나고, 건너뛰기 후에도 전사 외 기능을 사용할 수 있는지 확인한다. 전체 다운로드나 실강의를
+검증하는 절차가 아니다. 일반 변형의 기존 WebView 저장 방식은 바뀌지 않는다.
+
+**배포 전 별도 승인·검증:** [Apple의 배포용 서명 절차](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac/)에
+따라 네이티브 의존성부터 Core, 바깥 앱 순으로 각각 서명하고, 같은 팀의 Developer ID
+Application과 hardened runtime으로 검증한다. 기본은 별도 권한을 추가하지 않는 것이며 실제
+서명 빌드에서 필요성이 확인된 권한만 별도 검토한다. 앱 전체에 한 번에 묶어 서명하는 방식으로
+하위 코드 검증을 대체하지 않는다. [공증](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/),
+스테이플 검증, 새 사용자와 기존 사용자 프로필의 설치/업데이트·오프라인 재실행을 완료하기 전에는
+이 검증물을 배포하지 않는다. 실제 장시간 전사는 #120/#67의 별도 게이트다.
