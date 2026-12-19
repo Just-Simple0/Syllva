@@ -29,18 +29,37 @@ const records = [
 ];
 let activityReply = () => route({ activities:records });
 let status = { running:false, courses:[] };
+let connection = { connected:true, display_name:"연습 Canvas", origin:"https://canvas.example.edu" };
+let mutationReply, disconnectReply;
+let now = Date.parse("2040-03-15T10:00:00Z");
+w.Date.now = () => now;
+const timers = new Map();
+const setTimeoutNative = w.setTimeout.bind(w), clearTimeoutNative = w.clearTimeout.bind(w);
+w.setTimeout = (fn, delay) => {
+  if (fn.name !== "renderUpcoming") return setTimeoutNative(fn, delay);
+  const key = Symbol();
+  timers.set(key, { fn, delay });
+  return key;
+};
+w.clearTimeout = id => typeof id === "symbol" ? timers.delete(id) : clearTimeoutNative(id);
 const calls = [];
 w.fetch = async (url, init) => {
   calls.push([url,init.method]);
   if (url === "/api/session") return route({ csrf:"unit-only", window_label:"main" });
   if (url === "/api/activities") return activityReply();
   if (url === "/api/canvas/status") return route(status);
-  if (url === "/api/settings/canvas") return route({ connected:false });
+  if (url === "/api/settings/canvas" && init.method === "DELETE") return disconnectReply();
+  if (url === "/api/settings/canvas") return route(connection);
+  if (url === "/api/canvas/courses") return route({ courses: [{
+    canvas_course_id:"77", name:"연습 과목", code:"LAB", term_name:"샘플",
+    linked_course_key:"LAB",
+  }] });
+  if (url === "/api/canvas/courses/77") return mutationReply();
   if (url === "/api/intake/candidates") return route({ candidates:[] });
   if (url === "/api/library/items") return route({ items:[] });
   return route({}, 404);
 };
-const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;({ loadActivities, retireCanvasBriefing })");
+const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;({ loadActivities })");
 (async () => {
   try {
     await tick();
@@ -88,14 +107,111 @@ const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;(
     activityReply = () => route({ activities:[] });
     await actions.loadActivities();
     assert.match(get("today-due-state").textContent,/이 기기에 저장된.*예정된 마감이 없습니다/);
-    let firstResolve;
-    activityReply = () => new Promise(resolve => { firstResolve = resolve; });
-    const outdated = actions.loadActivities();
-    actions.retireCanvasBriefing();
-    assert.match(get("today-due-state").textContent,/확인하는 중/);
-    firstResolve(route({ activities:records }));
-    await outdated;
+    const state = () => get("today-due-state").textContent;
+    const windowReturns = () => w.dispatchEvent(new w.Event("focus"));
+    const chooseToday = () => tabs[0].click();
+    const start = now;
+    const deadlines = [1, 2, 3, 4].map(n => row("예정 " + n, new Date(start + n * 10_000).toISOString()));
+    activityReply = () => route({ activities:deadlines });
+    await actions.loadActivities();
+    const readNote = state(), callsAfterRead = calls.length;
+    assert.deepEqual(names(), ["예정 1","예정 2","예정 3"]);
+    assert.equal(timers.size, 1);
+    let [key, scheduled] = timers.entries().next().value;
+    assert.equal(scheduled.delay,10_001);
+    now = start + 15_000;
+    timers.delete(key);
+    scheduled.fn();
+    assert.deepEqual(names(),["예정 2","예정 3","예정 4"], "expiry must also reveal the formerly fourth deadline");
+    now = start + 25_000;
+    chooseToday();
+    assert.deepEqual(names(),["예정 3","예정 4"]);
+    now = start + 35_000;
+    windowReturns();
+    assert.deepEqual(names(),["예정 4"]);
+    now = start + 41_000;
+    doc.dispatchEvent(new w.Event("visibilitychange"));
     assert.deepEqual(names(),[]);
+    assert.match(state(),/예정된 마감이 없습니다/);
+    assert.equal(state().split(" 조회 ")[1], readNote.split(" 조회 ")[1], "clock update is not a new read");
+    assert.equal(calls.length,callsAfterRead, "expiry, return and wake issue no requests");
+
+    // Begin with a populated course-list and Today, then force each uncertain write
+    // result through the public form. A stale GET or an already queued timer must
+    // not repaint the retired binding. Only an explicit, successful reload may recover it.
+    const reload = get("canvas-load");
+    const submitLink = () => get("canvas-courses").querySelector("form")
+      .dispatchEvent(new w.Event("submit", { cancelable:true }));
+    reload.click();
+    await tick();
+    for (const failure of [
+      () => route({ error:"INTERNAL_ERROR" }, 503),
+      () => route({ error:"CONNECTION_CHANGED" }, 409),
+      () => { throw new Error("synthetic lost reply"); },
+    ]) {
+      activityReply = () => route({ activities:records });
+      await actions.loadActivities();
+      assert.ok(names().includes("현지 시각 정렬"));
+      let finishOld;
+      activityReply = () => new Promise(resolve => { finishOld = resolve; });
+      const superseded = actions.loadActivities();
+      const staleTimer = [...timers.values()][0].fn;
+      mutationReply = failure;
+      const beforeMutation = calls.length;
+      submitLink();
+      await tick();
+      assert.deepEqual(calls.slice(beforeMutation), [["/api/canvas/courses/77","PUT"]]);
+      assert.deepEqual(names(),[]);
+      assert.match(state(),/목록을 숨겼습니다.*Canvas 과목 불러오기/);
+      assert.doesNotMatch(state(),/중입니다|예정된 마감이 없습니다/);
+      assert.equal(timers.size,0);
+      chooseToday();
+      windowReturns();
+      staleTimer();
+      finishOld(route({ activities:records }));
+      await superseded;
+      assert.deepEqual(names(),[]);
+      assert.match(state(),/목록을 숨겼습니다/);
+
+      let finishNew;
+      activityReply = () => new Promise(resolve => { finishNew = resolve; });
+      reload.click();
+      await tick();
+      assert.match(state(),/불러오는 중/,"a fresh course reload has actually started a read");
+      const newRecords = [row("현재 기록", "2099-01-15T12:00:00Z")];
+      finishNew(route({ activities:newRecords }));
+      await tick();
+      assert.deepEqual(names(),["현재 기록"]);
+      assert.match(state(),/가까운 마감/);
+      assert.equal(reload.disabled,false);
+    }
+
+    // Explicit profile retirement fences both old replies and reads started
+    // during the setting change. After disconnect, the local DB can still report
+    // USER records but other-profile Canvas history cannot enter Today.
+    let releaseDisconnect, finishProfileRead;
+    disconnectReply = () => new Promise(resolve => { releaseDisconnect = resolve; });
+    activityReply = () => new Promise(resolve => { finishProfileRead = resolve; });
+    const oldProfile = actions.loadActivities();
+    get("canvas-forget").click();
+    assert.deepEqual(names(),[]);
+    assert.match(state(),/목록을 숨겼습니다/);
+    const beforeTransitionRead = calls.length;
+    await actions.loadActivities();
+    assert.equal(calls.length,beforeTransitionRead);
+    windowReturns();
+    assert.deepEqual(names(),[]);
+    connection = { connected:false };
+    activityReply = () => route({ activities:[
+      row("개인 과제", "2099-01-15T12:00:00Z"),
+      row("끊은 연결 기록", "2099-01-15T11:00:00Z",{ origin:"CANVAS", canvas_linked:false, canvas_active:false }),
+    ] });
+    releaseDisconnect(route({ ok:true }));
+    await tick();
+    finishProfileRead(route({ activities:records }));
+    await oldProfile;
+    assert.deepEqual(names(),["개인 과제"]);
+    assert.match(get("canvas-status").textContent,/연결되지 않음/);
     process.stdout.write("Today navigation and local activity states passed\n");
   } finally {
     w.close();

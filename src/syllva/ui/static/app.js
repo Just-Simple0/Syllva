@@ -44,7 +44,9 @@ function bindWorkspaceNavigation() {
     button.addEventListener("click", () => {
       const heading = document.getElementById(button.dataset.jump);
       if (!heading) return;
-      setCurrent(heading.closest(".workspace").getAttribute("aria-labelledby"));
+      const workspace = heading.closest(".workspace").getAttribute("aria-labelledby");
+      if (workspace === "today-heading") renderUpcoming();
+      setCurrent(workspace);
       heading.focus({ preventScroll: true });
       heading.scrollIntoView?.({ block: "start" });
     });
@@ -63,6 +65,8 @@ function bindWorkspaceNavigation() {
   };
   window.addEventListener("scroll", syncLocation, { passive: true });
   window.addEventListener("resize", syncLocation);
+  window.addEventListener("focus", renderUpcoming);
+  document.addEventListener("visibilitychange", renderUpcoming);
 }
 
 function show(text) {
@@ -1328,45 +1332,84 @@ function dueLabel(due) {
   return due ? "마감 " + String(due).slice(0, 16).replace("T", " ") : "마감 없음";
 }
 
+let upcomingSnapshot = null;
+let upcomingTimer = null;
+const UPCOMING_MAX_SLEEP_MS = 60_000;
+
+function updateUpcomingNote(text) {
+  const summary = document.getElementById("today-due-state");
+  if (summary.textContent !== text) summary.textContent = text;
+}
+
+function clearUpcomingTimer() {
+  window.clearTimeout(upcomingTimer);
+  upcomingTimer = null;
+}
+
+function forgetUpcoming(text) {
+  upcomingSnapshot = null;
+  clearUpcomingTimer();
+  clear(document.getElementById("today-due-list"));
+  updateUpcomingNote(text);
+}
+
 // Use the existing local activity response. A sync failure does not establish
 // that Canvas has no assignments; unlinked and inactive history belongs in the full list.
-function renderUpcoming(activities) {
-  const summary = document.getElementById("today-due-state");
-  const list = document.getElementById("today-due-list");
-  clear(list);
+function receiveUpcoming(activities) {
   if (!Array.isArray(activities) || activities.some(a => !a || !["CANVAS", "USER"].includes(a.origin) ||
       !Object.hasOwn(SUBMISSION_LABELS, a.submission_status))) {
-    const unknown = "로컬 과제 기록을 불러오지 못했습니다. 마감 여부를 확인할 수 없습니다.";
-    if (summary.textContent !== unknown) summary.textContent = unknown;
+    forgetUpcoming("로컬 과제 기록을 불러오지 못했습니다. 마감 여부를 확인할 수 없습니다.");
     return;
   }
+  const dated = activities.filter(a => a.submission_status === "NOT_SUBMITTED" && a.due_at !== null &&
+    (a.origin === "USER" || (a.canvas_linked === true && a.canvas_active === true)));
+  const usable = dated.flatMap(a => {
+    const due = typeof a.due_at === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(a.due_at) ? Date.parse(a.due_at) : NaN;
+    return Number.isFinite(due) ? [{ title: a.title, course: a.course_name, due }] : [];
+  });
+  upcomingSnapshot = { readAt: Date.now(), deadlines: usable.sort((a, b) => a.due - b.due),
+    incomplete: dated.length !== usable.length };
+  renderUpcoming();
+}
+
+function renderUpcoming() {
+  clearUpcomingTimer();
+  if (!upcomingSnapshot) return;
+  const { readAt, deadlines, incomplete } = upcomingSnapshot;
   const now = Date.now();
   const formatter = new Intl.DateTimeFormat("ko-KR", {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
   });
-  const dated = activities.filter(a => a.submission_status === "NOT_SUBMITTED" && a.due_at !== null &&
-    (a.origin === "USER" || (a.canvas_linked === true && a.canvas_active === true)));
-  const usable = dated.filter(a => typeof a.due_at === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(a.due_at) &&
-    Number.isFinite(Date.parse(a.due_at)));
-  const upcoming = usable.filter(a => Date.parse(a.due_at) >= now)
-    .sort((a, b) => Date.parse(a.due_at) - Date.parse(b.due_at)).slice(0, 3);
-  const incomplete = dated.length !== usable.length;
+  const first = deadlines.findIndex(entry => entry.due >= now);
+  const upcoming = first < 0 ? [] : deadlines.slice(first, first + 3);
   const message = upcoming.length ? "이 기기에 저장된 미제출 과제 중 가까운 마감입니다." :
     incomplete ? "이 기기의 기록만으로 예정된 마감을 확정할 수 없습니다." :
     "이 기기에 저장된 미제출 과제 중 예정된 마감이 없습니다. 지난 마감과 날짜 없는 과제는 ‘전체 과제’에서 확인하세요.";
-  const note = message + (incomplete ? " 날짜를 읽을 수 없는 과제는 ‘전체 과제’에서 확인하세요." : "") +
-    " 조회 " + formatter.format(now) + " · 기기 시간";
-  if (summary.textContent !== note) summary.textContent = note;
-  for (const a of upcoming) {
-    const item = el("li");
-    const title = el("span", a.title);
-    title.className = "deadline-name";
-    const stamp = el("span", formatter.format(Date.parse(a.due_at)));
-    stamp.className = "deadline-stamp";
-    const course = el("small", a.course_name);
-    course.className = "deadline-course";
-    item.append(title, stamp, course);
-    list.appendChild(item);
+  updateUpcomingNote(message + (incomplete ? " 날짜를 읽을 수 없는 과제는 ‘전체 과제’에서 확인하세요." : "") +
+    " 조회 " + formatter.format(readAt) + " · 기기 시간");
+  const rows = upcoming.map(({ title, due, course }) => [String(title ?? ""), formatter.format(due), String(course ?? "")]);
+  const list = document.getElementById("today-due-list");
+  const unchanged = rows.length === list.children.length &&
+    rows.every((row, index) => row.every((text, col) => list.children[index].children[col].textContent === text));
+  if (!unchanged) {
+    clear(list);
+    for (const [name, due, courseName] of rows) {
+      const item = el("li");
+      const title = el("span", name);
+      title.className = "deadline-name";
+      const stamp = el("span", due);
+      stamp.className = "deadline-stamp";
+      const course = el("small", courseName);
+      course.className = "deadline-course";
+      item.append(title, stamp, course);
+      list.appendChild(item);
+    }
+  }
+  if (deadlines.length && !document.hidden) {
+    // Keep the original read timestamp. A wake, clock change or passed deadline
+    // changes the ordering/filter only; it does not fetch or resync anything.
+    const delay = upcoming.length ? Math.min(UPCOMING_MAX_SLEEP_MS, upcoming[0].due - now + 1) : UPCOMING_MAX_SLEEP_MS;
+    upcomingTimer = window.setTimeout(renderUpcoming, delay);
   }
 }
 
@@ -1595,19 +1638,21 @@ function retireCanvasBriefing() {
   ++canvasReadSequence;
   if (canvasRefresh) canvasRefresh.retired = true;
   clear(document.getElementById("canvas-briefing"));
-  clear(document.getElementById("today-due-list"));
-  document.getElementById("today-due-state").textContent = "로컬 과제 기록을 확인하는 중입니다.";
+  forgetUpcoming("이전 로컬 과제 목록을 숨겼습니다. ‘Canvas 과목 불러오기’를 사용하거나 앱을 다시 열어 확인하세요.");
 }
 
 async function loadActivities({ polling = false, retryStatus = false } = {}) {
+  // Reads started during a profile transition could still belong to the old connection.
+  if (canvasConnectionChanging) return polling ? SUPERSEDED_CANVAS_STATUS : null;
   const sequence = ++canvasReadSequence;
+  if (!upcomingSnapshot) updateUpcomingNote("로컬 과제 기록을 불러오는 중입니다.");
   const [activities, status] = await Promise.all([
     api("GET", "/api/activities").catch(() => null), api("GET", "/api/canvas/status").catch(() => null),
   ]);
   if (sequence !== canvasReadSequence) return polling ? SUPERSEDED_CANVAS_STATUS : null;
   const stored = activities?.ok ? activities.data?.activities : null;
   if (Array.isArray(stored) && stored.every(a => a && typeof a === "object")) renderActivities(stored);
-  renderUpcoming(stored);
+  receiveUpcoming(stored);
   if (!status?.ok || typeof status.data?.running !== "boolean" || !Array.isArray(status.data?.courses)) {
     document.getElementById("canvas-briefing").textContent = "Canvas 확인 상태를 불러오지 못했습니다.";
     if (retryStatus && (!status || status.status >= 500)) return RETRY_CANVAS_STATUS;
@@ -1813,6 +1858,8 @@ function bindCanvas() {
       if (view !== canvasCourseView) return;
       if (result.ok) {
         renderCanvasCourses(result.data.courses || []);
+        // Explicit course reload can recover a retired Today view without retrying any write.
+        if (!upcomingSnapshot) await loadActivities();
       } else {
         show("과목을 불러올 수 없습니다: " + result.data.error);
       }
