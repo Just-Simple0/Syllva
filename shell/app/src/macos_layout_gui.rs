@@ -157,7 +157,8 @@ fn check(window: &WebviewWindow, mode: Smoke) -> Result<&'static str, String> {
         .eval(r#"void (async () => {
           const list = document.getElementById("library-section");
           const result = await api("GET", "/api/library/items");
-          if (result.ok && Array.isArray(result.data.items) && result.data.items.length === 0) {
+          if (result.ok && Array.isArray(result.data.items) && result.data.items.length === 0
+              && Array.isArray(result.data.courses) && result.data.courses.length === 0) {
             list.dataset.layoutQaRead = "ok";
           }
         })().catch(() => {});"#)

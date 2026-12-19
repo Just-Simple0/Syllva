@@ -212,22 +212,29 @@ class LibraryApi:
                                  background=BackgroundTask(handle.close))
 
     async def items(self, request: Request, session: Any) -> Response:
-        rows = await run_in_threadpool(self._items)
-        return JSONResponse({"items": rows})
+        return JSONResponse(await run_in_threadpool(self._catalog))
 
-    def _items(self) -> list[dict[str, Any]]:
-        rows = self.db.reader().fetch_all(
-            "SELECT m.material_id, f.display_name, c.course_key, c.name AS course_name, m.kind, m.processing_status, "
-            "COALESCE(u.verified, 0) AS verified, s.session_id FROM materials m JOIN courses c ON c.id = m.course_id "
-            "JOIN source_files f ON f.id = m.source_file_id LEFT JOIN sessions s ON s.id = m.session_id "
-            "LEFT JOIN material_usage u ON u.material_id = m.id WHERE f.deleted_at IS NULL ORDER BY m.material_id"
-        )
-        return [
-            {"material_id": r["material_id"], "title": r["display_name"], "course_key": r["course_key"],
-             "course_name": r["course_name"], "kind": r["kind"], "processing_status": r["processing_status"],
-             "verified": bool(r["verified"]), "session_id": r["session_id"]}
-            for r in rows
-        ]
+    def _catalog(self) -> dict[str, Any]:
+        # One local snapshot. A course can exist with no materials, or only deleted originals.
+        with self.db.reader() as reader:
+            rows = reader.fetch_all(
+                "WITH visible AS (SELECT m.course_id, m.material_id, f.display_name, m.kind, m.processing_status, "
+                "COALESCE(u.verified, 0) AS verified, s.session_id FROM materials m "
+                "JOIN source_files f ON f.id = m.source_file_id LEFT JOIN sessions s ON s.id = m.session_id "
+                "LEFT JOIN material_usage u ON u.material_id = m.id WHERE f.deleted_at IS NULL) "
+                "SELECT c.course_key, c.name AS course_name, v.* FROM courses c "
+                "LEFT JOIN visible v ON v.course_id = c.id ORDER BY v.material_id, c.course_key"
+            )
+        courses = {r["course_key"]: r["course_name"] for r in rows}
+        return {
+            "courses": [{"course_key": key, "name": courses[key]} for key in sorted(courses)],
+            "items": [
+                {"material_id": r["material_id"], "title": r["display_name"], "course_key": r["course_key"],
+                 "course_name": r["course_name"], "kind": r["kind"], "processing_status": r["processing_status"],
+                 "verified": bool(r["verified"]), "session_id": r["session_id"]}
+                for r in rows if r["material_id"] is not None
+            ],
+        }
 
     async def candidates(self, request: Request, session: Any) -> Response:
         return JSONResponse({"candidates": await run_in_threadpool(self._candidates)})

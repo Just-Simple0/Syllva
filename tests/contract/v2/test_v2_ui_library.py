@@ -47,6 +47,23 @@ def _upload(client: TestClient, name: str, data: bytes, course: str | None = Non
                        headers={"X-Syllva-Filename": quote(name), "Content-Type": "application/octet-stream"})
 
 
+def test_catalog_includes_empty_local_courses_without_canvas(ui, v2_db: Database) -> None:  # type: ignore[no-untyped-def]
+    client, _ = ui
+    v2_db.connection.execute(
+        "INSERT INTO courses(course_key, name, semester, created_at) VALUES ('OLD', '네트워크', '2025-2', ?)", (NOW,)
+    )
+    catalog = client.get("/api/library/items").json()
+    assert catalog == {"items": [], "courses": [
+        {"course_key": "NET", "name": "네트워크"}, {"course_key": "OLD", "name": "네트워크"},
+    ]}
+    candidate = _upload(client, "fixture.txt", b"[00:00] local only\n").json()["candidate_id"]
+    client.post(f"/api/library/{candidate}/classify", json={"course_key": "NET", "kind": "TRANSCRIPT"})
+    [item] = client.get("/api/library/items").json()["items"]
+    assert item["course_key"] == "NET"
+    assert client.delete("/api/library/" + item["material_id"]).status_code == 200
+    assert client.get("/api/library/items").json() == catalog
+
+
 def test_upload_review_confirm_process_and_read(ui) -> None:  # type: ignore[no-untyped-def]
     client, _ = ui
     up = _upload(client, "녹음 정리.txt", b"[00:00] TCP handshake\n[01:00] SYN ACK\n")

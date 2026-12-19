@@ -93,7 +93,7 @@ def main(exe: str) -> int:
             check(status == 200 and "csrf" in body and "syllva_sid=" in cookie, "session exchange")
             sid = {"Cookie": cookie.split(";", 1)[0]}
             status, body, _ = http(port, "GET", "/api/library/items", {**auth, **sid})
-            check(status == 200 and body == {"items": []}, "library listing (migrated empty library)")
+            check(status == 200 and body == {"items": [], "courses": []}, "library listing (migrated empty catalog)")
             send({"t": "ping", "seq": 1})
             check(recv().get("t") == "pong", "ping -> pong")
             send({"t": "shutdown", "grace_ms": 1000})

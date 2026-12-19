@@ -11,9 +11,10 @@ import pytest
 
 
 @pytest.mark.contract
-def test_workspace_navigation_and_local_deadline_states() -> None:
+@pytest.mark.parametrize("scenario", ["today_navigation", "course_workspace"])
+def test_workspace_navigation_and_local_records(scenario: str) -> None:
     root = Path(__file__).resolve().parents[3]
-    harness = root / "tests/ui/today_navigation.cjs"
+    harness = root / "tests/ui" / (scenario + ".cjs")
     node = shutil.which("node")
     if not node or not (harness.parent / "node_modules/jsdom").is_dir():
         if os.environ.get("CI"):
