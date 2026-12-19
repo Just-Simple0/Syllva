@@ -14,6 +14,8 @@ from importlib.util import find_spec
 from pathlib import Path, PureWindowsPath
 
 from syllva.buzz_manifest import mac_model_root, model_directory, validate_model
+from syllva.core.speech_model_provisioning import SpeechModelProvisioner
+from syllva.core.speech_model_setup import FixedModelSetup
 from syllva.stt_local import Engine, LocalWhisper, TranscriptionRefused, check_model_files
 from syllva.stt_mlx import BuzzWhisper, fixed_bundle, gpu_self_check, runtime_supported
 
@@ -76,6 +78,10 @@ class TranscriptionModels:
         self._engine: Engine | None = None
         self._state = "RUNTIME_UNAVAILABLE"
         self._fixed_check_running = False
+        self.setup = FixedModelSetup(
+            SpeechModelProvisioner(mac_model_root(Path.home()), runtime_available=gpu_self_check),
+            lambda: self.snapshot()[1], self.refresh_fixed,
+        ) if self._fixed else None
         if not self._runtime:
             return
         if self._fixed:
@@ -113,24 +119,28 @@ class TranscriptionModels:
             self._fixed_check_running = True
         # Never block app startup or other library functions on the file hash.
         path = model_directory(mac_model_root(Path.home()))
-        threading.Thread(target=self._check_fixed, args=(path,), name="syllva-model-check", daemon=True).start()
+        threading.Thread(target=self._start_fixed_check, args=(path,), name="syllva-model-check", daemon=True).start()
+
+    def _start_fixed_check(self, path: Path) -> None:
+        if self.setup is not None:
+            self.setup.read_hint_once()
+        self._check_fixed(path)
 
     def _check_fixed(self, path: Path) -> None:
         while True:
             with self._lock:
                 attempt = self._attempt
-            try:
-                validate_model(path)
-            except TranscriptionRefused as refusal:
-                state = "FIXED_MODEL_MISSING" if refusal.code == "MODEL_ASSET_MISSING" else "FIXED_MODEL_INVALID"
-                engine = None
+            # A missing asset isn't an invitation to download 1.65 GB onto a
+            # Mac that cannot use it. Check the real packaged GPU offline first.
+            engine = None
+            if not gpu_self_check():
+                state = "RUNTIME_UNAVAILABLE"
             else:
-                # A wheel can have valid dist-info even if its native assets or
-                # GPU are unavailable. Do not offer a nonfunctional engine.
-                if gpu_self_check():
+                try:
+                    validate_model(path)
                     state, engine = "FIXED_MODEL_READY", BuzzWhisper(path, on_assets_changed=self.refresh_fixed)
-                else:
-                    state, engine = "RUNTIME_UNAVAILABLE", None
+                except TranscriptionRefused as refusal:
+                    state = "FIXED_MODEL_MISSING" if refusal.code == "MODEL_ASSET_MISSING" else "FIXED_MODEL_INVALID"
             with self._lock:
                 if attempt != self._attempt:
                     continue  # An install/delete happened mid-check; do not publish a stale result.

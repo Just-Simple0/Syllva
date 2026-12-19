@@ -269,6 +269,8 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     finally:
         worker.stop()
         server.stop()
+        if models.setup is not None:
+            models.setup.close()
         canvas_sync.wait(5)  # a run still going is RUNNING in the DB and becomes INTERRUPTED at the next start
         if not worker.alive and not canvas_sync.running:  # never close the connection under a running statement
             db.close()

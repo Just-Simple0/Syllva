@@ -38,7 +38,7 @@ from syllva.ui.canvas import TOKEN_BODY_LIMIT, TOKEN_PATH, CanvasApi
 from syllva.ui.library import LibraryApi
 from syllva.ui.relay import RelayVerifier
 from syllva.ui.sessions import Session, SessionStore, WrongWindow
-from syllva.ui.transcription import AUDIO_PATH, TranscriptionApi
+from syllva.ui.transcription import AUDIO_PATH, MAX_SETUP_BODY, MODEL_SETUP_PATH, TranscriptionApi
 
 STATIC = Path(__file__).resolve().parent / "static"
 COOKIE = "syllva_sid"
@@ -103,6 +103,8 @@ class Boundary:
         path = scope.get("path", "")
         if path == TOKEN_PATH:
             return TOKEN_BODY_LIMIT  # the Canvas token body (R3 plan §6.1)
+        if path == MODEL_SETUP_PATH:
+            return MAX_SETUP_BODY
         if path == AUDIO_PATH and scope.get("method") == "POST":
             return MAX_AUDIO_BYTES
         return self.upload_limit if UPLOAD_PATH.fullmatch(path) else MAX_BODY

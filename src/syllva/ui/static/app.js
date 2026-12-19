@@ -697,7 +697,7 @@ function bindAudio() {
   const path = "/api/transcription";
   let job = null, max = 0, seconds = 0, busy = false, timer = null, modelRead = 0;
   let modelTimer = null, fixedModel = false;
-  const modelRetry = get("model-retry");
+  const modelRetry = get("model-retry"), modelStatus = get("model-status");
   const modelText = {
     FIXED_MODEL_CHECKING: "한국어 음성 모델 파일을 확인하는 중입니다.",
     FIXED_MODEL_MISSING: "한국어 음성 모델이 아직 설치되지 않았습니다.",
@@ -710,20 +710,118 @@ function bindAudio() {
     ENV_MODEL_INVALID: "환경 변수로 지정된 모델 폴더를 사용할 수 없습니다.",
     RUNTIME_UNAVAILABLE: "전사 구성 요소가 포함된 Core가 필요합니다. 기본 설치에서는 로컬 전사를 지원하지 않습니다.",
   };
+  const setup = get("setup"), info = get("setup-info"), setupStatus = get("setup-status");
+  const bar = get("setup-progress"), install = get("setup-install"), skip = get("setup-skip"), cancel = get("setup-cancel");
+  const activeSetup = new Set(["DEFERRING", "DOWNLOADING", "CANCELLING", "VERIFYING"]);
+  const setupErrors = {
+    INSUFFICIENT_SPACE: "저장 공간이 부족합니다. 여유 공간을 확보한 뒤 다시 받으세요.",
+    UNSAFE_CACHE: "모델 저장 위치를 안전하게 사용할 수 없습니다. 파일을 임의로 지우지 않았습니다.",
+    CACHE_UNAVAILABLE: "모델을 저장할 수 없습니다. 저장 공간과 접근 권한을 확인하세요.",
+    BUSY: "다른 Syllva가 모델을 준비 중입니다. 잠시 뒤 다시 시도하세요.",
+    TRANSPORT_BUSY: "이전 연결을 정리하는 중입니다. 잠시 뒤 다시 시도하세요.",
+    INTEGRITY_FAILED: "받은 파일이 고정된 원본과 일치하지 않아 설치하지 않았습니다.",
+    UNSUPPORTED: "이 기기에서는 이 음성 모델을 사용할 수 없습니다.",
+    RUNTIME_UNAVAILABLE: "이 Mac의 전사 구성 요소를 사용할 수 없어 다운로드하지 않았습니다.",
+  };
+  const setupFeedback = get("setup-feedback");
+  const buttons = [cancel, install, skip];
+  let lastSetup = null, mutatingSetup = false;
+  const updateModelText = (target, message) => {
+    if (target.textContent === message) return false;
+    target.textContent = message;
+    return true;
+  };
+  function drawSetup(value, fromRecovery = false) {
+    const focused = document.activeElement;
+    lastSetup = value || null;
+    if (!value || value.state === "READY") {
+      // Move focus before hiding its parent. Don't interrupt another section,
+      // a recording selection or an existing draft while setup completes.
+      if (setup.contains(focused) || fromRecovery) (form.hidden ? modelStatus : input).focus();
+      setup.hidden = true;
+      return;
+    }
+    setup.hidden = false;
+    const phase = value.state, active = activeSetup.has(phase);
+    const eligible = ["MISSING", "INVALID", "DEFERRED", "FAILED", "CANCELLED"].includes(phase);
+    info.hidden = !eligible || phase === "DEFERRED";
+    install.hidden = !eligible;
+    updateModelText(install, ["FAILED", "CANCELLED"].includes(phase) ? "다운로드 다시 시도" :
+      phase === "INVALID" ? "음성 모델 다시 받기" : "음성 모델 다운로드");
+    cancel.hidden = !["DOWNLOADING", "VERIFYING"].includes(phase);
+    skip.hidden = !eligible || phase === "DEFERRED";
+    for (const button of buttons) button.disabled = mutatingSetup || !state.csrf;
+    if (!state.csrf && (eligible || active)) updateModelText(setupFeedback, "설정하려면 앱을 다시 열어 주세요.");
+    // Keep streaming bytes out of live regions. Received bytes are not
+    // evidence of verified readiness.
+    bar.hidden = !active || phase === "DEFERRING";
+    if (!bar.hidden) {
+      const percent = Math.floor(100 * value.received_bytes / value.total_bytes);
+      const amount = n => (n / 1000000).toLocaleString("ko-KR", { maximumFractionDigits: 1 });
+      const detail = amount(value.received_bytes) + " / " + amount(value.total_bytes) + " MB (" + percent + "%)";
+      if (bar.getAttribute("aria-valuenow") !== String(percent)) bar.setAttribute("aria-valuenow", String(percent));
+      if (updateModelText(bar, detail)) bar.setAttribute("aria-valuetext", detail);
+    }
+    const texts = {
+      CHECKING: "이 Mac에서 모델을 사용할 수 있는지 확인 중입니다.",
+      DOWNLOADING: "음성 모델을 다운로드하는 중입니다.",
+      VERIFYING: "파일을 모두 받았습니다. 설치 전 원본과 대조하는 중입니다.",
+      CANCELLING: "다운로드를 취소하는 중입니다.",
+      CANCELLED: "다운로드를 취소했습니다. 나중에 다시 받을 수 있습니다.",
+      DEFERRED: "음성 모델을 받지 않고 계속합니다. 전사가 필요할 때 여기에서 받으세요.",
+      DEFERRING: "선택을 저장하는 중입니다.",
+      UNAVAILABLE: "이 Mac에서는 고정 모델을 준비할 수 없습니다. 다른 학습 기능은 그대로 사용할 수 있습니다.",
+      FAILED: setupErrors[value.error] || "모델을 받지 못했습니다. 연결을 확인한 뒤 다시 시도하세요.",
+    };
+    const changed = updateModelText(setupStatus, mutatingSetup ? "모델 설정 요청을 확인하는 중입니다." : texts[phase] || "");
+    if (fromRecovery || (buttons.includes(focused) && (focused.hidden || focused.disabled))
+        || (focused === setupStatus && changed)) {
+      // Follow the current action only while the user is still in setup.
+      // After Skip, land on the deferral result, not the download action.
+      const next = phase === "DEFERRED" ? setupStatus : buttons.find(b => !b.hidden && !b.disabled) || setupStatus;
+      if (document.activeElement !== next) next.focus();
+    }
+  }
+  async function setupAction(action) {
+    if (mutatingSetup || !lastSetup) return;
+    const version = lastSetup.version;
+    mutatingSetup = true;
+    updateModelText(setupFeedback, "");
+    drawSetup(lastSetup);
+    ++modelRead; // Invalidate an already-in-flight earlier GET.
+    try {
+      const reply = await api("POST", "/api/speech-model/setup", { action, version });
+      if (reply.status === 401 || reply.status === 403) {
+        updateModelText(setupFeedback, "이 창에서는 설정할 수 없습니다. 앱을 다시 열어 주세요.");
+      } else if (!reply.ok && reply.status < 500) {
+        updateModelText(setupFeedback, "설정 요청이 적용되지 않았습니다. 현재 상태를 확인하세요.");
+      }
+    } catch {
+      // Don't replay an uncertain mutation. Read the process-owned status below.
+    } finally {
+      mutatingSetup = false;
+      await readModel(true, 30, true);
+    }
+  }
+  install.addEventListener("click", () => {
+    void setupAction(["FAILED", "CANCELLED"].includes(lastSetup?.state) ? "retry" : "install");
+  });
+  skip.addEventListener("click", () => { void setupAction("skip"); });
+  cancel.addEventListener("click", () => { void setupAction("cancel"); });
   async function readModel(reportFailure = false, checksLeft = 30, continuing = false) {
     const read = ++modelRead;
     const isCurrent = () => read === modelRead;
     if (modelTimer !== null) clearTimeout(modelTimer);
     modelTimer = null;
-    function pollModel() {
-      if (!checksLeft) {
+    function pollModel(remaining = checksLeft) {
+      if (!remaining) {
         modelRetry.hidden = false;
         return;
       }
       // Model readiness can change asynchronously at startup or after setup.
       // Never reconcile, clear or restart a user's active job from this timer.
       modelTimer = setTimeout(() => {
-        if (isCurrent()) void readModel(true, checksLeft - 1, true);
+        if (isCurrent()) void readModel(true, remaining - 1, true);
       }, 1000);
     }
     try {
@@ -733,11 +831,14 @@ function bindAudio() {
         form.hidden = !config.data.enabled;
         max = config.data.max_bytes;
         seconds = config.data.max_seconds;
-        get("model-status").textContent = modelText[config.data.model_state] || "";
+        updateModelText(modelStatus, modelText[config.data.model_state] || "");
         const state = config.data.model_state || "";
-        fixedModel = state.startsWith("FIXED_MODEL_") || (fixedModel && state === "RUNTIME_UNAVAILABLE");
+        fixedModel = Boolean(config.data.model_setup) || state.startsWith("FIXED_MODEL_") || (fixedModel && state === "RUNTIME_UNAVAILABLE");
+        const fromRecovery = Boolean(config.data.model_setup) && document.activeElement === modelRetry;
+        drawSetup(config.data.model_setup, fromRecovery);
         modelRetry.hidden = true;
-        if (state === "FIXED_MODEL_CHECKING") pollModel();
+        if (activeSetup.has(lastSetup?.state)) pollModel(30); // a healthy download can take many minutes
+        else if (state === "FIXED_MODEL_CHECKING") pollModel();
       }
       return config;
     } catch (error) {
@@ -745,7 +846,14 @@ function bindAudio() {
       // refresh may update only the latest model status, not the active job.
       if (!reportFailure) throw error;
       if (isCurrent()) {
-        get("model-status").textContent = "모델 설정의 현재 상태를 확인하지 못했습니다.";
+        updateModelText(modelStatus, "모델 설정의 현재 상태를 확인하지 못했습니다.");
+        if (lastSetup && !setup.hidden) {
+          const focused = document.activeElement;
+          lastSetup = null; // don't submit commands using an obsolete attempt version
+          updateModelText(setupStatus, "설치 상태를 확인하지 못했습니다. 요청을 반복하지 않고 상태만 다시 확인합니다.");
+          if (buttons.includes(focused)) setupStatus.focus();
+          install.hidden = skip.hidden = cancel.hidden = bar.hidden = true;
+        }
         if (continuing || fixedModel) modelRetry.hidden = false;
         if (continuing) pollModel();
       }
