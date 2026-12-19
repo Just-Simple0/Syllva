@@ -1,0 +1,304 @@
+"""Build a local-only arm64 MLX validation .app/.dmg. No signing credentials or uploads."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+from collections.abc import Iterable
+from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path
+
+from syllva.buzz_manifest import DIRECTORY_NAME, FILES, MODEL_ID, REVISION, WEIGHTS
+from syllva.stt_mlx import BUNDLE_MARKER, PINS
+
+ROOT = Path(__file__).resolve().parents[1]
+PYTHON = (3, 12, 15)
+RUST = "1.100.1"
+TOOLS = {"av": "19.1.0", "pyinstaller": "6.22.3", "pyinstaller-hooks-contrib": "2026.11"}
+WHEEL_TAGS = {
+    "mlx": "cp312-cp312-macosx_26_0_arm64",
+    "mlx-metal": "py3-none-macosx_26_0_arm64",
+}
+APP_NAME = "Syllva.app"
+APP_ID = "app.syllva.desktop.candidate"
+VOLUME = "Syllva Local QA"
+PAYLOAD_LIMIT = 768 * 1024**2
+PROHIBITED_ASSETS = {".safetensors", ".gguf", ".ckpt", ".wav", ".mp3", ".m4a", ".sqlite", ".sqlite3"}
+MACHO_MAGIC = {bytes.fromhex(s) for s in (
+    "cffaedfe", "feedfacf", "cafebabe", "cafebabf", "bebafeca", "bfbafeca", "cefaedfe", "feedface",
+)}
+Version = tuple[int, int, int]
+
+
+class CandidateError(RuntimeError):
+    pass
+
+
+def command(argv: list[str | Path], *, cwd: Path = ROOT,
+            env: dict[str, str] | None = None, capture: bool = False) -> str:
+    result = subprocess.run(argv, cwd=cwd, env=env, check=True, text=True, stdout=subprocess.PIPE if capture else None)
+    return (result.stdout or "").strip()
+
+
+def os_version(value: str) -> Version:
+    if not re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}(?:\.[0-9]{1,3})?", value):
+        raise CandidateError("macOS version must be MAJOR.MINOR or MAJOR.MINOR.PATCH")
+    major, minor, *patch = (int(n) for n in value.split("."))
+    return major, minor, patch[0] if patch else 0
+
+
+def version_text(version: Version) -> str:
+    major, minor, patch = version
+    return f"{major}.{minor}.{patch}" if patch else f"{major}.{minor}"
+
+
+def parse_native_floor(report: str) -> Version:
+    # vtool is invoked for arm64. macOS LC_BUILD_VERSION and the old macOS
+    # LC_VERSION_MIN_MACOSX are the only recognized deployment load commands.
+    groups = re.split(r"(?m)^Load command [0-9]+\s*$", report)
+    targets: list[Version] = []
+    for group in groups:
+        if re.search(r"(?m)^\s*cmd LC_BUILD_VERSION\s*$", group):
+            if not re.search(r"(?m)^\s*platform (?:MACOS|1)\s*$", group):
+                raise CandidateError("native binary is not an arm64 macOS executable")
+            line = re.search(r"(?m)^\s*minos (\S+)[ \t]*$", group)
+        elif re.search(r"(?m)^\s*cmd LC_VERSION_MIN_MACOSX\s*$", group):
+            line = re.search(r"(?m)^\s*version (\S+)[ \t]*$", group)
+        else:
+            continue
+        if not line:
+            raise CandidateError("native macOS minimum version could not be read")
+        targets.append(os_version(line[1]))
+    if not targets:
+        raise CandidateError("native macOS minimum version could not be read")
+    return max(targets)
+
+
+def declared_floor(minima: Iterable[Version], declared: str | None, host: str) -> Version:
+    actual = max(minima, default=(0, 0, 0))
+    if actual < (15, 0, 0):
+        raise CandidateError("fixed runtime did not report a supported deployment floor")
+    desired = os_version(declared) if declared is not None else actual
+    if desired < actual:
+        raise CandidateError(f"requested minimum is below the packaged floor ({version_text(actual)})")
+    if os_version(host) < desired:
+        raise CandidateError("this Mac cannot verify the requested minimum macOS version")
+    return desired
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def validate_profile() -> dict[str, str]:
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        raise CandidateError("this candidate must be built natively on Apple Silicon")
+    if sys.implementation.name != "cpython" or sys.version_info[:3] != PYTHON:
+        raise CandidateError("use the tested arm64 CPython 3.12.15 environment")
+    pinfile = ROOT / "packaging/macos-fixed-candidate-constraints.txt"
+    recorded = dict(line.split("==", 1) for line in pinfile.read_text(encoding="utf-8").splitlines()
+                    if line and not line.startswith("#"))
+    if recorded != TOOLS:
+        raise CandidateError("candidate tool pins and constraints differ")
+    versions = {**PINS, **TOOLS}
+    try:
+        for name, version in versions.items():
+            dist = distribution(name)
+            if dist.version != version:
+                raise CandidateError(f"candidate build requires {name}=={version}")
+            if name in WHEEL_TAGS and f"Tag: {WHEEL_TAGS[name]}" not in (dist.read_text("WHEEL") or "").splitlines():
+                raise CandidateError(f"use the tested macOS 26.0 arm64 wheel for {name}")
+    except PackageNotFoundError as exc:
+        raise CandidateError("install the documented candidate build dependencies") from exc
+    rust = command(["rustc", "--version"], capture=True)
+    if rust.split()[1:2] != [RUST]:
+        raise CandidateError(f"use the tested Rust {RUST} toolchain")
+    return {
+        **versions,
+        "python": platform.python_version(),
+        "rustc": rust,
+        "macos_sdk": command(["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-version"], capture=True),
+    }
+
+
+def inventory(app: Path, vtool: Path) -> tuple[list[dict[str, str | int]], list[Version]]:
+    native_roots = {"Contents/MacOS/syllva-shell", "Contents/MacOS/syllva-core/syllva-core"}
+    items: list[dict[str, str | int]] = []
+    minima: list[Version] = []
+    size = 0
+    for path in sorted(app.rglob("*")):
+        relative = path.relative_to(app).as_posix()
+        info = path.lstat()
+        if path.name in {DIRECTORY_NAME, WEIGHTS} or path.suffix.lower() in PROHIBITED_ASSETS:
+            raise CandidateError("candidate must not contain model weights, recordings, or library files")
+        if stat.S_ISLNK(info.st_mode):
+            target = os.readlink(path)
+            try:
+                contained = not Path(target).is_absolute() and path.resolve(strict=True).is_relative_to(app)
+            except (OSError, RuntimeError):
+                contained = False
+            if not contained or relative in native_roots:
+                raise CandidateError("candidate contains a broken or escaping symlink")
+            items.append({"path": relative, "symlink": target})
+        elif stat.S_ISDIR(info.st_mode):
+            continue
+        elif stat.S_ISREG(info.st_mode):
+            size += info.st_size
+            if size > PAYLOAD_LIMIT:
+                raise CandidateError("candidate payload exceeds its model-free size limit")
+            item: dict[str, str | int] = {"path": relative, "bytes": info.st_size, "sha256": digest(path)}
+            with path.open("rb") as f:
+                native = f.read(4) in MACHO_MAGIC
+            if native:
+                floor = parse_native_floor(command([vtool, "-arch", "arm64", "-show-build", path], capture=True))
+                minima.append(floor)
+                item["minimum_macos"] = version_text(floor)
+                if relative in native_roots and info.st_mode & 0o111:
+                    native_roots.remove(relative)
+            items.append(item)
+        else:
+            raise CandidateError("candidate contains a non-file object")
+    if native_roots:
+        raise CandidateError("candidate Shell or Core is missing or not an executable arm64 binary")
+    return items, minima
+
+
+def write_plist(app: Path, version: str, source: str, minimum: Version) -> None:
+    plist = {
+        "CFBundleDevelopmentRegion": "ko",
+        "CFBundleDisplayName": "Syllva (로컬 검증용)",
+        "CFBundleExecutable": "syllva-shell",
+        "CFBundleIdentifier": APP_ID,
+        "CFBundleName": "Syllva Local QA",
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "LSMinimumSystemVersion": version_text(minimum),
+        "SyllvaLocalUnsignedCandidate": True,
+        "SyllvaSourceRevision": source,
+    }
+    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(plist))
+
+
+def build_inputs(scratch: Path, *, cargo_home: Path | None) -> tuple[Path, Path]:
+    home, temporary = scratch / "home", scratch / "tmp"
+    for directory in (home, temporary):
+        directory.mkdir(mode=0o700)
+    env = {
+        "PATH": os.environ["PATH"], "LANG": "en_US.UTF-8", "HOME": str(home), "TMPDIR": str(temporary),
+        "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "PIP_NO_INDEX": "1",
+        "PYTHONPATH": str(ROOT / "src"), "PYINSTALLER_CONFIG_DIR": str(scratch / "pyinstaller"),
+        "CARGO_TARGET_DIR": str(scratch / "rust"), "CARGO_NET_OFFLINE": "true",
+    }
+    if cargo_home is not None:
+        env["CARGO_HOME"] = str(cargo_home)
+    if rustup_home := os.environ.get("RUSTUP_HOME"):
+        env["RUSTUP_HOME"] = rustup_home
+    command([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--distpath", scratch / "dist",
+             "--workpath", scratch / "pybuild", "syllva-core.spec", "--", "--with-mlx-transcription"],
+            cwd=ROOT / "packaging", env=env)
+    command(["cargo", "build", "--release", "--locked", "--offline", "-p", "syllva-shell",
+             "--features", "bundle-smoke"], cwd=ROOT / "shell", env=env)
+    return scratch / "rust/release/syllva-shell", scratch / "dist/syllva-core"
+
+
+def source_commit() -> str:
+    if command(["git", "status", "--porcelain", "--untracked-files=no"], capture=True):
+        raise CandidateError("build from a clean, committed source revision")
+    return command(["git", "rev-parse", "--verify", "HEAD"], capture=True)
+
+
+def new_output_path(output: Path) -> Path:
+    output = output.absolute()
+    output = output.parent.resolve(strict=True) / output.name
+    if output.exists() or output.is_symlink():
+        raise CandidateError("output must be a new directory; nothing will be overwritten")
+    return output
+
+
+def build(output: Path, declared: str | None, cargo_home: Path | None) -> tuple[str, Version]:
+    output = new_output_path(output)
+    if declared is not None:
+        os_version(declared)
+    versions = validate_profile()
+    source = source_commit()
+    with (ROOT / "pyproject.toml").open("rb") as stream:
+        version = tomllib.load(stream)["project"]["version"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise CandidateError("candidate bundle requires the numeric repository version")
+    if cargo_home is not None:
+        cargo_home = cargo_home.resolve(strict=True)
+        if not cargo_home.is_dir():
+            raise CandidateError("Cargo cache must be an existing directory")
+    vtool = Path(command(["/usr/bin/xcrun", "--find", "vtool"], capture=True))
+    name = f"Syllva-{version}-arm64-LOCAL-QA-UNSIGNED"
+    with tempfile.TemporaryDirectory(prefix=".syllva-candidate-", dir=output.parent) as tmp:
+        scratch = Path(tmp).resolve()
+        shell, core = build_inputs(scratch, cargo_home=cargo_home)
+        stage = scratch / "image"
+        app = stage / APP_NAME
+        macos = app / "Contents/MacOS"
+        macos.mkdir(parents=True)
+        shutil.copy2(shell, macos / "syllva-shell")
+        shutil.copytree(core, macos / "syllva-core", symlinks=True)
+        marker = macos / "syllva-core/_internal" / BUNDLE_MARKER
+        if marker.is_symlink() or not marker.is_file():
+            raise CandidateError("Core is not the fixed-model variant")
+        files, minima = inventory(app, vtool)
+        minimum = declared_floor([os_version("26.0"), *minima], declared, platform.mac_ver()[0])
+        write_plist(app, version, source, minimum)
+        plist_path = app / "Contents/Info.plist"
+        files.insert(0, {"path": "Contents/Info.plist", "sha256": digest(plist_path), "bytes": plist_path.stat().st_size})
+        image = scratch / f"{name}.dmg"
+        command(["/usr/bin/hdiutil", "create", "-fs", "HFS+", "-format", "UDZO", "-volname", VOLUME,
+                 "-srcfolder", stage, image])
+        command(["/usr/bin/hdiutil", "verify", image])
+        image_hash = digest(image)
+        provenance = {
+            "distribution": "local-qa-unsigned-not-for-distribution",
+            "source_commit": source, "version": version, "architecture": "arm64",
+            "build_macos": platform.mac_ver()[0], "minimum_macos": version_text(minimum),
+            "measured_macho_floor": version_text(max(minima)), "toolchain": versions,
+            "runtime_wheel_tags": WHEEL_TAGS, "app_files": files,
+            "model": {"id": MODEL_ID, "revision": REVISION, "download_bytes": sum(size for _, size, _ in FILES),
+                      "weights_embedded": False},
+            "dmg": {"filename": image.name, "bytes": image.stat().st_size, "sha256": image_hash},
+        }
+        if source_commit() != source:
+            raise CandidateError("the committed source changed during the build")
+        # Reserve only a fresh directory after verifying all outputs; never update an install.
+        output.mkdir(mode=0o700, exist_ok=False)
+        app.rename(output / APP_NAME)
+        image.rename(output / image.name)
+        (output / "candidate.json").write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        (output / "SHA256SUMS").write_text(f"{image_hash}  {image.name}\n", encoding="ascii")
+    return name, minimum
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True, help="an absent local output directory")
+    parser.add_argument("--minimum-macos", help="optional minimum; not lower than the actual embedded code")
+    parser.add_argument("--cargo-home", type=Path, help="existing pre-fetched Cargo cache; no online build")
+    args = parser.parse_args()
+    try:
+        name, floor = build(args.output, args.minimum_macos, args.cargo_home)
+    except (CandidateError, OSError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"local candidate not built: {exc}\n")
+    print(f"{name}.dmg: built local-only candidate for arm64 macOS {version_text(floor)} or later; not a signed release")
+
+
+if __name__ == "__main__":
+    main()
