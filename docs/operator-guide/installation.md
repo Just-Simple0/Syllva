@@ -125,3 +125,8 @@ choose **음성 모델 다운로드**. A disabled or unsupported runtime leaves 
 This describes the fixed runtime variant, not every Syllva binary. The default cross-platform
 CI Core and the older CTranslate2 smoke build are not the Apple Silicon fixed-model release
 candidate. See the [release acceptance checklist](https://github.com/Just-Simple0/Syllva/issues/120).
+
+If storage cleanup is interrupted, the app keeps showing **남은 모델 파일 정리…**, including
+after restarting. Confirm this action to re-verify and remove only remaining model bytes;
+it does not download anything. Files that no longer match are preserved, not deleted to
+force success. Do not remove your library or unrelated models to recover disk space.

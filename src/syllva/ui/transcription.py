@@ -274,11 +274,11 @@ class TranscriptionApi:
                 raw = await request.body()
                 try:
                     data = json.loads(raw)
-                    remove = isinstance(data, dict) and data.get("action") == "remove"
+                    remove = isinstance(data, dict) and data.get("action") in ("remove", "cleanup")
                     keys = {"action", "version", "confirmed"} if remove else {"action", "version"}
                     if (len(raw) > MAX_SETUP_BODY or not isinstance(data, dict) or set(data) != keys
                             or (remove and data.get("confirmed") is not True)
-                            or not isinstance(data["action"], str) or data["action"] not in {"install", "retry", "skip", "cancel", "remove"}
+                            or not isinstance(data["action"], str) or data["action"] not in {"install", "retry", "skip", "cancel", "remove", "cleanup"}
                             or type(data["version"]) is not int or not 0 <= data["version"] <= 2**53 - 1):
                         return _error(400, "BAD_REQUEST")
                 except (ValueError, RecursionError):

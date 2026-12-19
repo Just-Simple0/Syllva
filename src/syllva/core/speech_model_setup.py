@@ -22,7 +22,7 @@ class SetupView(TypedDict):
 
 
 _KNOWN_ERRORS = frozenset({
-    "BUSY", "CACHE_UNAVAILABLE", "DOWNLOAD_FAILED", "INSUFFICIENT_SPACE",
+    "BUSY", "CACHE_UNAVAILABLE", "CLEANUP_CHANGED", "CLEANUP_PENDING", "DOWNLOAD_FAILED", "INSUFFICIENT_SPACE",
     "INTEGRITY_FAILED", "RUNTIME_UNAVAILABLE", "TRANSPORT_BUSY", "UNSAFE_CACHE", "UNSUPPORTED",
 })
 
@@ -46,6 +46,7 @@ class FixedModelSetup:
         self._stop = threading.Event()
         self._closed = False
         self._deferred = False
+        self._cleanup_pending = False
         self._hint_loaded = False
 
     def read_hint_once(self) -> None:
@@ -54,9 +55,10 @@ class FixedModelSetup:
             if self._hint_loaded:
                 return
         deferred = self._service.is_deferred()
+        cleanup = self._service.has_cleanup()
         with self._lock:
             if not self._hint_loaded:
-                self._hint_loaded, self._deferred = True, deferred
+                self._hint_loaded, self._deferred, self._cleanup_pending = True, deferred, cleanup
 
     def _state(self, model: str) -> str:
         if self._phase == "REMOVE_FAILED" and model == "FIXED_MODEL_READY":
@@ -65,6 +67,8 @@ class FixedModelSetup:
             if self._phase == "DOWNLOADING" and self._received == self._total:
                 return "VERIFYING"
             return self._phase
+        if self._cleanup_pending:
+            return "CLEANUP_REQUIRED"
         if model == "FIXED_MODEL_CHECKING":
             return "CHECKING"
         if model == "FIXED_MODEL_READY":
@@ -85,7 +89,7 @@ class FixedModelSetup:
             engine, model = model_snapshot()
             state = self._state(model)
             return engine, model, {"state": state, "version": self._version, "received_bytes": self._received,
-                                   "total_bytes": self._total, "error": self._error if state in {"FAILED", "REMOVE_FAILED"} else None}
+                                   "total_bytes": self._total, "error": self._error if state in {"FAILED", "REMOVE_FAILED", "CLEANUP_REQUIRED"} else None}
 
     def acquire_use(self) -> ExitStack:
         """Admission and removal use the same lock order; no gap before upload."""
@@ -121,10 +125,11 @@ class FixedModelSetup:
             allowed = (action == "skip" and state in {"MISSING", "INVALID", "FAILED", "CANCELLED"}
                        or action == "install" and state in {"MISSING", "INVALID", "DEFERRED"}
                        or action == "retry" and state in {"FAILED", "CANCELLED"}
+                       or action == "cleanup" and state == "CLEANUP_REQUIRED"
                        or action == "remove" and model == "FIXED_MODEL_READY" and state in {"READY", "REMOVE_FAILED"})
             if self._thread is not None or not allowed:
                 raise ProvisionError("SETUP_CHANGED")
-            self._phase = {"skip": "DEFERRING", "remove": "REMOVING"}.get(action, "DOWNLOADING")
+            self._phase = {"skip": "DEFERRING", "remove": "REMOVING", "cleanup": "REMOVING"}.get(action, "DOWNLOADING")
             self._received, self._error = 0, None
             self._version += 1
             self._stop = threading.Event()
@@ -147,9 +152,12 @@ class FixedModelSetup:
         try:
             if action == "skip":
                 self._service.defer()
-            elif action == "remove":
+            elif action in {"remove", "cleanup"}:
                 try:
-                    self._service.remove()
+                    if action == "remove":
+                        self._service.remove()
+                    else:
+                        self._service.retry_cleanup()
                 finally:
                     # Never leave an old READY snapshot after another Core
                     # removed or someone changed the cache.
@@ -164,14 +172,21 @@ class FixedModelSetup:
         except Exception:  # noqa: BLE001 - native/OS messages may expose paths / endpoints
             error = "CACHE_UNAVAILABLE"
         finally:
+            # A storage failure can interrupt a rollback too. Inspect only the
+            # known retired slot off-thread, never report completion if it remains.
+            retained = action in {"remove", "cleanup"} and error is not None and self._service.has_cleanup()
             with self._lock:
                 self._thread = None
                 self._version += 1
                 self._phase = "CANCELLED" if error == "CANCELLED" else "FAILED" if error else "IDLE"
                 self._error = error
-                if action == "remove" and error:
+                if retained or error in {"CLEANUP_CHANGED", "CLEANUP_PENDING"} or (action == "cleanup" and error):
+                    self._cleanup_pending = True
+                elif action in {"remove", "cleanup"} and not error:
+                    self._cleanup_pending = False
+                if action == "remove" and error and not self._cleanup_pending:
                     self._phase = "REMOVE_FAILED"
-                if action in {"skip", "remove"} and not error:
+                if action in {"skip", "remove", "cleanup"} and not error:
                     self._hint_loaded = self._deferred = True
 
     def close(self) -> None:

@@ -39,14 +39,14 @@ w.fetch = async (url, init) => {
     assert.equal(init.method, "POST");
     assert.equal(init.headers["X-Syllva-CSRF"], "test");
     const body = JSON.parse(init.body);
-    assert.deepEqual(Object.keys(body).sort(), body.action === "remove" ? ["action", "confirmed", "version"] : ["action", "version"]);
-    if (body.action === "remove") assert.equal(body.confirmed, true);
+    assert.deepEqual(Object.keys(body).sort(), ["remove","cleanup"].includes(body.action) ? ["action", "confirmed", "version"] : ["action", "version"]);
+    if (["remove","cleanup"].includes(body.action)) assert.equal(body.confirmed, true);
     assert.equal(body.version, version);
     actions.push(body.action);
     const pending = holdAction;
     holdAction = null;
     if (pending) await pending;
-    showPhase({install:"DOWNLOADING",skip:"DEFERRING",cancel:"CANCELLING",retry:"DOWNLOADING",remove:"REMOVING"}[body.action]);
+    showPhase({install:"DOWNLOADING",skip:"DEFERRING",cancel:"CANCELLING",retry:"DOWNLOADING",remove:"REMOVING",cleanup:"REMOVING"}[body.action]);
     if (loseReply) { loseReply = false; throw new Error("reply dropped, mutation accepted"); }
     return response({ok:true}, 202);
   }
@@ -209,11 +209,17 @@ const modelChanged = () => w.dispatchEvent(new w.Event("syllva-transcription-mod
     resumeRemove(); await tick();
     assert.ok(node("setup-remove").hidden && node("setup-progress").hidden);
     focusAt("setup-status");
+    showPhase("CLEANUP_REQUIRED"); error = "CLEANUP_PENDING"; await poll();
+    assert.equal(node("setup-remove").textContent, "남은 모델 파일 정리…");
+    assert.ok(node("setup-install").hidden);
+    await click("setup-remove"); focusAt("setup-keep");
+    assert.match(node("setup-warning").textContent, /다운로드하지 않습니다/);
+    await click("setup-confirm");
     showPhase("DEFERRED"); received=0; await poll();
     assert.ok(!node("setup-install").hidden && node("setup-confirmation").hidden);
     focusAt("setup-status");
     live.disconnect();
-    assert.deepEqual(actions, ["skip","install","cancel","retry","retry","remove"]);
+    assert.deepEqual(actions, ["skip","install","cancel","retry","retry","remove","cleanup"]);
     assert.equal(node("preview").textContent, "기존 초안");
     assert.equal(seen.filter(([url]) => url === "/api/transcription/existing").length, jobQueries);
     assert.ok(!seen.some(([url, method]) => method === "POST" && !["/api/session","/api/speech-model/setup"].includes(url)));

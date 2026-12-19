@@ -553,4 +553,59 @@ def test_file_swapped_after_hash_is_restored_not_unlinked(lab, monkeypatch):
     assert remove(client).status_code == 202
     wait(client, "INVALID")
     assert target.read_bytes() == b"unrelated file with a known name"
-    assert not (lab.rig.model.parent / provision._OLD).exists()
+    assert not (lab.rig.model.parent / provision._REMOVING).exists()
+
+
+def cleanup(client):
+    return client.post(MODEL_SETUP_PATH, json={
+        "action": "cleanup", "version": state(client)["version"], "confirmed": True,
+    })
+
+
+def test_interrupted_cleanup_survives_restart_and_retries_only_verified_remaining_bytes(lab, monkeypatch):
+    client = ready_client(lab)
+    slot = lab.rig.model.parent / provision._REMOVING
+    original = os.unlink
+    def fail_large_file(path, *args, **kwargs):
+        if path == "model.safetensors" and kwargs.get("dir_fd") is not None:
+            raise OSError("simulated storage failure")
+        return original(path, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(provision.os, "unlink", fail_large_file)
+        assert remove(client).status_code == 202
+        assert wait(client, "CLEANUP_REQUIRED")["error"] == "CLEANUP_PENDING"
+        assert not client.get(AUDIO_PATH).json()["enabled"] and not lab.rig.model.exists()
+        assert [p.name for p in slot.iterdir()] == ["model.safetensors"]
+        assert client.get("/api/library/items").status_code == 200
+    other = lab.boot().client
+    wait(other, "CLEANUP_REQUIRED")
+    assert act(other, "cleanup").status_code == 400  # no cleanup without a fresh confirmation
+    assert act(other, "install").status_code == 409
+    with pytest.raises(provision.ProvisionError, match="CLEANUP_PENDING"):
+        lab.rig.service.install()  # a stale second installer must not start the network either
+    assert cleanup(other).status_code == 202
+    wait(other, "DEFERRED")
+    assert not slot.exists() and not lab.rig.model.exists() and lab.rig.fetches == list(PAYLOADS)
+
+
+def test_changed_retired_file_is_preserved_and_never_mislabeled_as_completed(lab, monkeypatch):
+    client = ready_client(lab)
+    slot = lab.rig.model.parent / provision._REMOVING
+    remaining = slot / "model.safetensors"
+    original = os.unlink
+    def fixture_change(path, *args, **kwargs):
+        result = original(path, *args, **kwargs)
+        if path == "config.json" and kwargs.get("dir_fd") is not None:
+            remaining.write_bytes(b"updated local fixture")
+        return result
+    with monkeypatch.context() as patch:
+        patch.setattr(provision.os, "unlink", fixture_change)
+        assert remove(client).status_code == 202
+        assert wait(client, "CLEANUP_REQUIRED")["error"] == "CLEANUP_CHANGED"
+    assert remaining.read_bytes() == b"updated local fixture"
+    other = lab.boot().client
+    wait(other, "CLEANUP_REQUIRED")
+    assert cleanup(other).status_code == 202
+    assert wait(other, "CLEANUP_REQUIRED")["error"] == "CLEANUP_CHANGED"
+    assert remaining.read_bytes() == b"updated local fixture" and lab.rig.fetches == list(PAYLOADS)
+    assert not lab.rig.model.exists() and other.get("/api/library/items").status_code == 200

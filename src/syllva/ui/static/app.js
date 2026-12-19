@@ -702,7 +702,7 @@ function bindAudio() {
     FIXED_MODEL_CHECKING: "한국어 음성 모델 파일을 확인하는 중입니다.",
     FIXED_MODEL_MISSING: "한국어 음성 모델이 아직 설치되지 않았습니다.",
     FIXED_MODEL_INVALID: "한국어 음성 모델 파일을 확인할 수 없습니다.",
-    FIXED_MODEL_READY: "BuzzASR 한국어 음성 모델이 설치되어 있습니다. 녹음은 이 기기 안에서만 전사합니다.",
+    FIXED_MODEL_READY: "BuzzASR 한국어 음성 모델이 설치되어 있습니다. 녹음은 이 기기에서만 오프라인 전사합니다.",
     MODEL_NOT_SET: "앱 메뉴 전사 → 로컬 모델 폴더 선택에서 준비한 CTranslate2 모델을 선택하세요.",
     SAVED_MODEL: "로컬 모델 폴더가 설정됐습니다. 전사 메뉴에서 변경하거나 해제할 수 있습니다.",
     SAVED_MODEL_INVALID: "저장한 모델 폴더를 사용할 수 없습니다. 전사 메뉴에서 다시 선택하세요.",
@@ -713,13 +713,16 @@ function bindAudio() {
   const setup = get("setup"), info = get("setup-info"), setupStatus = get("setup-status");
   const bar = get("setup-progress"), install = get("setup-install"), skip = get("setup-skip"), cancel = get("setup-cancel");
   const heading = get("setup-heading"), remove = get("setup-remove"), confirmation = get("setup-confirmation");
-  const keepModel = get("setup-keep"), confirmRemove = get("setup-confirm");
+  const keepModel = get("setup-keep"), confirmRemove = get("setup-confirm"), warning = get("setup-warning");
+  const removalWarning = warning.textContent;
   const activeSetup = new Set(["DEFERRING", "DOWNLOADING", "CANCELLING", "VERIFYING", "REMOVING"]);
   const setupErrors = {
     INSUFFICIENT_SPACE: "저장 공간이 부족합니다. 여유 공간을 확보한 뒤 다시 받으세요.",
     UNSAFE_CACHE: "모델 저장 위치를 안전하게 사용할 수 없습니다. 파일을 임의로 지우지 않았습니다.",
     CACHE_UNAVAILABLE: "모델을 저장할 수 없습니다. 저장 공간과 접근 권한을 확인하세요.",
     BUSY: "전사 또는 모델 작업이 진행 중입니다. 끝난 뒤 다시 시도하세요.",
+    CLEANUP_CHANGED: "예상과 다른 파일이 있어 그대로 보존했습니다. 저장 공간 정리가 완료되지 않았습니다.",
+    CLEANUP_PENDING: "모델 파일 일부가 기기에 남아 있습니다. 다운로드 없이 남은 파일 정리를 다시 시도할 수 있습니다.",
     TRANSPORT_BUSY: "이전 연결을 정리하는 중입니다. 잠시 뒤 다시 시도하세요.",
     INTEGRITY_FAILED: "받은 파일이 고정된 원본과 일치하지 않아 설치하지 않았습니다.",
     UNSUPPORTED: "이 기기에서는 이 음성 모델을 사용할 수 없습니다.",
@@ -735,7 +738,7 @@ function bindAudio() {
   };
   function drawSetup(value, fromRecovery = false) {
     const focused = document.activeElement, previous = lastSetup?.state;
-    if (!value || value.version !== confirmingVersion || !["READY", "REMOVE_FAILED"].includes(value.state)) confirmingVersion = null;
+    if (!value || value.version !== confirmingVersion || !["READY", "REMOVE_FAILED", "CLEANUP_REQUIRED"].includes(value.state)) confirmingVersion = null;
     lastSetup = value || null;
     if (!value) {
       // Move focus before hiding its parent. Don't interrupt another section,
@@ -753,7 +756,14 @@ function bindAudio() {
       phase === "INVALID" ? "음성 모델 다시 받기" : "음성 모델 다운로드");
     cancel.hidden = !["DOWNLOADING", "VERIFYING"].includes(phase);
     skip.hidden = !eligible || phase === "DEFERRED";
-    remove.hidden = !["READY", "REMOVE_FAILED"].includes(phase);
+    const cleanup = phase === "CLEANUP_REQUIRED";
+    remove.hidden = !["READY", "REMOVE_FAILED", "CLEANUP_REQUIRED"].includes(phase);
+    updateModelText(remove, cleanup ? "남은 모델 파일 정리…" : "모델 삭제…");
+    updateModelText(keepModel, cleanup ? "지금은 정리하지 않기" : "모델 유지");
+    updateModelText(confirmRemove, cleanup ? "남은 모델 파일 정리" : "이 기기의 모델 삭제");
+    updateModelText(warning, cleanup ?
+      "이전에 삭제를 요청한 모델의 남은 파일만 다시 검증해 정리합니다. 다른 파일은 지우지 않으며 다운로드하지 않습니다." :
+      removalWarning);
     confirmation.hidden = confirmingVersion === null;
     const expanded = String(!confirmation.hidden);
     if (remove.getAttribute("aria-expanded") !== expanded) remove.setAttribute("aria-expanded", expanded);
@@ -770,7 +780,8 @@ function bindAudio() {
       if (updateModelText(bar, detail)) bar.setAttribute("aria-valuetext", detail);
     }
     const texts = {
-      REMOVING: "다른 작업이 사용 중인지 확인한 뒤 설치된 모델만 삭제합니다.",
+      REMOVING: "다른 작업이 사용 중인지 확인한 뒤 검증된 모델 파일만 정리합니다.",
+      CLEANUP_REQUIRED: setupErrors[value.error] || "이전에 요청한 모델 삭제가 끝나지 않았습니다. 남은 파일만 다시 확인해 정리할 수 있습니다.",
       REMOVE_FAILED: setupErrors[value.error] || "모델을 삭제하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요.",
       CHECKING: "이 Mac에서 모델을 사용할 수 있는지 확인 중입니다.",
       DOWNLOADING: "음성 모델을 다운로드하는 중입니다.",
@@ -799,14 +810,15 @@ function bindAudio() {
   async function setupAction(action) {
     if (mutatingSetup || !lastSetup) return;
     const version = lastSetup.version;
-    if (action === "remove" && (confirmingVersion !== version || confirmation.hidden)) return;
+    const destructive = action === "remove" || action === "cleanup";
+    if (destructive && (confirmingVersion !== version || confirmation.hidden)) return;
     confirmingVersion = null;
     mutatingSetup = true;
     updateModelText(setupFeedback, "");
     drawSetup(lastSetup);
     ++modelRead; // Invalidate an already-in-flight earlier GET.
     try {
-      const body = action === "remove" ? {action, version, confirmed: true} : {action, version};
+      const body = destructive ? {action, version, confirmed: true} : {action, version};
       const reply = await api("POST", "/api/speech-model/setup", body);
       if (reply.status === 401 || reply.status === 403) {
         updateModelText(setupFeedback, "이 창에서는 설정할 수 없습니다. 앱을 다시 열어 주세요.");
@@ -836,7 +848,7 @@ function bindAudio() {
     drawSetup(lastSetup);
     remove.focus();
   });
-  confirmRemove.addEventListener("click", () => { void setupAction("remove"); });
+  confirmRemove.addEventListener("click", () => { void setupAction(lastSetup?.state === "CLEANUP_REQUIRED" ? "cleanup" : "remove"); });
   window.addEventListener("syllva-open-speech-settings", async () => {
     const previous = document.activeElement;
     if (!setup.hidden) heading.focus();
