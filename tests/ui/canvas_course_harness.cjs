@@ -13,6 +13,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
 const route = (data, status = 200) => ({ ok: status < 400, status, json: async () => structuredClone(data) });
 const selected = { canvas_course_id: "1234", name: "Synthetic <b>course</b>", code: "TEST",
                    term_name: "Fall", linked_course_key: null, create_basis: "a".repeat(64) };
+let discovered = [selected, { ...selected, canvas_course_id: "5678", name: "Other", create_basis: "b".repeat(64) }];
 const calls = [];
 const delayed = [];
 const delayedLists = [];
@@ -45,9 +46,7 @@ w.fetch = async (url, init) => {
       delayNextList = false;
       return new Promise(resolve => delayedLists.push(resolve));
     }
-    return route({ courses: [selected, {
-      ...selected, canvas_course_id: "5678", name: "Other", create_basis: "b".repeat(64),
-    }] });
+    return route({ courses: discovered });
   }
   if ((init.method === "POST" || init.method === "PUT") && url.startsWith("/api/canvas/courses/")) {
     return new Promise(resolve => delayed.push(resolve));
@@ -58,9 +57,9 @@ w.fetch = async (url, init) => {
   }
   if (url === "/api/canvas/status") return readStatus();
   if (url === "/api/activities") return route({ activities: [{
-    activity_id: "NET-A01", course_name: "Other", title: "Synthetic assignment", submission_status: "SUBMITTED",
+    activity_id: "NET-A01", course_key: "NET", course_name: "Other", title: "Synthetic assignment",
+    submission_status: "SUBMITTED", origin: "USER", due_at: null,
   }] });
-  if (url === "/api/gate/begin") return route({ nonce_id: "synthetic-submission" });
   if (url === "/api/library/items") return route({ items: [] });
   if (url === "/api/intake/candidates") return route({ candidates: [] });
   return route({ error: "NOT_FOUND" }, 404);
@@ -83,6 +82,18 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(delayed.length, 0);
     const [one, two] = buttons();
     const [firstForm, secondForm] = list.querySelectorAll("form");
+    const fieldNames = () => [...list.querySelectorAll("input")].map(input => {
+      const ids = input.getAttribute("aria-labelledby").split(" ");
+      assert.equal(ids.length, 2);
+      return ids.map(id => {
+        const label = doc.getElementById(id);
+        assert.ok(label && input.closest("li").contains(label));
+        return label.textContent;
+      }).join(" ");
+    });
+    const labels = fieldNames();
+    assert.deepEqual(labels, ["기존 로컬 과목 키 Synthetic <b>course</b> · TEST · Fall", "기존 로컬 과목 키 Other · TEST · Fall"]);
+    assert.equal(new Set([...list.querySelectorAll("[id]")].map(n => n.id)).size, 4);
     const submit = (form) => form.dispatchEvent(new w.Event("submit", { cancelable: true }));
     one.click();
     one.click();
@@ -103,6 +114,7 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     delayed[0](route({ course_key: "CV01" }));
     await tick();
     assert.equal(buttons().length, 1);
+    assert.deepEqual(fieldNames(), labels); // replacing a successfully linked row retains its accessible name
     assert.match(briefing(), /변경이 없습니다/);
     assert.match(briefing(), /첨부 원본 보관 1\/1건/);
     assert.match(briefing(), external);
@@ -191,11 +203,6 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
 
     // A regular activity refresh can supersede a running poll read without replacing
     // the poll. The original poll must continue to a terminal read after that refresh.
-    w.__TAURI__ = { core: { invoke: async (command, args) => {
-      assert.equal(command, "confirm_gate");
-      assert.equal(args.nonceId, "synthetic-submission");
-      return { status: "COMMITTED" };
-    } } };
     let reads = 0, releasePoll;
     const polling = { running: true, courses: [{ ...inventory, last: { status: "RUNNING" } }] };
     readStatus = () => {
@@ -206,7 +213,8 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     sync.click();
     await tick();
     assert.equal(reads, 1);
-    doc.querySelector("#activity-list button").click();
+    assert.equal(doc.getElementById("activity-list").children.length, 0);
+    doc.getElementById("course-reload").click();
     await tick();
     assert.equal(reads, 2);
     assert.match(briefing(), /Canvas를 확인하는 중/);
@@ -295,6 +303,18 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(replacementReads, 3);
     assert.match(briefing(), /외부 도구 항목 3건/);
     assert.doesNotMatch(briefing(), /외부 도구 항목 2건|첨부 원본 보관/);
+
+    discovered = [selected, { ...selected, canvas_course_id: "5678" }];
+    load.click();
+    await tick();
+    const duplicateLabels = fieldNames();
+    assert.deepEqual(duplicateLabels, [
+      labels[0] + " · Canvas 과목 ID 1234", labels[0] + " · Canvas 과목 ID 5678",
+    ]);
+    discovered = [...discovered].reverse();
+    load.click();
+    await tick();
+    assert.deepEqual(fieldNames(), [...duplicateLabels].reverse(), "the disambiguator follows the remote course, not row order");
   } finally {
     dom.window.close();
   }

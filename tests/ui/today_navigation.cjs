@@ -19,7 +19,7 @@ w.ResizeObserver = class {
 const tick = () => new Promise(resolve => setTimeout(resolve, 20));
 const route = (data, code = 200) => ({ ok: code < 400, status: code, json: async () => structuredClone(data) });
 function row(title, due_at, more = {}) {
-  return { activity_id: title, course_name: "연습 과목", title, due_at, origin: "USER",
+  return { activity_id: title, course_key: "LAB", course_name: "연습 과목", title, due_at, origin: "USER",
     submission_status: "NOT_SUBMITTED", canvas_linked: false, canvas_active: true, ...more };
 }
 const records = [
@@ -199,7 +199,17 @@ const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;(
     disconnectReply = () => new Promise(resolve => { releaseDisconnect = resolve; });
     activityReply = () => new Promise(resolve => { finishProfileRead = resolve; });
     const oldProfile = actions.loadActivities();
+    const allRows = () => [...get("activity-list").children].map(n => n.firstChild.textContent);
+    assert.equal(get("activity-filter-clear").hidden, true); // All, not a course filter
+    assert.match(allRows()[0], /현재 기록/);
+    const oldButton = get("activity-list").querySelector("button");
+    oldButton.focus();
     get("canvas-forget").click();
+    assert.deepEqual(allRows(), []);
+    assert.equal(doc.activeElement, get("activities-heading"));
+    const beforeStaleClick = calls.length;
+    oldButton.click();
+    assert.equal(calls.length, beforeStaleClick);
     assert.deepEqual(names(),[]);
     assert.match(state(),/목록을 숨겼습니다/);
     const beforeTransitionRead = calls.length;
@@ -217,7 +227,29 @@ const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;(
     finishProfileRead(route({ activities:records }));
     await oldProfile;
     assert.deepEqual(names(),["개인 과제"]);
+    assert.deepEqual(allRows(), ["연습 과목 · 개인 과제", "연습 과목 · 끊은 연결 기록"]);
     assert.match(get("canvas-status").textContent,/연결되지 않음/);
+
+    // An activity read failure also removes All rows and fences a previous read.
+    const otherFocus = get("notes-body");
+    otherFocus.focus();
+    let releaseOlderRead;
+    activityReply = () => new Promise(resolve => { releaseOlderRead = resolve; });
+    const older = actions.loadActivities();
+    activityReply = () => route({}, 503);
+    await actions.loadActivities();
+    assert.deepEqual(allRows(), []);
+    assert.equal(doc.activeElement, otherFocus);
+    releaseOlderRead(route({ activities: records }));
+    await older;
+    assert.deepEqual(allRows(), []);
+    activityReply = () => route({ activities: [row("최신 과제", null)] });
+    await actions.loadActivities();
+    assert.deepEqual(allRows(), ["연습 과목 · 최신 과제"]);
+    activityReply = () => route({ activities: [row("키 없음", null, { course_key: undefined })] });
+    await actions.loadActivities();
+    assert.deepEqual(allRows(), []);
+    assert.match(get("activity-filter-note").textContent, /목록을 확인하지 못했습니다/);
 
     // Layout is faked here; real WebKit verifies wrapping and navigation geometry.
     const measuredOffset = () => doc.documentElement.style.getPropertyValue("--sticky-sidebar-block-size");

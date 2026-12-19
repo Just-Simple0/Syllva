@@ -49,7 +49,14 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
       ["같은 이름 · A<>", "같은 이름 · B", "빈 <b>과목</b> · Z"]);
     assert.equal(get("course-directory").querySelector("b"), null);
     assert.ok([...get("course-choice").options].every(o => !o.value.includes("<")));
-    assert.match(get("course-connection-state").textContent, /Canvas 미연결/);
+    const connectionLine = get("course-connection-state");
+    assert.match(connectionLine.textContent, /Canvas 미연결/);
+    assert.equal(connectionLine.getAttribute("role"), "status"); // polite live region
+    let connectionChanges = 0;
+    const observer = new w.MutationObserver(records => { connectionChanges += records.length; });
+    observer.observe(connectionLine, { childList: true });
+    await actions.loadActivities();
+    assert.equal(connectionChanges, 0, "unchanged polls do not re-announce the connection");
     assert.equal(get("course-changes").disabled, true);
     get("course-materials").click();
     assert.equal(doc.activeElement, get("library-items-heading"));
@@ -60,7 +67,10 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     assert.equal(visible("library-list").length, 2);
     assert.equal(doc.activeElement, get("library-items-heading"));
     choose(1);
-    assert.match(get("course-connection-state").textContent, /Canvas 연결 과목/);
+    assert.match(connectionLine.textContent, /Canvas 연결 과목/);
+    await Promise.resolve();
+    assert.equal(connectionChanges, 1);
+    observer.disconnect();
     assert.match(get("course-last-check").textContent, /처음 동기화하기 전/);
     assert.match(get("course-record-summary").textContent, /현재 과제 1건/);
     status = () => route({ running: false, connection_generation: generation, courses: [{ ...linked, last: { status: "COMPLETE", attempt_id: 1 },
@@ -125,9 +135,13 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     status = () => route({ running: false, courses: [{ ...linked, last: { status: "FAILED", reason: "PERMISSION_MISSING" } }] });
     await actions.loadActivities();
     assert.match(get("course-last-check").textContent, /학기 종료 여부는.*확인할 수 없습니다/);
+    get("course-activities").click();
+    assert.equal(visible("activity-list").length, 1);
     status = () => route({}, 503);
     activities = () => route({}, 503);
     await actions.loadActivities();
+    assert.equal(get("activity-list").children.length, 0);
+    assert.match(get("activity-filter-note").textContent, /같은 이름 · B · .*목록을 확인하지 못했습니다/);
     assert.match(get("course-connection-state").textContent, /상태 미확인/);
     assert.equal(get("course-activities").disabled, true);
     assert.equal(get("course-changes").disabled, true);
