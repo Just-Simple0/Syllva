@@ -188,3 +188,144 @@ def test_local_pcm_window_offsets_language_and_rejection(monkeypatch):
     model.generate = lambda *a, **kw: SimpleNamespace(segments=[{"start": .2, "end": 1.2, "text": "bad"}])
     with pytest.raises(TranscriptionRefused, match="STT_TIMESTAMPS_INVALID"):
         render(recording, Engine())
+
+
+_TIMESTAMP_BEGIN = 50365
+
+
+def _timing_provider():
+    ids = {"<|0.00|>": _TIMESTAMP_BEGIN, "<|30.00|>": _TIMESTAMP_BEGIN + 1500}
+    return SimpleNamespace(_processor=SimpleNamespace(tokenizer=SimpleNamespace(convert_tokens_to_ids=ids.get)))
+
+
+def _timing_item(seek, start_tick, end_tick, text="테스트"):
+    offset = (seek * 160) / RATE
+    return {"seek": seek, "start": offset + start_tick * .02, "end": offset + end_tick * .02,
+            "text": text, "tokens": [_TIMESTAMP_BEGIN + start_tick, 20, _TIMESTAMP_BEGIN + end_tick]}
+
+
+@pytest.mark.parametrize(("frames", "seek", "start_tick", "end_tick", "observed_end"), [
+    # Exact inputs/endpoint tokens observed on the pinned Mac GPU with synthetic Korean PCM.
+    (11203, 0, 0, 50, 1.0),
+    (459040, 0, 391, 1499, 29.98),
+    # A final 30 s decode context can start late inside a full 5 min PCM window.
+    (4800000, 27131, 0, 1499, 301.29),
+])
+def test_padded_terminal_timestamp_is_bound_to_real_source_end(frames, seek, start_tick, end_tick, observed_end):
+    model = _timing_provider()
+    item = _timing_item(seek, start_tick, end_tick)
+    original = dict(item)
+    assert item["end"] == pytest.approx(observed_end)
+    assert item["end"] > frames / RATE + .05  # the common clock correctly refuses this raw time
+    with pytest.raises(TranscriptionRefused, match="^STT_TIMESTAMPS_INVALID$"):
+        stt_mlx._check_times(item["start"], item["end"], frames / RATE)
+    assert stt_mlx._mlx_window_end(model, item, frames, terminal=True) == frames / RATE
+    assert item == original  # do not rewrite provider text, order, tokens, or measured start
+
+
+@pytest.mark.parametrize(("bad", "terminal"), [
+    ({"tokens": []}, True),
+    ({"tokens": [_TIMESTAMP_BEGIN, 20]}, True),
+    ({"tokens": [_TIMESTAMP_BEGIN, _TIMESTAMP_BEGIN + 50]}, True),
+    ({"tokens": [_TIMESTAMP_BEGIN, 20, _TIMESTAMP_BEGIN + 49]}, True),
+    ({"tokens": [_TIMESTAMP_BEGIN + 51, 20, _TIMESTAMP_BEGIN + 50]}, True),
+    ({"tokens": [_TIMESTAMP_BEGIN, -1, _TIMESTAMP_BEGIN + 50]}, True),
+    ({"tokens": [_TIMESTAMP_BEGIN, True, _TIMESTAMP_BEGIN + 50]}, True),
+    ({"tokens": [_TIMESTAMP_BEGIN, _TIMESTAMP_BEGIN + 50] + [20] * 448}, True),
+    ({"end": 30.02, "tokens": [_TIMESTAMP_BEGIN, 20, _TIMESTAMP_BEGIN + 1501]}, True),
+    ({"end": 29.98}, True),
+    ({"end": 1.001}, True),
+    ({"end": .71}, True),  # don't turn an off-grid old tolerance into padding proof
+    ({"end": float("inf")}, True),
+    ({"end": float("nan")}, True),
+    ({"start": float("inf")}, True),
+    ({"start": float("nan")}, True),
+    ({"start": -.01}, True),
+    ({"start": .7001875}, True),
+    ({"start": .72, "tokens": [_TIMESTAMP_BEGIN + 36, 20, _TIMESTAMP_BEGIN + 50]}, True),
+    ({"start": .081}, True),
+    ({"seek": 1}, True),
+    ({"seek": True}, True),
+    ({"seek": 100}, True),
+    ({"seek": -1}, True),
+    ({"text": "  "}, True),
+    ({"text": 1}, True),
+    ({}, False),
+])
+def test_mlx_padding_does_not_authorize_invalid_or_nonterminal_segments(bad, terminal):
+    model = _timing_provider()
+    item = {**_timing_item(0, 0, 50), **bad}
+    with pytest.raises(TranscriptionRefused, match="^STT_TIMESTAMPS_INVALID$"):
+        stt_mlx._mlx_window_end(model, item, 11203, terminal=terminal)
+
+
+@pytest.mark.parametrize("ids", [
+    lambda _: None, lambda _: _TIMESTAMP_BEGIN,
+    {"<|0.00|>": _TIMESTAMP_BEGIN, "<|30.00|>": _TIMESTAMP_BEGIN + 1499}.get,
+])
+def test_padded_endpoint_requires_timestamp_range_from_verified_tokenizer(ids):
+    model = _timing_provider()
+    model._processor.tokenizer.convert_tokens_to_ids = ids
+    with pytest.raises(TranscriptionRefused, match="^STT_TIMESTAMPS_INVALID$"):
+        stt_mlx._mlx_window_end(model, _timing_item(0, 0, 50), 11203, terminal=True)
+
+
+def test_mlx_full_window_boundary_adjacent_speech_and_absolute_tail_clock():
+    pytest.importorskip("numpy")
+    frames = 300 * RATE + 459040
+    recording = Recording(b"\x00\x00" * frames, frames)
+    model = _timing_provider()
+    observed = [
+        [_timing_item(0, 0, 50, "처음"), _timing_item(27131, 0, 1499, "경계")],
+        [_timing_item(0, 0, 391, "다음"), _timing_item(0, 391, 1499, "끝")],
+    ]
+    calls = []
+    def generate(waveform, **_):
+        index = len(calls)
+        calls.append(len(waveform))
+        return SimpleNamespace(segments=observed[index])
+    model.generate = generate
+
+    segments = list(stt_mlx.BuzzWhisper._windows(model, recording, "ko", None))
+    assert calls == [4800000, 459040]
+    assert [(x.start, x.end, x.text) for x in segments] == [
+        (0.0, 1.0, "처음"),
+        (271.31, 300.0, "경계"),
+        (300.0, 307.82, "다음"),
+        (307.82, frames / RATE, "끝"),
+    ]
+    # The shared ordering/evidence guard is unchanged: an earlier valid
+    # timestamp after a later one still cannot reach an imported draft.
+    observed[0][0:1] = [_timing_item(800, 0, 50, "나중"), _timing_item(100, 0, 50, "일러짐")]
+    calls.clear()
+    class Engine:
+        def segments(self, record, *, language, active=None):
+            return stt_mlx.BuzzWhisper._windows(model, record, language, active)
+    with pytest.raises(TranscriptionRefused, match="^STT_TIMESTAMPS_INVALID$"):
+        render(recording, Engine())
+
+
+def test_ulp_at_an_exact_sample_boundary_is_not_an_extra_audio_interval():
+    # Seek 20 ms + five 20 ms timestamp ticks is mathematically 1,920 samples,
+    # although the provider's two floating terms add to 0.12000000000000001.
+    item = _timing_item(2, 0, 5)
+    assert item["end"] > 1920 / RATE
+    model = _timing_provider()
+    assert stt_mlx._mlx_window_end(model, item, 1920, terminal=True) == 1920 / RATE
+
+
+def test_mlx_out_of_bounds_time_cannot_use_another_backends_clock_guard():
+    item = _timing_item(0, 0, 50)
+    item["end"] = .72
+    # Generic render/faster-whisper behavior was deliberately unchanged.
+    stt_mlx._check_times(0., .72, .70)
+    with pytest.raises(TranscriptionRefused, match="^STT_TIMESTAMPS_INVALID$"):
+        stt_mlx._mlx_window_end(_timing_provider(), item, 11200, terminal=True)
+
+
+def test_observed_full_window_tail_stays_on_300_second_boundary():
+    # Real GPU result on a synthetic PCM window packed with short speech bursts.
+    item = _timing_item(29768, 0, 117)
+    assert item["start"] == pytest.approx(297.68)
+    assert item["end"] == pytest.approx(300.02)
+    assert stt_mlx._mlx_window_end(_timing_provider(), item, 300 * RATE, terminal=True) == 300.0
