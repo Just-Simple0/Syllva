@@ -65,7 +65,9 @@ const click = async id => { const n = node(id); assert.ok(!n.hidden && !n.disabl
     assert.deepEqual(actions, ["skip","install"]); assert.ok(!node("setup-cancel").hidden);
     received = 720000000;
     await poll();
-    assert.equal(node("setup-progress").value, received);
+    assert.equal(node("setup-progress").getAttribute("role"), "progressbar");
+    assert.equal(node("setup-progress").getAttribute("aria-valuenow"), String(Math.floor(100 * received / TOTAL)));
+    assert.match(node("setup-progress").textContent, /43%/);
     assert.match(node("setup-status").textContent, /720/);
     // No automatic retry on a status/POST failure and no timed stop during a healthy long download.
     for (let i=0;i<32;i++) await poll();

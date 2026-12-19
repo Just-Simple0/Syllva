@@ -741,7 +741,11 @@ function bindAudio() {
     if (!state.csrf && (eligible || active)) setupFeedback.textContent = "설정하려면 앱을 다시 열어 주세요.";
     // Received bytes are not evidence of verified readiness.
     bar.hidden = !active || phase === "DEFERRING";
-    if (!bar.hidden) { bar.max = value.total_bytes; bar.value = value.received_bytes; }
+    if (!bar.hidden) {
+      const percent = Math.floor(100 * value.received_bytes / value.total_bytes);
+      bar.setAttribute("aria-valuenow", String(percent));
+      bar.textContent = "수신 " + percent + "%";
+    }
     const amount = n => (n / 1000000).toLocaleString("ko-KR", { maximumFractionDigits: 1 });
     const texts = {
       CHECKING: "이 Mac에서 모델을 사용할 수 있는지 확인 중입니다.",
