@@ -355,29 +355,46 @@ def _gate_message(gate: Any, item: dict[str, Any]) -> dict[str, Any]:
     return confirmed
 
 
-def _loop(channel: Channel, sessions: Any, gate: Any = None, backups: NativeBackup | None = None) -> int:
+def _loop(channel: Channel, sessions: Any, gate: Any = None, backups: NativeBackup | None = None,
+          *, clock: Callable[[], float] = time.monotonic) -> int:
     inbox: queue.Queue[dict[str, Any] | None | ProtocolViolation] = queue.Queue()
+    last_ping = clock()
+    heartbeat = threading.Lock()
+
+    def remaining() -> float:
+        with heartbeat:
+            return last_ping + PING_TIMEOUT_S - clock()
 
     def reader() -> None:
+        nonlocal last_ping
         while True:
             try:
                 message = channel.read()
             except ProtocolViolation as exc:
                 inbox.put(exc)
                 return
+            # A well-formed, timely ping counts on arrival, even when another
+            # FIFO request is being served. A late ping cannot revive a lost Shell.
+            if (message is not None and message.get("t") == "ping" and type(message.get("v")) is int
+                    and message["v"] == PROTOCOL_VERSION and type(message.get("seq")) is int
+                    and 0 <= message["seq"] < 2**64):
+                with heartbeat:
+                    now = clock()
+                    if now - last_ping < PING_TIMEOUT_S:
+                        last_ping = now
             inbox.put(message)
             if message is None:
                 return
 
     threading.Thread(target=reader, name="stdin", daemon=True).start()
-    last_ping = time.monotonic()
     while True:
+        left = remaining()
+        if left <= 0:
+            log_event("CORE_PING_TIMEOUT")
+            return EXIT_SHELL_GONE
         try:
-            item = inbox.get(timeout=1.0)
+            item = inbox.get(timeout=min(1.0, left))
         except queue.Empty:
-            if time.monotonic() - last_ping > PING_TIMEOUT_S:
-                log_event("CORE_PING_TIMEOUT")
-                return EXIT_SHELL_GONE
             continue
         if item is None:
             return EXIT_SHELL_GONE
@@ -388,8 +405,10 @@ def _loop(channel: Channel, sessions: Any, gate: Any = None, backups: NativeBack
         if type(item.get("v")) is not int or item.get("v") != PROTOCOL_VERSION or kind == "hello":
             log_event("CORE_PROTOCOL_VIOLATION", t=kind)
             return EXIT_PROTOCOL
+        if kind != "shutdown" and remaining() <= 0:
+            log_event("CORE_PING_TIMEOUT")
+            return EXIT_SHELL_GONE
         if kind == "ping":
-            last_ping = time.monotonic()
             seq = item.get("seq")
             channel.send({"t": "pong", "seq": seq if type(seq) is int else None})
         elif kind == "shutdown":

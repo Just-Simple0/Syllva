@@ -142,6 +142,10 @@ fn main() {
             });
         })
         .on_window_event(move |window, event| {
+            #[cfg(target_os = "macos")]
+            if matches!(event, WindowEvent::Focused(true)) && window.label() == "main" {
+                backup_menu::show_previous(window.app_handle());
+            }
             if let WindowEvent::Destroyed = event {
                 let label = window.label().to_string();
                 window_jar.lock().expect("jar lock").forget(&label); // the session id dies with the window

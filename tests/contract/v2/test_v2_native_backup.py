@@ -248,3 +248,72 @@ def test_after_publication_precedence_over_existing_or_late_cancel(v2_db, tmp_pa
     assert caught.value.code == "PUBLISHED_CLEANUP_INCOMPLETE"
     with zipfile.ZipFile(target) as saved:
         assert saved.testzip() is None
+
+
+class Polls:
+    def handle(self, message):
+        assert message["t"] == "backup.status"
+        return {"t": "backup.state"}
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_continuous_status_and_invalid_or_late_pings_cannot_keep_a_shell_alive(late):
+    # Clock ticks are assigned explicitly; the queue remains active throughout.
+    pipe, now, exits = Pipe(), [0.0], []
+    thread = threading.Thread(target=lambda: exits.append(_loop(pipe, None, backups=Polls(), clock=lambda: now[0])))
+    thread.start()
+    try:
+        assert pipe.ask(req("status")) == {"t": "backup.state"}
+        for second in range(1, 30):
+            now[0] = float(second)
+            assert pipe.ask(req("status")) == {"t": "backup.state"}
+            if second == 28:
+                assert pipe.ask({"t": "ping", "v": 1, "seq": True}) == {"t": "pong", "seq": None}
+        now[0] = 31.0
+        pipe.input.put({"t": "ping", "v": 1, "seq": 17} if late else req("status"))
+        thread.join(2)
+        assert not thread.is_alive() and exits == [5]
+        assert pipe.output.empty()
+    finally:
+        pipe.input.put(None)
+        thread.join(2)
+
+
+def test_timely_ping_queued_behind_another_reply_counts_on_arrival_and_preserves_fifo():
+    entered, release, ping_already_queued = (threading.Event() for _ in range(3))
+    now, exits = [0.0], []
+
+    class Session:
+        def issue_bootstrap(self, _label):
+            entered.set()
+            assert release.wait(5)
+            return "synthetic-token"
+
+    class TimedPipe(Pipe):
+        def read(self):
+            msg = super().read()
+            # The single reader already observed and enqueued the previous ping.
+            if msg is not None and msg.get("t") == "backup.status":
+                ping_already_queued.set()
+            return msg
+
+    pipe = TimedPipe()
+    thread = threading.Thread(target=lambda: exits.append(_loop(pipe, Session(), backups=Polls(), clock=lambda: now[0])))
+    thread.start()
+    try:
+        pipe.input.put({"t": "session.bootstrap", "v": 1, "window_label": "main"})
+        assert entered.wait(2)
+        now[0] = 29.0
+        pipe.input.put({"t": "ping", "v": 1, "seq": 2})
+        pipe.input.put(req("status"))
+        assert ping_already_queued.wait(2)
+        now[0] = 40.0
+        release.set()
+        assert [pipe.output.get(timeout=2)["t"] for _ in range(3)] == ["session.bootstrap_ok", "pong", "backup.state"]
+        assert pipe.ask({"t": "shutdown", "v": 1}) == {"t": "bye"}
+        thread.join(2)
+        assert exits == [0]
+    finally:
+        release.set()
+        pipe.input.put(None)
+        thread.join(2)
