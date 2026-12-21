@@ -30,6 +30,10 @@ _WEEK_MODULE = re.compile(r"^(\d+)주차$")
 _URI_REFERENCE = re.compile(r"(?:[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=]|%[0-9A-Fa-f]{2})+")
 _TOKEN = re.compile(r"[a-z0-9!#$%&'*+.^_`|~-]+")
 _DIGITS = re.compile(r"[0-9]{1,64}")
+_DUE_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 
 Fetch = Callable[[str, float], CanvasResponse]
 
@@ -247,6 +251,20 @@ def _stamp(value: Any) -> str | None:
     return value
 
 
+def _assignment_due(raw: dict[str, Any]) -> str | None:
+    """Only an explicit null removes a deadline; anything unproven invalidates the listing."""
+
+    if "due_at" not in raw:
+        raise Incomplete("MALFORMED_ITEM")
+    if raw["due_at"] is None:
+        return None
+    stamp = _stamp(raw["due_at"])
+    # fromisoformat alone also accepts bare dates, naive times and arbitrary separators.
+    if stamp is None or not _DUE_TIMESTAMP.fullmatch(stamp):
+        raise Incomplete("MALFORMED_ITEM")
+    return stamp
+
+
 def _size(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
@@ -295,7 +313,7 @@ def collect_course(fetch: Fetch, canvas_course_id: str, *, origin: str = "https:
     out: dict[str, list[dict[str, Any]]] = {kind: [] for kind in KINDS}
     for raw in listing(f"{base}/assignments?order_by=name&per_page={PER_PAGE}"):
         row = _row(raw, "name")
-        row["due_at"] = _stamp(raw.get("due_at"))
+        row["due_at"] = _assignment_due(raw)
         row["canvas_updated_at"] = _stamp(raw.get("updated_at"))
         out["ASSIGNMENT"].append(row)
     for raw in listing(f"/api/v1/announcements?context_codes[]=course_{course}&per_page={PER_PAGE}"):
