@@ -106,8 +106,7 @@ fn main() {
         })
         .on_menu_event(move |app, event| {
             #[cfg(target_os = "macos")]
-            if event.id() == backup_menu::SAVE || event.id() == backup_menu::CANCEL {
-                backup_menu::handle(app, event.id() == backup_menu::CANCEL);
+            if backup_menu::handle(app, event.id()) {
                 return;
             }
             if event.id() == archive_menu::ID {
