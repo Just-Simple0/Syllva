@@ -66,7 +66,7 @@ def _valid_name(name: object) -> bool:
             and not any(ch in name for ch in ("/", "\\", "\x00")))
 
 
-def _project(db: sqlite3.Connection) -> None:
+def _validate_database(db: sqlite3.Connection) -> None:
     # Compare the actual schema (including columns/triggers), not only its
     # self-reported version. Unknown data must not become a portable archive.
     with closing(sqlite3.connect(":memory:", isolation_level=None)) as reference:
@@ -84,12 +84,21 @@ def _project(db: sqlite3.Connection) -> None:
     if db.execute("SELECT 1 FROM checkpoints LIMIT 1").fetchone():
         # Opaque worker state has no portable contract in v020.
         raise BackupError("UNSUPPORTED_LIBRARY")
+    if (db.execute("SELECT 1 FROM source_versions WHERE source_hash != 'sha256:' || blob_sha256 LIMIT 1").fetchone() or
+            db.execute("SELECT 1 FROM blobs WHERE typeof(sha256) != 'text' OR typeof(size_bytes) != 'integer' LIMIT 1").fetchone()):
+        raise BackupError("INCOMPLETE_LIBRARY")
+
+
+def _metadata(db: sqlite3.Connection, *, project: bool) -> None:
     names = ("SELECT display_name FROM source_files UNION ALL SELECT display_name FROM intake_candidates "
              "UNION ALL SELECT display_name FROM canvas_files WHERE display_name IS NOT NULL")
     if any(not _valid_name(name) for (name,) in db.execute(names)):
         raise BackupError("NONPORTABLE_METADATA")
     for (raw,) in db.execute("SELECT attachment_json FROM canvas_items"):
-        for item in json.loads(raw):
+        attachment = json.loads(raw)
+        if not isinstance(attachment, list):
+            raise BackupError("NONPORTABLE_METADATA")
+        for item in attachment:
             if (not isinstance(item, dict) or set(item) - {"id", "display_name", "content_type", "size", "updated_at", "locked"}
                     or item.get("display_name") is not None and not _valid_name(item["display_name"])):
                 raise BackupError("NONPORTABLE_METADATA")
@@ -101,6 +110,8 @@ def _project(db: sqlite3.Connection) -> None:
             raise BackupError("NONPORTABLE_METADATA")
         # Live credential generations and unbounded exception text (which may
         # include a local file path) are not academic history.
+        if not project and ("error" in info or "canvas_basis" in info):
+            raise BackupError("NONPORTABLE_METADATA")
         info.pop("error", None)
         info.pop("canvas_basis", None)
         # Only known scalar hints and the two fields of a historical version
@@ -125,7 +136,7 @@ def _project(db: sqlite3.Connection) -> None:
             # The archived revision is valid bytes and stays available. Only
             # the old connection's *pending* replace action becomes manual
             # intake, never confirmation or a change to the active version.
-            if channel != "CANVAS" or material is not None or replacement is not None:
+            if not project or channel != "CANVAS" or material is not None or replacement is not None:
                 raise BackupError("NONPORTABLE_METADATA")
             info.pop("canvas_replacement", None)
             if info.get("archive_review_reason") == "REPLACES_VERIFIED":
@@ -137,7 +148,13 @@ def _project(db: sqlite3.Connection) -> None:
             if state == "RECEIVED":
                 db.execute("UPDATE intake_candidates SET state='CLASSIFYING' WHERE id=?", (key,))
             db.execute("UPDATE intake_candidates SET state='NEEDS_REVIEW' WHERE id=?", (key,))
-        db.execute("UPDATE intake_candidates SET suggestion_json=? WHERE id=?", (json.dumps(info, ensure_ascii=False), key))
+        if project:
+            db.execute("UPDATE intake_candidates SET suggestion_json=? WHERE id=?", (json.dumps(info, ensure_ascii=False), key))
+
+
+def _project(db: sqlite3.Connection) -> None:
+    _validate_database(db)
+    _metadata(db, project=True)
     db.execute("UPDATE intake_candidates SET reason_message=NULL WHERE reason_message IS NOT NULL")
     # This mirrors forgetting the connection *only in the detached copy*;
     # never call the runtime disconnect/recovery service or access a keychain.
@@ -151,9 +168,6 @@ def _project(db: sqlite3.Connection) -> None:
         db.execute(f"WITH old(value,slot) AS MATERIALIZED (SELECT DISTINCT {column}, dense_rank() OVER (ORDER BY {column}) "
                    f"FROM canvas_collections WHERE {column} IS NOT NULL) UPDATE canvas_collections SET {column}="
                    f"(SELECT 'offline-' || slot FROM old WHERE value=canvas_collections.{column}) WHERE {column} IS NOT NULL")
-    if (db.execute("SELECT 1 FROM source_versions WHERE source_hash != 'sha256:' || blob_sha256 LIMIT 1").fetchone() or
-            db.execute("SELECT 1 FROM blobs WHERE typeof(sha256) != 'text' OR typeof(size_bytes) != 'integer' LIMIT 1").fetchone()):
-        raise BackupError("INCOMPLETE_LIBRARY")
     db.execute(f"DELETE FROM blobs WHERE sha256 NOT IN ({_REFERENCES})")
     if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise BackupError("INCOMPLETE_LIBRARY")
