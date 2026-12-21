@@ -1,11 +1,18 @@
-//! Private macOS backup target and validated stdio client. No WebView types.
+//! Native macOS file placement and exact-job private stdio. No WebView authority.
 use objc2_foundation::{NSFileManager, NSURL};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    ffi::CString,
     fs, io,
     mem::MaybeUninit,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
     path::{Path, PathBuf},
 };
 
@@ -14,6 +21,65 @@ pub struct Target {
     dev: u64,
     ino: u64,
 }
+pub struct RestoreSource {
+    path: String,
+    identity: (u64, u64, u64, i64, i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Backup,
+    Restore,
+}
+impl Operation {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Backup => "backup",
+            Self::Restore => "restore",
+        }
+    }
+    fn success(self) -> &'static str {
+        match self {
+            Self::Backup => "SAVED",
+            Self::Restore => "RESTORED",
+        }
+    }
+}
+
+pub enum Start {
+    Backup(Target),
+    Restore {
+        source: RestoreSource,
+        destination: Target,
+    },
+}
+impl From<Target> for Start {
+    fn from(target: Target) -> Self {
+        Self::Backup(target)
+    }
+}
+impl Start {
+    pub fn operation(&self) -> Operation {
+        match self {
+            Self::Backup(_) => Operation::Backup,
+            Self::Restore { .. } => Operation::Restore,
+        }
+    }
+    fn request(self, id: &str) -> Value {
+        match self {
+            Self::Backup(target) => json!({"t":"backup.start","job":id,"destination":target.path,
+                                           "parent_dev":target.dev,"parent_ino":target.ino}),
+            Self::Restore {
+                source,
+                destination,
+            } => {
+                json!({"t":"restore.start","job":id,"destination":destination.path,"source":source.path,
+                       "parent_dev":destination.dev,"parent_ino":destination.ino,"source_identity":source.identity})
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Saved,
@@ -26,9 +92,28 @@ pub enum Outcome {
     Incomplete,
     Failed,
     Uncertain,
+    InvalidBackup,
+    SourceChanged,
+    StagingIncomplete,
 }
 impl Outcome {
-    pub fn message(self) -> &'static str {
+    pub fn message(self, operation: Operation) -> &'static str {
+        if operation == Operation::Restore {
+            return match self {
+                Self::Saved => "선택한 위치에 새 라이브러리를 복원했습니다. 사용 중인 라이브러리는 그대로입니다.",
+                Self::Cancelled => "복원을 취소했습니다. 새 라이브러리 폴더는 만들지 않았습니다.",
+                Self::Existing => "같은 이름의 파일이나 폴더가 있어 복원하지 않았습니다. 기존 항목은 그대로입니다.",
+                Self::Invalid => "라이브러리 밖에서 동기화되지 않는 로컬 폴더를 선택해 주세요. 바뀌었거나 지원하지 않는 위치에는 복원하지 않습니다.",
+                Self::Busy => "다른 백업 또는 복원이 실행 중입니다. 이번 복원은 시작하지 않았습니다.",
+                Self::NoSpace => "디스크 공간이 부족해 복원하지 못했습니다. 선택한 디스크의 여유 공간을 확인해 주세요.",
+                Self::Limit => "백업의 크기나 파일 수가 한도를 넘어 복원하지 않았습니다.",
+                Self::InvalidBackup | Self::Incomplete => "백업이 손상됐거나 지원되지 않는 형식입니다. 새 라이브러리는 만들지 않았습니다.",
+                Self::SourceChanged => "선택한 뒤 백업 파일이 바뀌어서 복원하지 않았습니다. 파일을 다시 확인해 주세요.",
+                Self::StagingIncomplete => "새 라이브러리를 만들지 않았지만 임시 복원 자료를 모두 정리하지 못했습니다. 선택한 위치를 확인해 주세요.",
+                Self::Failed => "복원하지 못했습니다. 백업 파일과 저장 위치를 확인해 주세요.",
+                Self::Uncertain => "새 복원 폴더가 이미 만들어졌을 수 있지만 완료를 확인하지 못했습니다. 자동으로 다시 복원하지 않습니다. 먼저 Finder에서 선택한 위치를 확인해 주세요.",
+            };
+        }
         match self {
             Self::Saved => "학습 라이브러리 백업을 저장하고 파일 내용을 확인했습니다.",
             Self::Cancelled => "백업을 취소했습니다. 새 백업 파일은 만들지 않았습니다.",
@@ -39,52 +124,59 @@ impl Outcome {
             Self::Limit => "백업 형식이 허용하는 용량이나 파일 개수 한도를 넘었습니다. 새 백업 파일은 저장하지 않았습니다.",
             Self::Incomplete => "자료가 누락됐거나 지원하지 않는 형식이 있어 라이브러리 전체를 백업할 수 없습니다. 백업은 저장하지 않았습니다.",
             Self::Failed => "백업을 저장하지 못했습니다. 라이브러리와 저장 위치를 확인해 주세요.",
-            Self::Uncertain => "백업 파일이 이미 만들어졌을 수 있지만 선택한 위치에 저장이 완료됐는지는 확인하지 못했습니다. 자동으로 다시 저장하지 않습니다. 먼저 Finder에서 선택한 위치를 확인해 주세요.",
+            _ => "백업 파일이 이미 만들어졌을 수 있지만 선택한 위치에 저장이 완료됐는지는 확인하지 못했습니다. 자동으로 다시 저장하지 않습니다. 먼저 Finder에서 선택한 위치를 확인해 주세요.",
         }
     }
 }
+
 fn known_sync_path(path: &Path) -> bool {
     path.ancestors()
         .any(|p| p.ends_with("Library/CloudStorage") || p.ends_with("Library/Mobile Documents"))
 }
-pub fn target(path: PathBuf) -> Result<Target, Outcome> {
-    if !path.is_absolute()
-        || !path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("syllvabackup"))
-    {
+
+fn local_folder(path: &Path) -> Result<fs::File, Outcome> {
+    let canonical = path.canonicalize().map_err(|_| Outcome::Invalid)?;
+    if known_sync_path(path) || known_sync_path(&canonical) {
         return Err(Outcome::Invalid);
     }
-    match fs::symlink_metadata(&path) {
-        Ok(_) => return Err(Outcome::Existing),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(Outcome::Invalid),
-    }
-    let parent = path
-        .parent()
-        .ok_or(Outcome::Invalid)?
-        .canonicalize()
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(&canonical)
         .map_err(|_| Outcome::Invalid)?;
-    let dir = fs::File::open(&parent).map_err(|_| Outcome::Invalid)?;
-    let meta = dir.metadata().map_err(|_| Outcome::Invalid)?;
-    if !meta.is_dir() || known_sync_path(&parent) {
-        return Err(Outcome::Invalid);
-    }
     let mut mount = MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: dir remains open; Darwin fills one statfs on success, and only then do we inspect it.
+    // SAFETY: the directory FD is open and we inspect the Darwin result only on success.
     if unsafe { libc::fstatfs(dir.as_raw_fd(), mount.as_mut_ptr()) } != 0
         || unsafe { mount.assume_init() }.f_flags & libc::MNT_LOCAL as u32 == 0
     {
         return Err(Outcome::Invalid);
     }
     let manager = NSFileManager::defaultManager();
-    for p in parent.ancestors() {
+    for p in canonical.ancestors() {
         let url = NSURL::from_directory_path(p).ok_or(Outcome::Invalid)?;
         if manager.isUbiquitousItemAtURL(&url) {
             return Err(Outcome::Invalid);
         }
     }
+    Ok(dir)
+}
+
+fn archive_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("syllvabackup"))
+}
+
+fn new_target(path: PathBuf) -> Result<Target, Outcome> {
+    let dir = local_folder(path.parent().ok_or(Outcome::Invalid)?)?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Err(Outcome::Existing),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(Outcome::Invalid),
+    }
+    let meta = dir.metadata().map_err(|_| Outcome::Invalid)?;
     Ok(Target {
         path: path
             .into_os_string()
@@ -94,19 +186,95 @@ pub fn target(path: PathBuf) -> Result<Target, Outcome> {
         ino: meta.ino(),
     })
 }
+
+pub fn target(path: PathBuf) -> Result<Target, Outcome> {
+    if !archive_path(&path) {
+        return Err(Outcome::Invalid);
+    }
+    new_target(path)
+}
+
+pub fn restore_target(parent: &Path, name: &str) -> Result<Target, Outcome> {
+    if !parent.is_absolute()
+        || name.is_empty()
+        || matches!(name, "." | "..")
+        || name.contains(['/', '\\', '\0'])
+    {
+        return Err(Outcome::Invalid);
+    }
+    new_target(parent.join(name))
+}
+
+pub fn restore_source(path: PathBuf) -> Result<RestoreSource, Outcome> {
+    if !archive_path(&path) {
+        return Err(Outcome::InvalidBackup);
+    }
+    let dir = local_folder(path.parent().ok_or(Outcome::InvalidBackup)?)?;
+    let name = CString::new(path.file_name().ok_or(Outcome::InvalidBackup)?.as_bytes())
+        .map_err(|_| Outcome::InvalidBackup)?;
+    let mut item = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: use the local directory already checked, never follow a final
+    // link or read any bytes here. Darwin initializes one stat on success.
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            item.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(Outcome::InvalidBackup);
+    }
+    let info = unsafe { item.assume_init() };
+    if info.st_mode & libc::S_IFMT != libc::S_IFREG
+        || info.st_dev as u64 != dir.metadata().map_err(|_| Outcome::Invalid)?.dev()
+    {
+        return Err(Outcome::InvalidBackup);
+    }
+    let url = NSURL::from_file_path(&path).ok_or(Outcome::InvalidBackup)?;
+    if NSFileManager::defaultManager().isUbiquitousItemAtURL(&url) {
+        return Err(Outcome::Invalid);
+    }
+    let ns = |sec: i64, frac: i64| {
+        sec.checked_mul(1_000_000_000)
+            .and_then(|s| s.checked_add(frac))
+            .ok_or(Outcome::InvalidBackup)
+    };
+    let identity = (
+        info.st_dev as u64,
+        info.st_ino,
+        u64::try_from(info.st_size).map_err(|_| Outcome::InvalidBackup)?,
+        ns(info.st_mtime, info.st_mtime_nsec)?,
+        ns(info.st_ctime, info.st_ctime_nsec)?,
+    );
+    Ok(RestoreSource {
+        path: path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| Outcome::InvalidBackup)?,
+        identity,
+    })
+}
+
 #[derive(Deserialize)]
-#[serde(tag = "t", deny_unknown_fields)]
+#[serde(untagged, deny_unknown_fields)]
 enum Reply {
-    #[serde(rename = "backup.state")]
     State {
+        t: String,
         v: u8,
         job: String,
         state: String,
         code: String,
     },
-    #[serde(rename = "backup.refused")]
-    Refused { v: u8, job: String, code: String },
+    Refused {
+        t: String,
+        v: u8,
+        job: String,
+        code: String,
+    },
 }
+
 fn failed(code: &str) -> Outcome {
     match code {
         "TARGET_EXISTS" => Outcome::Existing,
@@ -118,39 +286,51 @@ fn failed(code: &str) -> Outcome {
         | "NONPORTABLE_METADATA"
         | "UNSUPPORTED_LIBRARY"
         | "INVALID_OUTPUT" => Outcome::Incomplete,
-        "BACKUP_FAILED" | "LIBRARY_NOT_OPEN" => Outcome::Failed,
+        "INVALID_BACKUP" | "UNSUPPORTED_BACKUP" | "RESTORE_VERIFICATION_FAILED" => {
+            Outcome::InvalidBackup
+        }
+        "BACKUP_CHANGED" => Outcome::SourceChanged,
+        "STAGING_CLEANUP_INCOMPLETE" => Outcome::StagingIncomplete,
+        "BACKUP_FAILED" | "RESTORE_FAILED" | "LIBRARY_NOT_OPEN" => Outcome::Failed,
         _ => Outcome::Uncertain,
     }
 }
-/// Start exactly once. Only start includes the destination. Cancel once, then poll
-/// to learn whether publication or cancellation actually won.
+
+/// Start exactly once. Only start includes paths. Cancel once, then poll to
+/// learn whether publication or cancellation actually won.
 pub fn run(
-    target: Target,
+    start: impl Into<Start>,
     mut exchange: impl FnMut(Value) -> Option<Value>,
     mut next: impl FnMut() -> bool,
 ) -> Outcome {
+    let start = start.into();
+    let operation = start.operation();
+    let prefix = operation.prefix();
+    let (state_tag, refused_tag) = (format!("{prefix}.state"), format!("{prefix}.refused"));
     let mut bytes = [0u8; 16];
     if getrandom::getrandom(&mut bytes).is_err() {
         return Outcome::Failed;
     }
     let id = format!("{:032x}", u128::from_be_bytes(bytes));
-    let mut reply = exchange(
-        json!({"t":"backup.start","job":id,"destination":target.path,"parent_dev":target.dev,"parent_ino":target.ino}),
-    );
+    let mut reply = exchange(start.request(&id));
     let mut starting = true;
     let mut cancel_sent = false;
     loop {
         let decoded = reply.and_then(|value| serde_json::from_value::<Reply>(value).ok());
         let (job, state, code) = match decoded {
             Some(Reply::State {
+                t,
                 v: 1,
                 job,
                 state,
                 code,
-            }) if job == id => (job, state, code),
-            Some(Reply::Refused { v: 1, job, code }) if starting && job == id => {
+            }) if t == state_tag && job == id => (job, state, code),
+            Some(Reply::Refused { t, v: 1, job, code })
+                if t == refused_tag && starting && job == id =>
+            {
                 return match code.as_str() {
                     "INVALID_TARGET" => Outcome::Invalid,
+                    "INVALID_BACKUP" => Outcome::InvalidBackup,
                     "BUSY" => Outcome::Busy,
                     "STOPPING" | "BAD_REQUEST" => Outcome::Failed,
                     _ => Outcome::Uncertain,
@@ -160,18 +340,18 @@ pub fn run(
         };
         match (state.as_str(), code.as_str()) {
             ("RUNNING", "") => {}
-            ("SAVED", "") => return Outcome::Saved,
+            (name, "") if name == operation.success() => return Outcome::Saved,
             ("CANCELLED", "") => return Outcome::Cancelled,
             ("FAILED", code) => return failed(code),
             _ => return Outcome::Uncertain,
         }
-        let kind = if next() && !cancel_sent {
+        let verb = if next() && !cancel_sent {
             cancel_sent = true;
-            "backup.cancel"
+            "cancel"
         } else {
-            "backup.status"
+            "status"
         };
-        reply = exchange(json!({"t":kind,"job":job}));
+        reply = exchange(json!({"t":format!("{prefix}.{verb}"),"job":job}));
         starting = false;
     }
 }
@@ -218,7 +398,10 @@ mod tests {
 
     #[test]
     fn only_confirmed_prepublication_limit_gets_a_definite_failure() {
-        for (status, expected) in [("FAILED", Outcome::Limit), ("UNCERTAIN", Outcome::Uncertain)] {
+        for (status, expected) in [
+            ("FAILED", Outcome::Limit),
+            ("UNCERTAIN", Outcome::Uncertain),
+        ] {
             let mut sends = 0;
             let result = run(
                 fixture(),
@@ -231,7 +414,9 @@ mod tests {
             assert_eq!(result, expected);
             assert_eq!(sends, 1);
         }
-        assert!(Outcome::Limit.message().contains("새 백업 파일은 저장하지 않았습니다"));
+        assert!(Outcome::Limit
+            .message(Operation::Backup)
+            .contains("새 백업 파일은 저장하지 않았습니다"));
     }
 
     #[test]
@@ -365,9 +550,124 @@ mod tests {
                 false
             },
         );
-        core.shutdown();
         assert_eq!(result, Outcome::Saved);
-        assert!(path.is_file());
+        let package = fs::read(&path).unwrap();
+        let out = root.join("out");
+        let restored = out.join("fresh-library");
+        let result = run(
+            Start::Restore {
+                source: restore_source(path.clone()).unwrap(),
+                destination: restore_target(&out, "fresh-library").unwrap(),
+            },
+            |v| core.request(v.as_object()?.clone()).ok().map(Value::Object),
+            || {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(15));
+                false
+            },
+        );
+        assert_eq!(result, Outcome::Saved);
+        assert!(!restored.join("db.lock").exists());
+        assert!(root.join("library/db.lock").exists());
+        core.shutdown();
+        assert!(restored.join("state.sqlite3").is_file());
+        assert_eq!(fs::read(&path).unwrap(), package);
         assert!(matches!(target(path), Err(Outcome::Existing)));
+    }
+
+    #[test]
+    fn restore_uses_exact_operation_and_keeps_both_paths_out_of_followups() {
+        for result in [
+            "RESTORED",
+            "CANCELLED",
+            "SAVED",
+            "UNCERTAIN",
+            "wrong-type",
+            "lost",
+        ] {
+            let mut messages = vec![];
+            let outcome = run(
+                Start::Restore {
+                    source: RestoreSource {
+                        path: "/synthetic/read.syllvabackup".into(),
+                        identity: (1, 2, 3, 4, 5),
+                    },
+                    destination: fixture(),
+                },
+                |r| {
+                    messages.push(r.clone());
+                    if messages.len() == 1 {
+                        Some(
+                            json!({"t":"restore.state","v":1,"job":r["job"],"state":"RUNNING","code":""}),
+                        )
+                    } else if result == "lost" {
+                        None
+                    } else {
+                        Some(
+                            json!({"t":if result == "wrong-type" { "backup.state" } else { "restore.state" },
+                                  "v":1,"job":r["job"],"state":result,"code":""}),
+                        )
+                    }
+                },
+                || true,
+            );
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0]["t"], "restore.start");
+            assert_eq!(messages[0]["source_identity"], json!([1, 2, 3, 4, 5]));
+            assert_eq!(
+                messages[1],
+                json!({"t":"restore.cancel","job":messages[0]["job"]})
+            );
+            assert_eq!(
+                outcome,
+                match result {
+                    "RESTORED" => Outcome::Saved,
+                    "CANCELLED" => Outcome::Cancelled,
+                    _ => Outcome::Uncertain,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn local_restore_selection_refuses_existing_folders_link_sources_and_synced_locations() {
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "syllva-native-restore-{:032x}",
+            u128::from_be_bytes(random)
+        ));
+        fs::create_dir(&root).unwrap();
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _owned = Remove(root.clone());
+        let source = root.join("fixture.syllvabackup");
+        fs::write(&source, b"synthetic archive selection only").unwrap();
+        let expected = fs::metadata(&source).unwrap();
+        let chosen = restore_source(source.clone()).unwrap();
+        assert_eq!(chosen.identity.0, expected.dev());
+        assert_eq!(chosen.identity.1, expected.ino());
+        assert_eq!(chosen.identity.2, expected.size());
+        let alias = root.join("alias.syllvabackup");
+        symlink(source, &alias).unwrap();
+        assert_eq!(restore_source(alias).err(), Some(Outcome::InvalidBackup));
+        let new = restore_target(&root, "future-dir").unwrap();
+        assert!(!Path::new(&new.path).exists());
+        fs::create_dir(&new.path).unwrap();
+        assert_eq!(
+            restore_target(&root, "future-dir").err(),
+            Some(Outcome::Existing)
+        );
+        assert_eq!(restore_target(&root, "..").err(), Some(Outcome::Invalid));
+        let cloud = root.join("Library/CloudStorage");
+        fs::create_dir_all(&cloud).unwrap();
+        let selected = cloud.join("test.syllvabackup");
+        fs::write(&selected, b"fixture").unwrap();
+        assert_eq!(restore_source(selected).err(), Some(Outcome::Invalid));
+        assert_eq!(restore_target(&cloud, "new").err(), Some(Outcome::Invalid));
     }
 }

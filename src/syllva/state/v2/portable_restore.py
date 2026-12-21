@@ -13,7 +13,7 @@ import stat
 import sys
 import zipfile
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
@@ -23,9 +23,15 @@ from syllva.state.v2 import portable_format as fmt
 from syllva.state.v2.portable_backup import BackupError, BackupSummary
 from syllva.state.v2.portable_restore_tree import Tree, new_workspace
 
+SourceIdentity = tuple[int, int, int, int, int]
+
+
+def _identity(info: os.stat_result) -> SourceIdentity:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
 
 @contextmanager
-def _source(path: Path, root: Path) -> Iterator[int]:
+def _source(path: Path, root: Path, expected: SourceIdentity | None) -> Iterator[int]:
     parent = v1._resolve(path.parent, "INVALID_BACKUP")
     v1._outside(parent, root)
     with v1._directory(parent) as selected:
@@ -35,14 +41,15 @@ def _source(path: Path, root: Path) -> Iterator[int]:
             original = os.fstat(fd)
             if not stat.S_ISREG(original.st_mode):
                 raise BackupError("INVALID_BACKUP")
+            if expected is not None and _identity(original) != expected:
+                raise BackupError("BACKUP_CHANGED")
             yield fd
             v1._assert_selected(path, selected, root)
             try:
                 current = os.stat(path.name, dir_fd=selected, follow_symlinks=False)
             except FileNotFoundError:
                 raise BackupError("BACKUP_CHANGED") from None
-            if (not os.path.samestat(original, current) or current.st_size != original.st_size
-                    or current.st_mtime_ns != original.st_mtime_ns or current.st_ctime_ns != original.st_ctime_ns):
+            if _identity(original) != _identity(current):
                 raise BackupError("BACKUP_CHANGED")
         finally:
             os.close(fd)
@@ -88,7 +95,8 @@ def _unpack(archive: zipfile.ZipFile, fd: int, tree: Tree, db_hash: str, payload
 
 
 def restore_backup(active: DataLayout, source: Path | None, destination: Path | None, *,
-                   cancelled: Callable[[], bool] = lambda: False) -> BackupSummary:
+                   cancelled: Callable[[], bool] = lambda: False, expected_source: SourceIdentity | None = None,
+                   expected_parent: tuple[int, int] | None = None) -> BackupSummary:
     """Create a new inactive library. The existing Core layout is an exclusion boundary only."""
     if source is None or destination is None:
         raise BackupError("CANCELLED")
@@ -99,12 +107,15 @@ def restore_backup(active: DataLayout, source: Path | None, destination: Path | 
         raise BackupError("INVALID_BACKUP")
     try:
         root = v1._resolve(active.root, "INVALID_TARGET")
-        # Exit closes and rechecks the input first; only then may the workspace
-        # context publish the completed tree.
-        with (new_workspace(destination, root, cancelled) as (fd, tree), _source(source, root) as archive_fd,
-              fmt.read_archive(archive_fd) as archive):
+        # Bind the selected source and index before making a workspace.
+        # Close and recheck the source before the only publication point.
+        with ExitStack() as inputs:
+            archive_fd = inputs.enter_context(_source(source, root, expected_source))
+            archive = inputs.enter_context(fmt.read_archive(archive_fd))
             db_hash, payloads, summary = fmt.index(archive)
-            _unpack(archive, fd, tree, db_hash, payloads, cancelled)
+            with new_workspace(destination, root, cancelled, expected_parent=expected_parent) as (fd, tree):
+                _unpack(archive, fd, tree, db_hash, payloads, cancelled)
+                inputs.close()
         return summary
     except BackupError:
         raise
