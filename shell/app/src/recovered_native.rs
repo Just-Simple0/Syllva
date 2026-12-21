@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use std::{
     ffi::{CString, OsString},
     fs::{self, File, OpenOptions},
-    io::{BufReader, Write},
+    io::{self, BufReader, Write},
     os::{
         fd::AsRawFd,
         unix::{
@@ -226,6 +226,7 @@ impl Checked {
 struct Scratch {
     path: PathBuf,
     identity: (u64, u64),
+    cleanup_on_drop: bool,
 }
 
 impl Scratch {
@@ -246,16 +247,26 @@ impl Scratch {
         Ok(Self {
             path,
             identity: (info.dev(), info.ino()),
+            cleanup_on_drop: true,
         })
+    }
+
+    fn remove_owned(&self) -> io::Result<()> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(info) if info.is_dir() && (info.dev(), info.ino()) == self.identity => {
+                fs::remove_dir_all(&self.path)
+            }
+            Ok(_) => Ok(()), // the name now belongs to another filesystem entry
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path)
-            .is_ok_and(|i| i.is_dir() && (i.dev(), i.ino()) == self.identity)
-        {
-            let _ = fs::remove_dir_all(&self.path);
+        if self.cleanup_on_drop {
+            let _ = self.remove_owned();
         }
     }
 }
@@ -277,7 +288,7 @@ pub struct Reader {
     auth: Arc<ShellSecret>,
     ended: Arc<AtomicBool>,
     // Field order matters: close/reap explicitly before releasing these.
-    _scratch: Scratch,
+    scratch: Mutex<Option<Scratch>>,
     default: DefaultLease,
 }
 
@@ -357,7 +368,7 @@ impl Reader {
             auth,
             ended,
             default: checked.normal,
-            _scratch: scratch,
+            scratch: Mutex::new(Some(scratch)),
         };
         let reached_eof = Arc::clone(&reader.ended);
         thread::spawn(move || {
@@ -546,6 +557,10 @@ impl Reader {
     }
 
     pub fn close(&self) {
+        self.stop_and_clean();
+    }
+
+    fn stop_and_clean(&self) -> bool {
         self.ended.store(true, Ordering::Release);
         if let Ok(mut state) = self.requests.try_lock() {
             state.rx.take(); // do not let the bounded stdout pump block cleanup
@@ -557,25 +572,60 @@ impl Reader {
         if let Ok(mut pipe) = self.pipe.lock() {
             pipe.take();
         }
-        if let Ok(mut child) = self.child.lock() {
-            if let Some(mut process) = child.take() {
-                let until = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < until {
-                    if process.try_wait().ok().flatten().is_some() {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-                let _ = process.kill();
-                let _ = process.wait();
+        let mut child = self
+            .child
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(process) = child.as_mut() {
+            if !reap_reader(process) {
+                return false; // retain the scratch: the process may still have it open
+            }
+            child.take();
+        }
+        // Reaping and scratch removal are one synchronized retirement step.
+        // A Window, responder or other Reader Arc may still be alive.
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(owned) = scratch.as_ref() {
+            if owned.remove_owned().is_ok() {
+                scratch.take();
             }
         }
+        true
+    }
+}
+
+fn reap_reader(process: &mut Child) -> bool {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        match process.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(err) if err.raw_os_error() == Some(libc::ECHILD) => return true,
+            Err(_) => break,
+        }
+    }
+    let _ = process.kill();
+    match process.wait() {
+        Ok(_) => true,
+        Err(err) => err.raw_os_error() == Some(libc::ECHILD),
     }
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.close();
+        if !self.stop_and_clean() {
+            if let Some(owned) = self
+                .scratch
+                .get_mut()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                owned.cleanup_on_drop = false;
+            }
+        }
     }
 }
 
@@ -740,6 +790,72 @@ assert json.loads(sys.stdin.readline())['t'] == 'view.close'
                 Some("VIEW_UNAVAILABLE")
             );
         }
+    }
+
+    #[test]
+    fn forced_child_failure_scrubs_owned_scratch_while_other_references_survive() {
+        let root = Scratch::new_under(&std::env::temp_dir()).unwrap();
+        let checked = fixture_checked(&root.path);
+        let scratch = Scratch::new_under(&root.path).unwrap();
+        let name = scratch.path.clone();
+        let script = r#"
+from pathlib import Path
+import sys, json, time
+hello = json.loads(sys.stdin.readline())
+workspace = Path(hello["scratch"]) / "fixture-private-snapshot"
+workspace.mkdir(mode=0o700)
+(workspace / "state.sqlite3").write_text("local synthetic data")
+print(json.dumps({"v":1,"t":"view.ready","ticket":hello["ticket"]}), flush=True)
+time.sleep(60)
+"#;
+        let reader = Arc::new(Reader::launch(child(script), checked, scratch, || false).unwrap());
+        let retained = Arc::clone(&reader);
+        assert!(name
+            .join("fixture-private-snapshot/state.sqlite3")
+            .is_file());
+        reader
+            .child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .kill()
+            .unwrap(); // test-owned child only
+        reader.close();
+        assert!(retained.child.lock().unwrap().is_none());
+        assert!(
+            !name.exists(),
+            "cleanup is synchronous, not deferred to the final Arc drop"
+        );
+        let normal = OpenOptions::new()
+            .write(true)
+            .open(root.path.join("db.lock"))
+            .unwrap();
+        let take = || unsafe { libc::flock(normal.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(
+            take(),
+            -1,
+            "the existing session still owns the default-library lease"
+        );
+        drop(reader);
+        drop(retained);
+        assert_eq!(take(), 0);
+    }
+
+    #[test]
+    fn cleanup_refuses_to_remove_a_replacement_scratch_name() {
+        let root = Scratch::new_under(&std::env::temp_dir()).unwrap();
+        let scratch = Scratch::new_under(&root.path).unwrap();
+        let original_name = scratch.path.clone();
+        let moved = root.path.join("previous-scratch");
+        fs::rename(&original_name, &moved).unwrap();
+        fs::create_dir(&original_name).unwrap();
+        fs::write(original_name.join("unrelated"), b"fixture unrelated entry").unwrap();
+        drop(scratch);
+        assert_eq!(
+            fs::read(original_name.join("unrelated")).unwrap(),
+            b"fixture unrelated entry"
+        );
     }
 
     #[test]

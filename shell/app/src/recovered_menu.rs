@@ -29,8 +29,13 @@ const CONFIRM: &str = "기본 앱 닫고 열기";
 const NORMAL: u8 = 0;
 const PICKING: u8 = 1;
 const TRANSITION: u8 = 2;
-const VIEWER: u8 = 3;
-const EXITING: u8 = 4;
+const OPENING: u8 = 3; // the normal process was reaped and its window destroyed
+const VIEWER: u8 = 4;
+const EXITING: u8 = 5;
+
+fn reader_close_enabled(mode: u8) -> bool {
+    matches!(mode, OPENING | VIEWER)
+}
 
 pub struct Controls {
     mode: AtomicU8,
@@ -69,7 +74,7 @@ pub fn defer_exit(app: &AppHandle, code: Option<i32>) -> bool {
     let Some(c) = controls(app) else {
         return false;
     };
-    if c.mode.load(Ordering::SeqCst) != TRANSITION {
+    if !matches!(c.mode.load(Ordering::SeqCst), TRANSITION | OPENING) {
         return false;
     }
     // Wry uses None for the automatic last-window exit. A programmatic
@@ -131,8 +136,8 @@ fn refresh(app: &AppHandle, c: &Arc<Controls>) {
     let _ = app.run_on_main_thread(move || {
         let mode = c.mode.load(Ordering::SeqCst);
         let _ = c.open.set_enabled(mode == NORMAL);
-        let _ = c.close.set_enabled(matches!(mode, TRANSITION | VIEWER));
-        let _ = c.close.set_text(if mode == TRANSITION {
+        let _ = c.close.set_enabled(reader_close_enabled(mode));
+        let _ = c.close.set_text(if mode == OPENING {
             "복원본 열기 취소"
         } else {
             "읽기 전용 창 닫기"
@@ -372,6 +377,16 @@ async fn open(app: AppHandle, c: Arc<Controls>, jar: Arc<Mutex<Jar>>) {
         finish_exit(&app, &c);
         return;
     }
+    // No reader cancellation is advertised or admitted until the
+    // ordinary Core has actually released and its old window is gone.
+    if c.mode
+        .compare_exchange(TRANSITION, OPENING, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        drop(released);
+        return;
+    }
+    refresh(&app, &c);
     let state = Arc::clone(&c);
     match tauri::async_runtime::spawn_blocking(move || {
         // Register before spawn. The guard remains held until any unannounced
@@ -410,7 +425,7 @@ async fn open(app: AppHandle, c: Arc<Controls>, jar: Arc<Mutex<Jar>>) {
             };
             if state
                 .mode
-                .compare_exchange(TRANSITION, VIEWER, Ordering::SeqCst, Ordering::SeqCst)
+                .compare_exchange(OPENING, VIEWER, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
                 let _ = send.try_send(false);
@@ -447,7 +462,7 @@ pub fn handle(app: &AppHandle, id: &MenuId, jar: &Arc<Mutex<Jar>>) -> bool {
         return false;
     };
     if id == CLOSE {
-        if matches!(c.mode.load(Ordering::SeqCst), TRANSITION | VIEWER) {
+        if reader_close_enabled(c.mode.load(Ordering::SeqCst)) {
             app.exit(0);
         }
         return true;
@@ -465,4 +480,21 @@ pub fn handle(app: &AppHandle, id: &MenuId, jar: &Arc<Mutex<Jar>>) -> bool {
     refresh(app, &c);
     tauri::async_runtime::spawn(open(app.clone(), c, Arc::clone(jar)));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_open_cannot_quit_the_ordinary_session_while_release_can_still_refuse() {
+        // This same predicate controls both the menu appearance and handling
+        // a menu event queued before a phase update. A busy/refused release
+        // has only TRANSITION -> NORMAL and therefore cannot create Quit.
+        for phase in [NORMAL, PICKING, TRANSITION, NORMAL, EXITING] {
+            assert!(!reader_close_enabled(phase));
+        }
+        assert!(reader_close_enabled(OPENING)); // real Core reap + window destruction succeeded
+        assert!(reader_close_enabled(VIEWER));
+    }
 }

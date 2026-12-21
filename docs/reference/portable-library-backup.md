@@ -36,7 +36,7 @@ The synthetic contract test removes the original path, restores to a new one and
 
 ## Open the restored folder read-only on macOS
 
-In the front Syllva window, choose **복원본 → 복원본 읽기 전용으로 열기…** and select the **folder created by Restore**, not the backup file. Save any edits in the current window first. A final confirmation closes the normal library and replaces its window with an offline, read-only viewer. If a task or an unsaved transcription draft is in progress, finish or discard it and try again; cancelling the picker or declining confirmation leaves the normal session alone.
+In the front Syllva window, choose **복원본 → 복원본 읽기 전용으로 열기…** and select the **folder created by Restore**, not the backup file. Save any edits in the current window first. A final confirmation closes the normal library and replaces its window with an offline, read-only viewer. If a task or an unsaved transcription draft is in progress, finish or discard it and try again; cancelling the picker or declining confirmation leaves the normal session alone. **Cancel opening the restored copy** is only offered after the normal library has closed.
 
 Browse stored PDFs, transcripts, notes, and wrong-answer history. PDF pages are images, so links and other PDF actions do not run; the viewer accepts PDFs up to 64 MiB. It does not reopen Canvas, change the default library, or make archived records current evidence. While viewing, the ordinary app cannot reopen the default database. Close the viewer and **reopen Syllva yourself** to return to your normal library. The same applies if opening fails after the normal app already closed.
 
