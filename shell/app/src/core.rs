@@ -203,6 +203,7 @@ impl Core {
     /// One request, one reply (requests are serialized by the replies lock).
     pub fn request(&self, message: Map<String, Value>) -> Result<Map<String, Value>, String> {
         let replies = self.replies.lock().map_err(|_| "reply lock poisoned")?;
+        if self.state.load(Ordering::SeqCst) != RUNNING { return Err("the Core is stopping".into()); }
         write_message(&self.stdin, message)?;
         match replies.recv_timeout(REPLY_TIMEOUT) {
             Ok(reply) => Ok(reply),
@@ -221,10 +222,23 @@ impl Core {
     }
 
     fn stop(&self) -> bool {
+        self.stop_with_grace(50)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn shutdown_during_backup(&self) {
+        // Give cancellable IO time to unwind; don't claim cancellation or
+        // success if a stalled filesystem forces the existing kill fallback.
+        if !self.stop_with_grace(300) {
+            eprintln!("syllva: library backup outcome unconfirmed; inspect the chosen location");
+        }
+    }
+
+    fn stop_with_grace(&self, tenths: u32) -> bool {
         self.state.store(STOPPING, Ordering::SeqCst);
-        let _ = write_message(&self.stdin, object(json!({"t": "shutdown", "grace_ms": 3000})));
+        let _ = write_message(&self.stdin, object(json!({"t": "shutdown", "grace_ms": tenths.saturating_sub(20) * 100})));
         if let Ok(mut child) = self.child.lock() {
-            for _ in 0..50 {
+            for _ in 0..tenths {
                 if let Ok(Some(status)) = child.try_wait() {
                     return status.success();
                 }

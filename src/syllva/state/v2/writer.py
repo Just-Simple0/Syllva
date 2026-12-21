@@ -61,6 +61,7 @@ class StateWriter:
         self._connection = connection
         self._columns: dict[str, frozenset[str]] = {}
         self._lock = threading.RLock()
+        self._gate_priority = threading.Lock()
         self._depth = 0  # transaction nesting; only touched while holding _lock
         self._owner: int | None = None  # thread that opened the current transaction
 
@@ -71,11 +72,27 @@ class StateWriter:
         package verification happen later, outside this lock. Reopening its
         filename would allow a replaced path to select a different database.
         """
-        with self._lock:
+        class YieldToGate(Exception):
+            pass
+
+        def checkpoint(status: int, remaining: int, total: int) -> None:
+            progress(status, remaining, total)
+            if self._gate_priority.locked():
+                raise YieldToGate
+
+        # An interactive gate confirmation takes precedence. Never stall the
+        # Shell request/heartbeat loop behind a long background DB snapshot.
+        if self._gate_priority.locked() or not self._lock.acquire(blocking=False):
+            return False
+        try:
             if self._connection.in_transaction:
                 return False
-            self._connection.backup(target, pages=256, progress=progress)
+            self._connection.backup(target, pages=256, progress=checkpoint)
             return True
+        except YieldToGate:
+            return False
+        finally:
+            self._lock.release()
 
     # -- transactions ---------------------------------------------------------
 
@@ -315,7 +332,9 @@ class StateWriter:
         if ((target_kind == "exam" and (type(exam_draft_id) is not int or exam_draft_id < 1))
                 or (target_kind != "exam" and exam_draft_id is not None)):
             raise PolicyViolation("invalid gate draft parameter")
-        with self._lock:  # waits for another thread's transaction; then _depth > 0 means same-thread nesting
+        if self._owner == threading.get_ident():
+            raise PolicyViolation("commit_gate must not run inside another transaction")
+        with self._gate_priority, self._lock:  # a background snapshot yields at its next page checkpoint
             if self._depth or self._connection.in_transaction:
                 raise PolicyViolation("commit_gate must not run inside another transaction")
             return self._commit_gate_locked(

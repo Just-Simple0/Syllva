@@ -1,7 +1,7 @@
 """Core-only, local library backup v1. No renderer route or restore operation.
 
-The input Database is owned by the running Core. A future native save dialog
-must supply the destination; never accept a destination from the web view.
+The input Database is owned by the running Core. A native save dialog supplies
+the destination and its directory identity; never accept these from the web view.
 """
 
 from __future__ import annotations
@@ -302,7 +302,10 @@ def _verify_published(destination: Path, selected: int, expected: os.stat_result
         raise BackupError("PUBLISHED_TARGET_CHANGED")
 
 
-def export_backup(live: Database, destination: Path | None, *, cancelled: Callable[[], bool] = lambda: False) -> BackupSummary:
+def export_backup(
+    live: Database, destination: Path | None, *, cancelled: Callable[[], bool] = lambda: False,
+    expected_parent: tuple[int, int] | None = None,
+) -> BackupSummary:
     """Make a new exact local file. Unsupported filesystem primitives fail closed.
 
     POSIX native/Core foundation; do not expose to the renderer or use fallback
@@ -322,6 +325,9 @@ def export_backup(live: Database, destination: Path | None, *, cancelled: Callab
         _outside(parent, live.layout.root)
         _outside(_resolve(Path(tempfile.gettempdir()), "BACKUP_FAILED"), live.layout.root)
         with _directory(parent) as selected, ExitStack() as clean:
+            info = os.fstat(selected)
+            if expected_parent is not None and (info.st_dev, info.st_ino) != expected_parent:
+                raise BackupError("TARGET_CHANGED")
             _assert_selected(destination, selected, live.layout.root)
             # Anchor publication to the chosen directory descriptor. The
             # kernel's link operation refuses existing files, including symlinks.
@@ -367,20 +373,15 @@ def export_backup(live: Database, destination: Path | None, *, cancelled: Callab
             return result
     except BackupError:
         raise
-    except FileExistsError:
-        raise BackupError("TARGET_EXISTS") from None
-    except OSError as exc:
+    except (OSError, sqlite3.Error, ValueError, zipfile.BadZipFile, KeyError, MemoryError) as exc:
+        # Check the publication boundary before any ordinary failure or cancel
+        # mapping. Even EEXIST can originate during directory cleanup (rmdir).
         if published:
             raise BackupError("PUBLISHED_CLEANUP_INCOMPLETE") from None
+        if isinstance(exc, FileExistsError):
+            raise BackupError("TARGET_EXISTS") from None
         _check(cancelled)
-        if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
+        if (isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None))
+                or isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL):
             raise BackupError("NO_SPACE") from None
-        raise BackupError("BACKUP_FAILED") from None
-    except sqlite3.Error as exc:
-        _check(cancelled)
-        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
-            raise BackupError("NO_SPACE") from None
-        raise BackupError("BACKUP_FAILED") from None
-    except (ValueError, zipfile.BadZipFile, KeyError, MemoryError):
-        _check(cancelled)
         raise BackupError("BACKUP_FAILED") from None

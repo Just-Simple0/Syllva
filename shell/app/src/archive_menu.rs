@@ -31,12 +31,20 @@ where
     F: FnOnce(&WebviewWindow) -> D + Send + 'static,
     D: Future<Output = T> + Send + 'static,
 {
+    native_dialog_when(app, |_| true, open).await
+}
+
+pub(crate) async fn native_dialog_when<T, F, D>(app: &AppHandle, eligible: fn(&WebviewWindow) -> bool, open: F) -> Option<T>
+where
+    F: FnOnce(&WebviewWindow) -> D + Send + 'static,
+    D: Future<Output = T> + Send + 'static,
+{
     let (send, mut recv) = tauri::async_runtime::channel(1);
     let owner = app.clone();
     app.run_on_main_thread(move || {
         if let Some(window) = owner
             .get_webview_window("main")
-            .filter(|w| w.is_visible().unwrap_or(false))
+            .filter(|w| w.is_visible().unwrap_or(false) && eligible(w))
         {
             let _ = send.try_send(open(&window));
         }

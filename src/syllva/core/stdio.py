@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
 from syllva import __version__
+from syllva.core.backup_job import NativeBackup
 from syllva.core.logging import configure, log_event
 from syllva.core.secret import Secret
 from syllva.library.dblock import DatabaseLocked
@@ -264,9 +265,12 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
         canvas_sync.start(automatic=True)  # catch up established baselines once per app start
     channel.send({"t": "ready", "port": port, "bootstrap": sessions.issue_bootstrap("main"), "core_version": __version__})
     log_event("CORE_READY", port=port)
+    backups = NativeBackup(db) if sys.platform == hello.platform == "darwin" else None
     try:
-        return _loop(channel, sessions, gate)
+        return _loop(channel, sessions, gate, backups)
     finally:
+        if backups is not None:
+            backups.close()
         worker.stop()
         server.stop()
         if models.setup is not None:
@@ -351,29 +355,46 @@ def _gate_message(gate: Any, item: dict[str, Any]) -> dict[str, Any]:
     return confirmed
 
 
-def _loop(channel: Channel, sessions: Any, gate: Any = None) -> int:
+def _loop(channel: Channel, sessions: Any, gate: Any = None, backups: NativeBackup | None = None,
+          *, clock: Callable[[], float] = time.monotonic) -> int:
     inbox: queue.Queue[dict[str, Any] | None | ProtocolViolation] = queue.Queue()
+    last_ping = clock()
+    heartbeat = threading.Lock()
+
+    def remaining() -> float:
+        with heartbeat:
+            return last_ping + PING_TIMEOUT_S - clock()
 
     def reader() -> None:
+        nonlocal last_ping
         while True:
             try:
                 message = channel.read()
             except ProtocolViolation as exc:
                 inbox.put(exc)
                 return
+            # A well-formed, timely ping counts on arrival, even when another
+            # FIFO request is being served. A late ping cannot revive a lost Shell.
+            if (message is not None and message.get("t") == "ping" and type(message.get("v")) is int
+                    and message["v"] == PROTOCOL_VERSION and type(message.get("seq")) is int
+                    and 0 <= message["seq"] < 2**64):
+                with heartbeat:
+                    now = clock()
+                    if now - last_ping < PING_TIMEOUT_S:
+                        last_ping = now
             inbox.put(message)
             if message is None:
                 return
 
     threading.Thread(target=reader, name="stdin", daemon=True).start()
-    last_ping = time.monotonic()
     while True:
+        left = remaining()
+        if left <= 0:
+            log_event("CORE_PING_TIMEOUT")
+            return EXIT_SHELL_GONE
         try:
-            item = inbox.get(timeout=1.0)
+            item = inbox.get(timeout=min(1.0, left))
         except queue.Empty:
-            if time.monotonic() - last_ping > PING_TIMEOUT_S:
-                log_event("CORE_PING_TIMEOUT")
-                return EXIT_SHELL_GONE
             continue
         if item is None:
             return EXIT_SHELL_GONE
@@ -384,8 +405,10 @@ def _loop(channel: Channel, sessions: Any, gate: Any = None) -> int:
         if type(item.get("v")) is not int or item.get("v") != PROTOCOL_VERSION or kind == "hello":
             log_event("CORE_PROTOCOL_VIOLATION", t=kind)
             return EXIT_PROTOCOL
+        if kind != "shutdown" and remaining() <= 0:
+            log_event("CORE_PING_TIMEOUT")
+            return EXIT_SHELL_GONE
         if kind == "ping":
-            last_ping = time.monotonic()
             seq = item.get("seq")
             channel.send({"t": "pong", "seq": seq if type(seq) is int else None})
         elif kind == "shutdown":
@@ -403,6 +426,8 @@ def _loop(channel: Channel, sessions: Any, gate: Any = None) -> int:
                 channel.send({"t": "error", "code": "BAD_WINDOW_LABEL", "message": "invalid window label"})
                 continue
             channel.send({"t": "session.bootstrap_ok", "window_label": label, "bootstrap": sessions.issue_bootstrap(label)})
+        elif kind in ("backup.start", "backup.status", "backup.cancel") and backups is not None:
+            channel.send(backups.handle(item))
         elif kind in ("gate.get", "gate.confirm", "gate.deny") and gate is not None:
             channel.send(_gate_message(gate, item))
         else:
