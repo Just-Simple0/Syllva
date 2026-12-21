@@ -227,19 +227,23 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
         return EXIT_PROTOCOL
 
     data = layout()
-    configure(data.root / "logs")
-    channel.quiet = False
-    log_event("CORE_START", core_version=__version__, platform=hello.platform)
     try:
         db = open_database(data)
     except DatabaseLocked:
         channel.send({"t": "error", "code": "DB_LOCKED", "message": "another Core holds the library"})
-        log_event("CORE_DB_LOCKED")
         return EXIT_DB_LOCKED
     except Exception as exc:  # noqa: BLE001 - reported by code, never with content
         channel.send({"t": "error", "code": "MIGRATION_FAILED", "message": type(exc).__name__})
-        log_event("CORE_MIGRATION_FAILED", error=type(exc).__name__)
         return EXIT_MIGRATION
+    try:
+        configure(data.logs_dir)  # log setup/pruning is writing: only the lock owner may do it
+    except OSError:
+        db.close()
+        configure(None)
+        channel.send({"t": "error", "code": "LOG_UNAVAILABLE", "message": "the library log is unavailable"})
+        return EXIT_MIGRATION
+    channel.quiet = False
+    log_event("CORE_START", core_version=__version__, platform=hello.platform)
 
     from syllva.canvas.archive import CanvasArchive
     from syllva.canvas.client import LiveCanvasClient
@@ -347,12 +351,18 @@ def run_headless() -> int:
     """Development/CI mode (§6.7): no Shell, so no shell_secret and no Human-Proof."""
 
     data = layout()
-    configure(data.root / "logs")
     try:
         db = open_database(data)
     except DatabaseLocked:
         sys.stderr.write("the library is in use by another Core\n")
         return EXIT_DB_LOCKED
+    try:
+        configure(data.logs_dir)
+    except OSError:
+        db.close()
+        configure(None)
+        sys.stderr.write("the library log is unavailable\n")
+        return EXIT_MIGRATION
     from syllva.ui.http import create_app
     from syllva.ui.sessions import SessionStore
 

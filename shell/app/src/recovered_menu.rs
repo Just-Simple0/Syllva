@@ -18,6 +18,7 @@ use crate::{
     archive_menu::native_dialog_when,
     core::Core,
     recovered_native::{self, Selection, SwitchError},
+    recovered_ownership::Ownership,
     recovered_screen::{Screen, LABEL},
 };
 
@@ -37,7 +38,7 @@ pub struct Controls {
     destroyed_main: AtomicBool,
     open: MenuItem<Wry>,
     close: MenuItem<Wry>,
-    viewer: Mutex<Option<Arc<Screen>>>,
+    viewer: Ownership<Screen>,
 }
 
 pub fn install(app: &AppHandle, menu: &Menu<Wry>) -> tauri::Result<()> {
@@ -50,7 +51,7 @@ pub fn install(app: &AppHandle, menu: &Menu<Wry>) -> tauri::Result<()> {
         destroyed_main: AtomicBool::new(false),
         open,
         close,
-        viewer: Mutex::new(None),
+        viewer: Ownership::default(),
     }));
     Ok(())
 }
@@ -64,10 +65,20 @@ pub fn normal_allowed(app: &AppHandle) -> bool {
     controls(app).is_none_or(|c| matches!(c.mode.load(Ordering::SeqCst), NORMAL | PICKING))
 }
 
-pub fn keep_open(app: &AppHandle) -> bool {
-    controls(app).is_some_and(|c| {
-        c.mode.load(Ordering::SeqCst) == TRANSITION && c.closing_main.load(Ordering::SeqCst)
-    })
+pub fn defer_exit(app: &AppHandle, code: Option<i32>) -> bool {
+    let Some(c) = controls(app) else {
+        return false;
+    };
+    if c.mode.load(Ordering::SeqCst) != TRANSITION {
+        return false;
+    }
+    // Wry uses None for the automatic last-window exit. A programmatic
+    // Quit/close has an explicit code; a user-closing the main window
+    // before we intentionally destroy it also cancels the handoff.
+    if code.is_some() || !c.closing_main.load(Ordering::SeqCst) {
+        c.viewer.cancel();
+    }
+    true
 }
 
 pub fn screen(app: &AppHandle) -> Option<Arc<Screen>> {
@@ -75,15 +86,15 @@ pub fn screen(app: &AppHandle) -> Option<Arc<Screen>> {
     if c.mode.load(Ordering::SeqCst) != VIEWER {
         return None;
     }
-    let slot = c.viewer.lock().ok()?;
-    slot.as_ref().map(Arc::clone)
+    c.viewer.current()
 }
 
 pub fn close_screen(app: &AppHandle) {
     if let Some(c) = controls(app) {
         c.mode.store(EXITING, Ordering::SeqCst);
-        let screen = c.viewer.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(screen) = screen {
+        // Cocoa termination can go directly to Exit. Startup workers
+        // registered before spawn do not need the UI thread to unwind.
+        if let Some(screen) = c.viewer.cancel_and_take() {
             screen.close();
         }
     }
@@ -94,7 +105,7 @@ pub fn window_event(window: &tauri::Window, event: &WindowEvent) {
         if let Some(c) = controls(window.app_handle()) {
             if window.label() == "main" {
                 c.destroyed_main.store(true, Ordering::SeqCst);
-            } else if window.label() == LABEL {
+            } else if window.label() == LABEL && c.mode.load(Ordering::SeqCst) == VIEWER {
                 // Normal window never restarts automatically at viewer close.
                 window.app_handle().exit(0);
             }
@@ -121,6 +132,11 @@ fn refresh(app: &AppHandle, c: &Arc<Controls>) {
         let mode = c.mode.load(Ordering::SeqCst);
         let _ = c.open.set_enabled(mode == NORMAL);
         let _ = c.close.set_enabled(matches!(mode, TRANSITION | VIEWER));
+        let _ = c.close.set_text(if mode == TRANSITION {
+            "복원본 열기 취소"
+        } else {
+            "읽기 전용 창 닫기"
+        });
     });
 }
 
@@ -137,7 +153,23 @@ async fn inform(app: &AppHandle, code: &str) {
     .await;
 }
 
-async fn late_failure(app: &AppHandle, code: &str) {
+fn finish_exit(app: &AppHandle, c: &Controls) {
+    c.mode.store(EXITING, Ordering::SeqCst);
+    app.exit(0);
+}
+
+fn cancelled_exit(app: &AppHandle, c: &Controls) -> bool {
+    if !c.viewer.cancelled() {
+        return false;
+    }
+    finish_exit(app, c);
+    true
+}
+
+async fn late_failure(app: &AppHandle, c: &Controls, code: &str) {
+    if cancelled_exit(app, c) {
+        return;
+    }
     let text = format!("{}\n\n읽기 전용 열람을 시작하지 않았습니다. 기본 라이브러리로 돌아가려면 Syllva를 닫고 직접 다시 여세요.",
                        crate::recovered_screen::user_error(code));
     let owner = app.clone();
@@ -157,7 +189,7 @@ async fn late_failure(app: &AppHandle, code: &str) {
     if let Some(future) = recv.recv().await {
         future.await;
     }
-    app.exit(0);
+    finish_exit(app, c);
 }
 
 struct ResetPick(AppHandle, Arc<Controls>);
@@ -310,66 +342,82 @@ async fn open(app: AppHandle, c: Arc<Controls>, jar: Arc<Mutex<Jar>>) {
     {
         Ok(Ok(released)) => released,
         Ok(Err(SwitchError::Refused(code))) => {
+            if cancelled_exit(&app, &c) {
+                return;
+            }
             c.mode.store(NORMAL, Ordering::SeqCst);
             inform(&app, &code).await;
             return;
         }
         Ok(Err(SwitchError::Closed(code))) => {
             let _ = remove_normal_window(&app, &c, &jar).await;
-            late_failure(&app, &code).await;
+            late_failure(&app, &c, &code).await;
             return;
         }
         Ok(Err(SwitchError::Unconfirmed)) | Err(_) => {
             if let Ok(mut jar) = jar.lock() {
                 jar.seal();
             }
-            late_failure(&app, "VIEW_UNAVAILABLE").await;
+            late_failure(&app, &c, "VIEW_UNAVAILABLE").await;
             return;
         }
     };
     if !remove_normal_window(&app, &c, &jar).await {
-        late_failure(&app, "VIEW_UNAVAILABLE").await;
+        drop(released);
+        late_failure(&app, &c, "VIEW_UNAVAILABLE").await;
+        return;
+    }
+    if c.viewer.cancelled() {
+        drop(released);
+        finish_exit(&app, &c);
         return;
     }
     let state = Arc::clone(&c);
-    let viewer = match tauri::async_runtime::spawn_blocking(move || {
-        if state.mode.load(Ordering::SeqCst) != TRANSITION {
-            return Err("VIEW_UNAVAILABLE".into());
+    match tauri::async_runtime::spawn_blocking(move || {
+        // Register before spawn. The guard remains held until any unannounced
+        // child has closed/reaped or a ready Screen belongs to the Shell.
+        let owner = state.viewer.begin().ok_or("VIEW_CANCELLED")?;
+        let reader = released.start(|| state.viewer.cancelled())?;
+        if owner.publish(Screen::new(reader)) {
+            Ok::<(), String>(())
+        } else {
+            Err("VIEW_CANCELLED".into())
         }
-        released.start()
     })
     .await
     {
-        Ok(Ok(viewer)) => Arc::new(Screen::new(viewer)),
+        Ok(Ok(())) => {}
         Ok(Err(code)) => {
-            late_failure(&app, &code).await;
+            late_failure(&app, &c, &code).await;
             return;
         }
         Err(_) => {
-            late_failure(&app, "VIEW_UNAVAILABLE").await;
+            late_failure(&app, &c, "VIEW_UNAVAILABLE").await;
             return;
         }
-    };
+    }
+    if cancelled_exit(&app, &c) {
+        return;
+    }
     let owner = app.clone();
     let state = Arc::clone(&c);
     let (send, mut recv) = tauri::async_runtime::channel(1);
     if app
         .run_on_main_thread(move || {
+            let Some(viewer) = state.viewer.current() else {
+                let _ = send.try_send(false);
+                return;
+            };
             if state
                 .mode
                 .compare_exchange(TRANSITION, VIEWER, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
-                return; // Quit won; the unbound viewer shuts down on drop.
-            }
-            let url = viewer.url();
-            let navigation = Arc::clone(&viewer);
-            if let Ok(mut slot) = state.viewer.lock() {
-                *slot = Some(viewer);
-            } else {
                 let _ = send.try_send(false);
                 return;
             }
+            let url = viewer.url();
+            let navigation = Arc::downgrade(&viewer);
             let opened = WebviewWindowBuilder::new(&owner, LABEL, WebviewUrl::CustomProtocol(url))
                 .title("Syllva · 복원본 읽기 전용")
                 .inner_size(960., 740.)
@@ -378,7 +426,11 @@ async fn open(app: AppHandle, c: Arc<Controls>, jar: Arc<Mutex<Jar>>) {
                 .disable_drag_drop_handler()
                 .on_download(|_, _| false)
                 .on_new_window(|_, _| NewWindowResponse::Deny)
-                .on_navigation(move |url| navigation.allow_navigation(url))
+                .on_navigation(move |url| {
+                    navigation
+                        .upgrade()
+                        .is_some_and(|screen| screen.allow_navigation(url))
+                })
                 .build()
                 .is_ok();
             let _ = send.try_send(opened);
@@ -386,7 +438,7 @@ async fn open(app: AppHandle, c: Arc<Controls>, jar: Arc<Mutex<Jar>>) {
         .is_err()
         || recv.recv().await != Some(true)
     {
-        late_failure(&app, "VIEW_UNAVAILABLE").await;
+        late_failure(&app, &c, "VIEW_UNAVAILABLE").await;
     }
 }
 

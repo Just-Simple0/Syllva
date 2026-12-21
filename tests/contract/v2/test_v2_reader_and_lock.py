@@ -105,3 +105,28 @@ def test_lock_is_released_when_the_holder_process_dies(tmp_path: Path) -> None:
             if time.monotonic() > deadline:
                 raise
             time.sleep(0.1)
+
+
+def test_first_start_creates_private_root_and_owns_lock_before_layout(tmp_path, monkeypatch):
+    import stat
+
+    from syllva.library.paths import DataLayout
+
+    new = layout(tmp_path / "new" / "library")
+    ensure = DataLayout.ensure
+    observed = []
+
+    def check(self):
+        assert self.root == new.root and self.root.exists()
+        if sys.platform != "win32":
+            assert stat.S_IMODE(self.root.stat().st_mode) == 0o700
+        with pytest.raises(DatabaseLocked):
+            DatabaseLock(self.lock_path).acquire()
+        observed.append(self.root)
+        return ensure(self)
+
+    monkeypatch.setattr(DataLayout, "ensure", check)
+    assert not new.root.exists()
+    with open_database(new) as db:
+        assert db.lock.held and new.db_path.is_file()
+    assert observed == [new.root]

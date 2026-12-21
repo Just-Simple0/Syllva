@@ -17,7 +17,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{sync_channel, Receiver},
+        mpsc::{sync_channel, Receiver, RecvTimeoutError},
         Arc, Mutex,
     },
     thread,
@@ -261,7 +261,7 @@ impl Drop for Scratch {
 }
 
 struct Requests {
-    rx: Receiver<Frame>,
+    rx: Option<Receiver<Frame>>,
     next: u64,
 }
 
@@ -277,8 +277,8 @@ pub struct Reader {
     auth: Arc<ShellSecret>,
     ended: Arc<AtomicBool>,
     // Field order matters: close/reap explicitly before releasing these.
-    default: DefaultLease,
     _scratch: Scratch,
+    default: DefaultLease,
 }
 
 fn kind(reply: &Frame) -> Option<&str> {
@@ -302,7 +302,7 @@ fn code(reply: &Frame) -> &str {
 }
 
 impl Released {
-    pub fn start(self) -> Result<Reader, String> {
+    pub fn start(self, cancelled: impl Fn() -> bool) -> Result<Reader, String> {
         let mut launch = core::core_command().map_err(|_| "VIEW_UNAVAILABLE")?;
         for variable in [
             "HOME",
@@ -316,12 +316,21 @@ impl Released {
             launch,
             self.0,
             Scratch::new_under(Path::new("/private/tmp"))?,
+            cancelled,
         )
     }
 }
 
 impl Reader {
-    fn launch(mut command: Command, checked: Checked, scratch: Scratch) -> Result<Self, String> {
+    fn launch(
+        mut command: Command,
+        checked: Checked,
+        scratch: Scratch,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        if cancelled() {
+            return Err("VIEW_CANCELLED".into());
+        }
         let path = scratch.path.to_str().ok_or("VIEW_UNAVAILABLE")?.to_owned();
         let mut child = command
             .stdin(Stdio::piped())
@@ -341,7 +350,10 @@ impl Reader {
         let reader = Self {
             pipe,
             child: Mutex::new(Some(child)),
-            requests: Mutex::new(Requests { rx, next: 1 }),
+            requests: Mutex::new(Requests {
+                rx: Some(rx),
+                next: 1,
+            }),
             auth,
             ended,
             default: checked.normal,
@@ -381,13 +393,25 @@ impl Reader {
                 }
             }
         });
-        let hello = reader
-            .requests
-            .lock()
-            .map_err(|_| "VIEW_UNAVAILABLE")?
-            .rx
-            .recv_timeout(START_TIMEOUT)
-            .map_err(|_| "VIEW_UNAVAILABLE")?;
+        let deadline = Instant::now() + START_TIMEOUT;
+        let hello = {
+            let state = reader.requests.lock().map_err(|_| "VIEW_UNAVAILABLE")?;
+            let queue = state.rx.as_ref().ok_or("VIEW_UNAVAILABLE")?;
+            loop {
+                if cancelled() {
+                    return Err("VIEW_CANCELLED".into());
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err("VIEW_UNAVAILABLE".into());
+                }
+                match queue.recv_timeout(left.min(Duration::from_millis(40))) {
+                    Ok(frame) => break frame,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return Err("VIEW_UNAVAILABLE".into()),
+                }
+            }
+        };
         if matches_ticket(&hello, ticket) {
             match kind(&hello) {
                 Some("view.ready") if hello.len() == 3 && !reader.ended.load(Ordering::Acquire) => {
@@ -401,14 +425,40 @@ impl Reader {
     }
 
     pub fn fetch(&self, op: &str, parameters: Value) -> Result<Body, String> {
+        self.fetch_for(op, parameters, READ_TIMEOUT)
+    }
+
+    fn fetch_for(&self, op: &str, parameters: Value, timeout: Duration) -> Result<Body, String> {
         if self.ended.load(Ordering::Acquire) || !self.default.matches() {
+            self.close();
             return Err("VIEW_UNAVAILABLE".into());
         }
         let mut requests = self.requests.try_lock().map_err(|_| "VIEW_BUSY")?;
+        match self.receive(&mut requests, op, parameters, timeout) {
+            Ok(Ok(body)) => Ok(body),
+            // A matched, complete view.error ends this request normally.
+            Ok(Err(code)) => Err(code),
+            Err(fault) => {
+                self.ended.store(true, Ordering::Release);
+                requests.rx.take(); // discard any abandoned sequence before stopping the child
+                drop(requests);
+                self.close(); // terminal transport/protocol failure: never issue a new request
+                Err(fault.into())
+            }
+        }
+    }
+
+    fn receive(
+        &self,
+        requests: &mut Requests,
+        op: &str,
+        parameters: Value,
+        timeout: Duration,
+    ) -> Result<Result<Body, String>, &'static str> {
         let seq = requests.next;
         requests.next = seq.checked_add(1).ok_or("PROTOCOL")?;
+        let queue = requests.rx.as_ref().ok_or("VIEW_UNAVAILABLE")?;
         let mut query = map(parameters);
-        query.insert("v".into(), json!(1));
         query.insert("t".into(), json!("view.read"));
         query.insert("auth".into(), json!(self.auth.hello_value()));
         query.insert("seq".into(), json!(seq));
@@ -416,9 +466,8 @@ impl Reader {
         write(&self.pipe, Value::Object(query))?;
         let started = Instant::now();
         let receive = || {
-            requests
-                .rx
-                .recv_timeout(READ_TIMEOUT.saturating_sub(started.elapsed()))
+            queue
+                .recv_timeout(timeout.saturating_sub(started.elapsed()))
                 .map_err(|_| "VIEW_UNAVAILABLE")
         };
         let mut body = Vec::new();
@@ -426,10 +475,12 @@ impl Reader {
         loop {
             let answer = receive()?;
             if answer.get("seq").and_then(Value::as_u64) != Some(seq) {
-                return Err("PROTOCOL".into());
+                return Err("PROTOCOL");
             }
             match kind(&answer) {
-                Some("view.error") if answer.len() == 4 => return Err(code(&answer).into()),
+                Some("view.error") if answer.len() == 4 && code(&answer) != "PROTOCOL" => {
+                    return Ok(Err(code(&answer).into()));
+                }
                 Some("view.body") if header.is_none() && answer.len() == 6 => {
                     let format = answer
                         .get("format")
@@ -441,7 +492,7 @@ impl Reader {
                     };
                     let bound = if op == "pdf" { PDF_MAX } else { TEXT_MAX };
                     if format != expected {
-                        return Err("PROTOCOL".into());
+                        return Err("PROTOCOL");
                     }
                     let size = answer
                         .get("size")
@@ -464,10 +515,10 @@ impl Reader {
                 }
                 Some("view.chunk") if answer.len() == 5 => {
                     let Some((size, _)) = &header else {
-                        return Err("PROTOCOL".into());
+                        return Err("PROTOCOL");
                     };
                     if answer.get("offset").and_then(Value::as_u64) != Some(body.len() as u64) {
-                        return Err("PROTOCOL".into());
+                        return Err("PROTOCOL");
                     }
                     let data = answer
                         .get("data")
@@ -476,26 +527,29 @@ impl Reader {
                         .ok_or("PROTOCOL")?;
                     let part = STANDARD.decode(data).map_err(|_| "PROTOCOL")?;
                     if part.is_empty() || body.len() + part.len() > *size {
-                        return Err("PROTOCOL".into());
+                        return Err("PROTOCOL");
                     }
                     body.extend(part);
                 }
                 Some("view.done") if answer.len() == 3 => {
                     return match header {
-                        Some((size, status)) if body.len() == size => Ok(Body {
+                        Some((size, status)) if body.len() == size => Ok(Ok(Body {
                             bytes: body,
                             status,
-                        }),
-                        _ => Err("PROTOCOL".into()),
+                        })),
+                        _ => Err("PROTOCOL"),
                     };
                 }
-                _ => return Err("PROTOCOL".into()),
+                _ => return Err("PROTOCOL"),
             }
         }
     }
 
     pub fn close(&self) {
         self.ended.store(true, Ordering::Release);
+        if let Ok(mut state) = self.requests.try_lock() {
+            state.rx.take(); // do not let the bounded stdout pump block cleanup
+        }
         let _ = write(
             &self.pipe,
             json!({"t":"view.close","auth":self.auth.hello_value()}),
@@ -528,6 +582,199 @@ impl Drop for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_checked(dir: &Path) -> Checked {
+        let lock = dir.join("db.lock");
+        fs::write(&lock, b"fixture normal lock").unwrap();
+        let info = fs::metadata(&lock).unwrap();
+        let normal_lock = (info.dev(), info.ino());
+        let normal = DefaultLease::pin(lock, normal_lock).unwrap();
+        normal.take().unwrap();
+        Checked {
+            selection: Selection {
+                path: dir.to_str().unwrap().into(),
+                dev: 10,
+                ino: 20,
+            },
+            probe: Check {
+                v: 1,
+                t: "view.checked".into(),
+                ticket: "a".repeat(32),
+                lock: (1, 2, 0, 3, 4),
+                db: (1, 3, 100, 3, 4),
+                blobs: (1, 4),
+                normal_lock,
+            },
+            normal,
+        }
+    }
+
+    fn child(script: &str) -> Command {
+        let program = std::env::var("PYTHON").unwrap_or_else(|_| "python3".into());
+        let mut run = Command::new(program);
+        run.args(["-c", script]);
+        run
+    }
+
+    #[test]
+    fn cancelled_startup_reaps_the_real_unannounced_child_before_default_can_reopen() {
+        use crate::recovered_ownership::Ownership;
+        let root = Scratch::new_under(&std::env::temp_dir()).unwrap();
+        let started = root.path.join("started");
+        let finished = root.path.join("finished");
+        let checked = fixture_checked(&root.path);
+        let scratch = Scratch::new_under(&root.path).unwrap();
+        let scratch_name = scratch.path.clone();
+        let mut command = child(
+            r#"
+from pathlib import Path
+import json, os, sys, time
+hello = json.loads(sys.stdin.readline())
+Path(os.environ["STARTED"]).touch()
+close = json.loads(sys.stdin.readline())
+assert close['t'] == 'view.close' and close['auth'] == hello['auth']
+time.sleep(.25)
+Path(os.environ["FINISHED"]).touch()
+"#,
+        );
+        command.env("STARTED", &started).env("FINISHED", &finished);
+        let owner = Arc::new(Ownership::<Reader>::default());
+        let worker_owner = Arc::clone(&owner);
+        let worker = thread::spawn(move || {
+            let opening = worker_owner.begin().unwrap();
+            match Reader::launch(command, checked, scratch, || worker_owner.cancelled()) {
+                Err(code) => assert_eq!(code, "VIEW_CANCELLED"),
+                Ok(reader) => {
+                    assert!(
+                        !opening.publish(reader),
+                        "must not publish after cancellation"
+                    );
+                }
+            }
+        });
+        let until = Instant::now() + Duration::from_secs(8);
+        while !started.exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            started.exists(),
+            "synthetic child has opened its pipes without sending ready"
+        );
+        let writer = OpenOptions::new()
+            .write(true)
+            .open(root.path.join("db.lock"))
+            .unwrap();
+        let try_write =
+            || unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(try_write(), -1, "default is still excluded at startup");
+        assert!(
+            owner.cancel_and_take().is_none(),
+            "Exit must wait for the unannounced child, not publish it"
+        );
+        assert!(
+            finished.exists(),
+            "graceful delayed child cleanup completed before Exit"
+        );
+        assert!(
+            !scratch_name.exists(),
+            "private scratch was removed before Exit"
+        );
+        assert_eq!(
+            try_write(),
+            0,
+            "manual default restart only after the viewer process was reaped"
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn an_abandoned_or_malformed_response_retires_the_viewer_pipe() {
+        for (tail, delay, expected) in [
+            ("time.sleep(.35)", 0.08, "VIEW_UNAVAILABLE"),
+            (
+                "emit({'t':'view.done','seq':call['seq'] + 1})",
+                1.0,
+                "PROTOCOL",
+            ),
+        ] {
+            let root = Scratch::new_under(&std::env::temp_dir()).unwrap();
+            let checked = fixture_checked(&root.path);
+            let scratch = Scratch::new_under(&root.path).unwrap();
+            let script = format!(
+                r#"
+import sys, json, time
+def emit(item):
+    print(json.dumps({{'v':1, **item}}), flush=True)
+hello = json.loads(sys.stdin.readline())
+emit({{'t':'view.ready','ticket':hello['ticket']}})
+call = json.loads(sys.stdin.readline())
+{tail}
+assert json.loads(sys.stdin.readline())['t'] == 'view.close'
+"#
+            );
+            let reader = Reader::launch(child(&script), checked, scratch, || false).unwrap();
+            assert_eq!(
+                reader
+                    .fetch_for(
+                        "catalog",
+                        json!({"after":""}),
+                        Duration::from_secs_f64(delay)
+                    )
+                    .err()
+                    .as_deref(),
+                Some(expected)
+            );
+            assert!(
+                reader.child.lock().unwrap().is_none(),
+                "the retired child was reaped"
+            );
+            assert!(
+                reader.pipe.lock().unwrap().is_none(),
+                "no subsequent command can reuse the retired serial pipe"
+            );
+            assert_eq!(
+                reader
+                    .fetch("catalog", json!({"after":""}))
+                    .err()
+                    .as_deref(),
+                Some("VIEW_UNAVAILABLE")
+            );
+        }
+    }
+
+    #[test]
+    fn a_matched_view_level_refusal_leaves_the_next_sequence_usable() {
+        let root = Scratch::new_under(&std::env::temp_dir()).unwrap();
+        let checked = fixture_checked(&root.path);
+        let scratch = Scratch::new_under(&root.path).unwrap();
+        let script = r#"
+import sys, json
+def emit(item):
+    print(json.dumps({'v':1, **item}), flush=True)
+hello = json.loads(sys.stdin.readline())
+emit({'t':'view.ready','ticket':hello['ticket']})
+one = json.loads(sys.stdin.readline())
+emit({'t':'view.error','seq':one['seq'],'code':'VIEW_UNAVAILABLE'})
+two = json.loads(sys.stdin.readline())
+assert two['seq'] == one['seq'] + 1
+emit({'t':'view.body','seq':two['seq'],'format':'json','size':2,'status':''})
+emit({'t':'view.chunk','seq':two['seq'],'offset':0,'data':'e30='})
+emit({'t':'view.done','seq':two['seq']})
+assert json.loads(sys.stdin.readline())['t'] == 'view.close'
+"#;
+        let reader = Reader::launch(child(script), checked, scratch, || false).unwrap();
+        assert_eq!(
+            reader
+                .fetch("catalog", json!({"after":""}))
+                .err()
+                .as_deref(),
+            Some("VIEW_UNAVAILABLE")
+        );
+        assert_eq!(
+            reader.fetch("catalog", json!({"after":""})).unwrap().bytes,
+            b"{}"
+        );
+    }
 
     #[test]
     fn default_lease_excludes_the_existing_writer_inode_without_writing_it() {
@@ -637,7 +884,7 @@ stdio.main_stdio()
         let scratch = Scratch::new_under(&root.path).unwrap();
         let dir = scratch.path.clone();
         {
-            let reader = Reader::launch(make("viewer"), released.0, scratch)
+            let reader = Reader::launch(make("viewer"), released.0, scratch, || false)
                 .expect("new real viewer handshake");
             let record: Value = serde_json::from_slice(
                 &reader.fetch("catalog", json!({"after":""})).unwrap().bytes,

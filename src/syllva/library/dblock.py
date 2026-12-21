@@ -53,7 +53,10 @@ class DatabaseLock:
     def acquire(self) -> Self:
         if self._fd is not None:
             return self
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Bootstrapping a missing data root is necessary before creating its
+        # lock. An existing root must not be chmod'ed or otherwise modified
+        # by a process that may lose the lock.
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         os.set_inheritable(fd, False)
         try:

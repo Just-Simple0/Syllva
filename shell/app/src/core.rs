@@ -154,12 +154,12 @@ impl Core {
             let mut release_seen = false;
             loop {
                 match frame::read_message(&mut reader) {
-                    Ok(message) if message.get("t").and_then(Value::as_str) == Some("pong") => continue,
                     Ok(message) => {
                         if release_seen {
                             watch_state.store(HANDOFF_BROKEN, Ordering::SeqCst);
                             return;
                         }
+                        if message.get("t").and_then(Value::as_str) == Some("pong") { continue; }
                         release_seen = watch_state.load(Ordering::SeqCst) == HANDOFF
                             && message.get("t").and_then(Value::as_str) == Some("view.released");
                         if tx.send(message).is_err() {
@@ -442,6 +442,8 @@ time.sleep(.30)"#;
             (r#"{"v":1,"t":"view.released","ticket":"fixture"}"#, "sys.exit(4)"),
             (r#"{"v":1,"t":"view.released","ticket":"fixture"}"#, "time.sleep(.45)"),
             (r#"{"v":1,"t":"view.released","ticket":"fixture"}"#, "print('not a frame', flush=True)"),
+            (r#"{"v":1,"t":"view.released","ticket":"fixture"}"#,
+             r#"print('{"v":1,"t":"pong","seq":1}', flush=True)"#),
         ] {
             let (on_lost, lost) = lost_channel();
             let script = format!("{READY}\nsys.stdin.readline()\nprint(r'{reply}', flush=True)\n{after}");

@@ -839,3 +839,40 @@ def test_handoff_refuses_an_active_admission_and_does_not_retire_it(recovered):
         assert sent[0]["status"] == 503
 
     asyncio.run(exercise())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the native offline switch owns Darwin flock leases")
+@pytest.mark.parametrize("target", ["default", "selected"])
+def test_contending_ordinary_child_cannot_touch_viewer_leased_library(recovered, tmp_path, target):
+    import fcntl
+
+    active, selected, scratch, *_ = recovered
+    root = active.root if target == "default" else selected
+    # Preserve a synthetic pre-existing mode and an old log that an admitted
+    # ordinary Core would legitimately normalize/prune on startup.
+    for path in (root / "logs", root / "tmp"):
+        path.chmod(0o750)
+    historical = root / "logs" / "syllva-20000101.jsonl"
+    historical.write_bytes(b'{"synthetic":"old ordinary log"}\n')
+
+    def snapshot():
+        return [(p.relative_to(root), p.stat().st_mode, p.stat().st_mtime_ns, p.stat().st_ctime_ns,
+                 p.read_bytes() if p.is_file() else None) for p in [root, *sorted(root.rglob("*"))]]
+
+    @contextmanager
+    def shell_lease():
+        # Match the Shell's non-writing lease of the actual default lock.
+        with active.lock_path.open("rb") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+    lease = shell_lease() if target == "default" else _open(selected, scratch)
+    before = snapshot()
+    with lease, _fixture_pipe(tmp_path, offline=False, default=root) as (proc, send, receive):
+        auth = base64.urlsafe_b64encode(b"S" * 32).decode().rstrip("=")
+        send({"t": "hello", "platform": "darwin", "secret_b64": auth, "shell_version": "fixture"})
+        result = receive()
+        assert result["t"] == "error" and result["code"] == "DB_LOCKED"
+        assert proc.wait(timeout=5) == 3
+        assert snapshot() == before
+    assert historical.exists() and snapshot() == before and not list(scratch.iterdir())

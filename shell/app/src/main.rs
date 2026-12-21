@@ -13,6 +13,8 @@ mod recovered_menu;
 #[cfg(target_os = "macos")]
 mod recovered_native;
 #[cfg(target_os = "macos")]
+mod recovered_ownership;
+#[cfg(target_os = "macos")]
 mod recovered_pdf;
 #[cfg(target_os = "macos")]
 mod recovered_screen;
@@ -212,8 +214,8 @@ fn main() {
         .expect("failed to build the Syllva shell");
     app.run(move |_app, event| {
         #[cfg(target_os = "macos")]
-        if let RunEvent::ExitRequested { code: None, api, .. } = &event {
-            if recovered_menu::keep_open(_app) { api.prevent_exit(); }
+        if let RunEvent::ExitRequested { code, api, .. } = &event {
+            if recovered_menu::defer_exit(_app, *code) { api.prevent_exit(); }
         }
         if let RunEvent::Exit = event {
             #[cfg(target_os = "macos")]
