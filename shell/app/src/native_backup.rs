@@ -130,8 +130,17 @@ impl Outcome {
 }
 
 fn known_sync_path(path: &Path) -> bool {
-    path.ancestors()
-        .any(|p| p.ends_with("Library/CloudStorage") || p.ends_with("Library/Mobile Documents"))
+    path.ancestors().any(|p| {
+        let library = p
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str());
+        let directory = p.file_name().and_then(|s| s.to_str());
+        library.is_some_and(|s| s.eq_ignore_ascii_case("Library"))
+            && directory.is_some_and(|s| {
+                s.eq_ignore_ascii_case("CloudStorage") || s.eq_ignore_ascii_case("Mobile Documents")
+            })
+    })
 }
 
 fn local_folder(path: &Path) -> Result<fs::File, Outcome> {
@@ -630,6 +639,24 @@ mod tests {
     }
 
     #[test]
+    fn known_cloud_components_are_case_insensitive_and_not_prefixes() {
+        for path in [
+            "/fixture/library/CLOUDstorage",
+            "/fixture/LIBRARY/mobile DOCUMENTS/synthetic",
+            "/fixture/Library/cLoUdStOrAgE/one/two",
+        ] {
+            assert!(known_sync_path(Path::new(path)));
+        }
+        for path in [
+            "/fixture/Library/CloudStorage-local",
+            "/fixture/NotLibrary/Mobile Documents",
+            "/fixture/Library/personal/CloudStorage",
+        ] {
+            assert!(!known_sync_path(Path::new(path)));
+        }
+    }
+
+    #[test]
     fn local_restore_selection_refuses_existing_folders_link_sources_and_synced_locations() {
         let mut random = [0u8; 16];
         getrandom::getrandom(&mut random).unwrap();
@@ -663,7 +690,7 @@ mod tests {
             Some(Outcome::Existing)
         );
         assert_eq!(restore_target(&root, "..").err(), Some(Outcome::Invalid));
-        let cloud = root.join("Library/CloudStorage");
+        let cloud = root.join("LiBrArY/cLoUdStOrAgE");
         fs::create_dir_all(&cloud).unwrap();
         let selected = cloud.join("test.syllvabackup");
         fs::write(&selected, b"fixture").unwrap();

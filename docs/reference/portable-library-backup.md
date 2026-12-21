@@ -22,7 +22,7 @@ The target must not lie in the live library. The writer stages a private file in
 
 Human validation of the installed app’s Finder sheets remains a separate acceptance gate.
 
-## Restore to a new library (Core only)
+## Restore to a new folder on macOS
 
 In the front Mac window, choose **자료 → 새 폴더로 학습 라이브러리 복원…**. Choose a trusted local `.syllvabackup` file, then an **existing parent folder** outside the current library that is not synced. Confirm the new folder name shown by Syllva; you do not need to create it yourself. If a file, symlink or even an empty folder already has that name, Syllva will not replace it. Cancelling a selection or the confirmation creates nothing.
 
@@ -32,4 +32,4 @@ Restore accepts stored v1/schema 20 packages only. It checks member names, sizes
 
 After verification and sync, a single non-replacing directory rename publishes the complete tree (macOS or Linux on a filesystem supporting the corresponding primitive). Windows/unsupported volumes have no overwrite fallback. Cancellation before publication discards only owned staging entries. `PUBLISHED_SYNC_UNCONFIRMED`, `PUBLISHED_TARGET_CHANGED` and `PUBLISHED_CLEANUP_INCOMPLETE` are not confirmed restores: the completed tree may already be visible. Do not delete it or retry over it. `STAGING_CLEANUP_INCOMPLETE` means private staging could not be completely removed; no completed target is claimed.
 
-The synthetic contract test removes the original path, restores to a new one and deletes the archive before reopening the result offline. It checks original PDF bytes, a timestamp-limited transcript, a cited note and the original wrong-answer feedback. This is not validation of a user's actual library, installed-app restore, OS chooser or cross-device activation.
+The synthetic contract test removes the original path, restores to a new one and deletes the archive before reopening the result offline. It checks original PDF bytes, a timestamp-limited transcript, a cited note and the original wrong-answer feedback. These tests do not exercise a user's actual library. Opening the restored copy in the normal installed app, operating the Finder sheets, and validating a signed build remain separate acceptance checks.
