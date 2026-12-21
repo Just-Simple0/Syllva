@@ -4,6 +4,10 @@
 
 mod archive_http;
 mod archive_menu;
+#[cfg(target_os = "macos")]
+mod backup_menu;
+#[cfg(target_os = "macos")]
+mod native_backup;
 mod core;
 mod gate;
 #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
@@ -86,6 +90,9 @@ fn main() {
         .menu(move |handle| {
             let menu = Menu::default(handle)?;
             let save = MenuItem::with_id(handle, archive_menu::ID, "보관 PDF 저장", true, None::<&str>)?;
+            #[cfg(target_os = "macos")]
+            backup_menu::install(handle, &menu, &save)?;
+            #[cfg(not(target_os = "macos"))]
             menu.append(&Submenu::with_items(handle, "자료", true, &[&save])?)?;
             if fixed_model {
                 let settings = MenuItem::with_id(handle, transcription_menu::MANAGE, "한국어 음성 모델 관리…", true, None::<&str>)?;
@@ -98,6 +105,11 @@ fn main() {
             Ok(menu)
         })
         .on_menu_event(move |app, event| {
+            #[cfg(target_os = "macos")]
+            if event.id() == backup_menu::SAVE || event.id() == backup_menu::CANCEL {
+                backup_menu::handle(app, event.id() == backup_menu::CANCEL);
+                return;
+            }
             if event.id() == archive_menu::ID {
                 archive_menu::start(app, port, &menu_secret, &jar);
             } else if fixed_model && event.id() == transcription_menu::MANAGE {
@@ -162,6 +174,11 @@ fn main() {
         .expect("failed to build the Syllva shell");
     app.run(move |_app, event| {
         if let RunEvent::Exit = event {
+            #[cfg(target_os = "macos")]
+            if backup_menu::active(_app) {
+                core.shutdown_during_backup();
+                return;
+            }
             core.shutdown();
         }
     });

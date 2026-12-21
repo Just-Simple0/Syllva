@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
 from syllva import __version__
+from syllva.core.backup_job import NativeBackup
 from syllva.core.logging import configure, log_event
 from syllva.core.secret import Secret
 from syllva.library.dblock import DatabaseLocked
@@ -264,9 +265,12 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
         canvas_sync.start(automatic=True)  # catch up established baselines once per app start
     channel.send({"t": "ready", "port": port, "bootstrap": sessions.issue_bootstrap("main"), "core_version": __version__})
     log_event("CORE_READY", port=port)
+    backups = NativeBackup(db) if sys.platform == hello.platform == "darwin" else None
     try:
-        return _loop(channel, sessions, gate)
+        return _loop(channel, sessions, gate, backups)
     finally:
+        if backups is not None:
+            backups.close()
         worker.stop()
         server.stop()
         if models.setup is not None:
@@ -351,7 +355,7 @@ def _gate_message(gate: Any, item: dict[str, Any]) -> dict[str, Any]:
     return confirmed
 
 
-def _loop(channel: Channel, sessions: Any, gate: Any = None) -> int:
+def _loop(channel: Channel, sessions: Any, gate: Any = None, backups: NativeBackup | None = None) -> int:
     inbox: queue.Queue[dict[str, Any] | None | ProtocolViolation] = queue.Queue()
 
     def reader() -> None:
@@ -403,6 +407,8 @@ def _loop(channel: Channel, sessions: Any, gate: Any = None) -> int:
                 channel.send({"t": "error", "code": "BAD_WINDOW_LABEL", "message": "invalid window label"})
                 continue
             channel.send({"t": "session.bootstrap_ok", "window_label": label, "bootstrap": sessions.issue_bootstrap(label)})
+        elif kind in ("backup.start", "backup.status", "backup.cancel") and backups is not None:
+            channel.send(backups.handle(item))
         elif kind in ("gate.get", "gate.confirm", "gate.deny") and gate is not None:
             channel.send(_gate_message(gate, item))
         else:

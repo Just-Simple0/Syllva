@@ -1,0 +1,234 @@
+"""Native-only backup IPC; no personal profile, online service or real credential."""
+from __future__ import annotations
+
+import json
+import queue
+import sys
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+import pytest
+from test_v2_gate import material as gate_material  # noqa: F401 - synthetic verified-gate fixture
+
+from syllva.core import backup_job
+from syllva.core.stdio import _loop
+from syllva.state.v2.portable_backup import BackupError
+
+pytestmark = pytest.mark.contract
+JOB, OTHER = "a" * 32, "b" * 32
+
+
+def start(path, key=JOB):
+    st = path.parent.stat()
+    return {"v": 1, "t": "backup.start", "job": key, "destination": str(path),
+            "parent_dev": st.st_dev, "parent_ino": st.st_ino}
+
+
+def req(kind, key=JOB):
+    return {"v": 1, "t": f"backup.{kind}", "job": key}
+
+
+def terminal(api, key=JOB):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        reply = api.handle(req("status", key))
+        if reply.get("state") != "RUNNING":
+            return reply
+        time.sleep(.005)
+    pytest.fail("job did not finish")
+
+
+@pytest.mark.parametrize("changes", [
+    {"job": "bad"}, {"job": 1}, {"parent_dev": True}, {"parent_ino": -1},
+    {"destination": "/tmp/../sample.syllvabackup"}, {"destination": "relative.syllvabackup"},
+    {"destination": "/tmp/notes.pdf"}, {"destination": 1}, {"target": "unused"},
+    {"v": True}, {"job": "A" * 32}, {"destination": "/bad\x00name.syllvabackup"},
+])
+def test_strict_request_never_opens_any_destination(v2_db, tmp_path, changes, monkeypatch):
+    called = []
+    monkeypatch.setattr(backup_job, "export_backup", lambda *a, **kw: called.append(True))
+    api = backup_job.NativeBackup(v2_db)
+    assert api.handle(start(tmp_path / "synthetic.syllvabackup") | changes)["t"] == "backup.refused"
+    api.close()
+    assert not called
+
+
+@pytest.mark.parametrize(("result", "state", "code"), [
+    ("late", "SAVED", ""), ("cancel", "CANCELLED", ""), ("NO_SPACE", "FAILED", "NO_SPACE"),
+    ("PUBLISHED_TARGET_CHANGED", "UNCERTAIN", "PUBLISHED_TARGET_CHANGED"),
+    ("PUBLISHED_CLEANUP_INCOMPLETE", "UNCERTAIN", "PUBLISHED_CLEANUP_INCOMPLETE"),
+    ("PUBLISHED_SYNC_UNCONFIRMED", "UNCERTAIN", "PUBLISHED_SYNC_UNCONFIRMED"),
+    ("unknown", "UNCERTAIN", "OUTCOME_UNKNOWN"), ("internal-private-detail", "UNCERTAIN", "OUTCOME_UNKNOWN"),
+])
+def test_exact_job_lifetime_cancellation_and_terminal_mapping(v2_db, tmp_path, monkeypatch, result, state, code):
+    entered, release = threading.Event(), threading.Event()
+    seen = []
+    def export(_db, path, *, cancelled, expected_parent):
+        seen.append((path, expected_parent))
+        entered.set()
+        assert release.wait(4) and cancelled()
+        if result == "unknown":
+            raise RuntimeError("synthetic path-shaped error")
+        if result != "late":
+            raise BackupError("CANCELLED" if result == "cancel" else result)
+
+    monkeypatch.setattr(backup_job, "export_backup", export)
+    api = backup_job.NativeBackup(v2_db)
+    path = tmp_path / "synthetic.syllvabackup"
+    msg = start(path)
+    try:
+        assert api.handle(msg)["state"] == "RUNNING" and entered.wait(2)
+        assert api.handle(start(path, OTHER))["code"] == "BUSY"
+        assert api.handle(req("cancel", OTHER))["code"] == "UNKNOWN_JOB"
+        assert api.handle(req("status") | {"destination": str(path)})["code"] == "BAD_REQUEST"
+        assert api.handle(req("cancel"))["state"] == "RUNNING"  # never infer cancel after publication
+        release.set()
+        assert terminal(api) == {"t": "backup.state", "job": JOB, "state": state, "code": code}
+        assert api.handle(msg)["code"] == "DUPLICATE_JOB"
+        assert seen == [(path, (msg["parent_dev"], msg["parent_ino"]))]
+        assert str(path) not in json.dumps(api.handle(req("status")))
+    finally:
+        release.set()
+        api.close()
+    assert api.handle(start(path, OTHER))["code"] == "STOPPING"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="export requires a POSIX filesystem")
+def test_selected_directory_identity_is_bound_before_first_write(v2_db, tmp_path):
+    folder = tmp_path / "selected"
+    folder.mkdir()
+    path = folder / "backup.syllvabackup"
+    msg = start(path)
+    folder.rename(tmp_path / "original")
+    folder.mkdir()
+    api = backup_job.NativeBackup(v2_db)
+    try:
+        api.handle(msg)
+        assert terminal(api)["code"] == "TARGET_CHANGED"
+        assert not list(folder.iterdir()) and not list((tmp_path / "original").iterdir())
+    finally:
+        api.close()
+
+
+class Pipe:
+    def __init__(self):
+        self.input, self.output = queue.Queue(), queue.Queue()
+    def read(self):
+        return self.input.get()
+    def send(self, data):
+        self.output.put(data)
+    def ask(self, data):
+        self.input.put(data)
+        return self.output.get(timeout=5)
+
+
+@pytest.mark.parametrize("quit_message", [None, {"v": 1, "t": "shutdown"}])
+def test_heartbeat_and_close_join_worker_before_releasing_database(v2_db, tmp_path, monkeypatch, quit_message):
+    entered, cancelled_event, unwound, release = (threading.Event() for _ in range(4))
+    def export(_db, _path, *, cancelled, expected_parent):
+        entered.set()
+        deadline = time.monotonic() + 5
+        while not cancelled():
+            assert time.monotonic() < deadline
+            time.sleep(.005)
+        cancelled_event.set()
+        assert _db.lock.held and release.wait(5)
+        unwound.set()
+        raise BackupError("CANCELLED")
+    monkeypatch.setattr(backup_job, "export_backup", export)
+    api, pipe, exits = backup_job.NativeBackup(v2_db), Pipe(), []
+    def run():
+        try:
+            exits.append(_loop(pipe, None, backups=api))
+        finally:
+            api.close()
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert pipe.ask(start(tmp_path / "synthetic.syllvabackup"))["state"] == "RUNNING"
+        assert entered.wait(2)
+        assert pipe.ask({"t": "ping", "v": 1, "seq": 8}) == {"t": "pong", "seq": 8}
+        pipe.input.put(quit_message)
+        assert cancelled_event.wait(2)
+        assert thread.is_alive() and not unwound.is_set()
+    finally:
+        release.set()
+        pipe.input.put(None)  # release the independent stdin reader after shutdown
+        thread.join(5)
+    assert unwound.is_set() and not thread.is_alive()
+    assert exits == [0 if quit_message else 5]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires online POSIX export")
+def test_confirmed_gate_preempts_db_copy_and_heartbeat_continues(v2_db, tmp_path, monkeypatch, request):
+    synthetic_material = request.getfixturevalue("gate_material")
+    from test_v2_gate import SECRET, SESSION, WINDOW, Sessions, _begin, _mac
+
+    from syllva.core.secret import Secret
+    from syllva.gate.service import GateService
+    sessions = Sessions()
+    writer = v2_db.writer()
+    service = GateService(writer, sessions.alive, secret=Secret(SECRET), shell_version="fixture")
+    nonce = _begin(service, synthetic_material, SESSION, WINDOW)
+    proof = _mac(nonce, service.view(nonce, WINDOW)["request_hash"])
+    entered = threading.Event()
+    snapshot = writer.snapshot_to
+    def slow_snapshot(copy, progress):
+        def checkpoint(*args):
+            entered.set()
+            until = time.monotonic() + 4
+            while not writer._gate_priority.locked():
+                assert time.monotonic() < until, "gate did not get priority"
+                time.sleep(.003)
+            progress(*args)
+        return snapshot(copy, checkpoint)
+    monkeypatch.setattr(writer, "snapshot_to", slow_snapshot)
+    api, pipe = backup_job.NativeBackup(v2_db), Pipe()
+    thread = threading.Thread(target=_loop, args=(pipe, sessions, service, api))
+    thread.start()
+    target = tmp_path / "new.syllvabackup"
+    try:
+        assert pipe.ask(start(target))["state"] == "RUNNING" and entered.wait(2)
+        reply = pipe.ask({"t": "gate.confirm", "v": 1, "nonce_id": nonce, "window_label": WINDOW, "mac_b64": proof})
+        assert reply["status"] == "COMMITTED"
+        assert pipe.ask({"t": "ping", "v": 1, "seq": 9}) == {"t": "pong", "seq": 9}
+        assert terminal(api)["code"] == "LIBRARY_BUSY" and not target.exists()
+        assert v2_db.connection.execute("SELECT COUNT(*) FROM human_gate_log").fetchone()[0] == 1
+    finally:
+        pipe.input.put(None)
+        thread.join(5)
+        api.close()
+
+
+@pytest.mark.parametrize("hello", ["darwin", "linux"])
+def test_real_stdio_transport_against_synthetic_library(tmp_path, hello):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from support.shell_sim import ShellSim
+    shell = ShellSim(tmp_path / "library")
+    destination = tmp_path / "test-only.syllvabackup"
+    try:
+        shell.hello(platform=hello)
+        shell.send(start(destination))
+        reply = shell.recv()
+        if hello != sys.platform or hello != "darwin":
+            assert reply["code"] == "UNKNOWN_TYPE" and not destination.exists()
+            return
+        assert (reply["t"], reply["state"], reply["job"]) == ("backup.state", "RUNNING", JOB)
+        deadline = time.monotonic() + 10
+        while reply["state"] == "RUNNING":
+            assert time.monotonic() < deadline
+            shell.send(req("status"))
+            reply = shell.recv()
+            time.sleep(.01)
+        assert reply == {"v": 1, "t": "backup.state", "job": JOB, "state": "SAVED", "code": ""}
+        with zipfile.ZipFile(destination) as package:
+            assert set(package.namelist()) == {"manifest.json", "state.sqlite3"}
+            assert json.loads(package.read("manifest.json"))["blob_count"] == 0
+        assert destination.name.encode() not in b"".join(shell.raw_stdout) + shell.stderr
+        for file in (tmp_path / "library/logs").glob("*"):
+            if file.is_file():
+                assert destination.name.encode() not in file.read_bytes()
+    finally:
+        shell.stop()
