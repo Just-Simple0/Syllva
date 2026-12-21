@@ -6,9 +6,11 @@ import base64
 import hashlib
 import io
 import ipaddress
+import os
 import shutil
 import socket
 import sqlite3
+import zipfile
 from contextlib import ExitStack, closing
 
 import pytest
@@ -28,6 +30,7 @@ from syllva.library.blobs import BlobNotFound, BlobStore
 from syllva.library.paths import layout
 from syllva.retrieval.service import RetrievalService
 from syllva.state.v2.database import open_database
+from syllva.state.v2.portable_backup import export_backup
 from syllva.study.exam_drafts import ExamDrafts
 from syllva.ui.http import create_app
 from syllva.ui.library import LibraryApi
@@ -58,7 +61,8 @@ def client_for(db, intake, stack):
     return client
 
 
-def test_offline_restore(study, v2_db, monkeypatch, tmp_path, handles):  # noqa: F811 - fixture injection
+@pytest.mark.parametrize("portable", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "posix", reason="POSIX export v1"))])
+def test_offline_restore(study, v2_db, monkeypatch, tmp_path, handles, portable):  # noqa: F811 - fixture injection
     # TestClient runs in-process, but Windows asyncio can use a numeric
     # loopback TCP connection for its internal socketpair.
     def require_loopback(host):
@@ -122,6 +126,16 @@ def test_offline_restore(study, v2_db, monkeypatch, tmp_path, handles):  # noqa:
     assert first.json()["outcome"] == "WRONG"
     assert first.json()["feedback"]["evidence"] == "Chapter 2 opening"
 
+    note_path = "/api/study/notes/" + exam
+    citation = next(item for item in main.get(note_path).json()["locators"] if item["start"] == 2)
+    section = {"scope_revision": revision, "section": 1, "expected_revision": 0, "title": "My note",
+               "body": "Synthetic durable revision", "change_reason": "Initial version", "citation": citation}
+    preview = main.post(note_path + "/preview", json=section)
+    assert preview.status_code == 200
+    assert main.post(note_path + "/save", json={**section, "preview_token": preview.json()["preview_token"]}).status_code == 201
+    saved_note = main.get(note_path).json()["sections"]
+    assert saved_note[0]["evidence_status"] == "CURRENT"
+
     db = v2_db.connection
     payload = make_pdf_bytes(["Independent synthetic Canvas archive"])
     pdf_hash = hashlib.sha256(payload).hexdigest()
@@ -143,14 +157,32 @@ def test_offline_restore(study, v2_db, monkeypatch, tmp_path, handles):  # noqa:
     original = v2_db.layout
     backup = layout(tmp_path / "backup").ensure()
     handles.close()
-    v2_db.close()
-    with (
-        closing(sqlite3.connect(original.db_path.as_uri() + "?mode=ro", uri=True)) as source,
-        closing(sqlite3.connect(backup.db_path)) as dest,
-    ):
-        source.backup(dest)
-        assert dest.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-    shutil.copytree(original.blobs_dir, backup.blobs_dir, dirs_exist_ok=True)
+    if portable:
+        bundle = tmp_path / "chosen.syllva-backup"
+        export_backup(v2_db, bundle)
+        v2_db.close()
+        # Only inspect the test's own freshly created bundle. This is not an
+        # end-user restore implementation and never applies an existing archive.
+        with zipfile.ZipFile(bundle) as archive:
+            backup.db_path.write_bytes(archive.read("state.sqlite3"))
+            with closing(sqlite3.connect(backup.db_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as snapshot:
+                assert snapshot.execute("PRAGMA foreign_key_check").fetchone() is None
+                assert all(not snapshot.execute(f"SELECT 1 FROM {t}").fetchone() for t in ("canvas_profile", "canvas_courses"))
+                assert snapshot.execute("SELECT 1 FROM canvas_files WHERE status='STORED'").fetchone()
+                for (key,) in snapshot.execute("SELECT sha256 FROM blobs"):
+                    target = BlobStore(backup.blobs_dir, backup.tmp_dir).path_for(key)
+                    target.parent.mkdir(exist_ok=True)
+                    target.write_bytes(archive.read(f"blobs/{key[:2]}/{key}"))
+        bundle.unlink()
+    else:
+        v2_db.close()
+        with (
+            closing(sqlite3.connect(original.db_path.as_uri() + "?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(backup.db_path)) as dest,
+        ):
+            source.backup(dest)
+            assert dest.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        shutil.copytree(original.blobs_dir, backup.blobs_dir, dirs_exist_ok=True)
     good = layout(tmp_path / "restored").ensure()
     bad = layout(tmp_path / "database-only").ensure()
     shutil.copy2(backup.db_path, good.db_path)
@@ -176,6 +208,7 @@ def test_offline_restore(study, v2_db, monkeypatch, tmp_path, handles):  # noqa:
                     with blobs.open(pdf_hash) as original_pdf:
                         assert original_pdf.read() == payload
                     assert history.json() == first.json()
+                    assert client.get(note_path).json()["sections"] == saved_note
                     assert any("Restored transcript marker." in s for s in excerpts)
                     assert all("Outside-before." not in s and "Outside-after." not in s for s in excerpts)
                 else:

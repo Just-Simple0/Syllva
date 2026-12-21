@@ -64,6 +64,19 @@ class StateWriter:
         self._depth = 0  # transaction nesting; only touched while holding _lock
         self._owner: int | None = None  # thread that opened the current transaction
 
+    def snapshot_to(self, target: sqlite3.Connection, progress: Callable[[int, int, int], None]) -> bool:
+        """Back up the live, already locked DB handle; never export an open transaction.
+
+        Take the same lock as mutations for the DB copy only. Blob copying and
+        package verification happen later, outside this lock. Reopening its
+        filename would allow a replaced path to select a different database.
+        """
+        with self._lock:
+            if self._connection.in_transaction:
+                return False
+            self._connection.backup(target, pages=256, progress=progress)
+            return True
+
     # -- transactions ---------------------------------------------------------
 
     @contextmanager
