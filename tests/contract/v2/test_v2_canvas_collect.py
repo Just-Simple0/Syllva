@@ -145,6 +145,23 @@ def test_every_unproven_listing_has_its_reason(routes: dict[str, tuple[Any, str 
     assert reason_of(Canvas(routes)) == reason
 
 
+@pytest.mark.parametrize("fields", [
+    {}, {"due_at": False}, {"due_at": 0}, {"due_at": ""}, {"due_at": "not a timestamp"},
+    {"due_at": "2026-02-30T09:00:00Z"}, {"due_at": "2026-11-10"}, {"due_at": "2026-11-10T09:00:00"},
+    {"due_at": "2026-11-10X09:00:00Z"}, {"due_at": "2026-11-10T09:00:00+01:60"},
+])
+def test_assignment_without_a_proven_due_date_is_incomplete(fields: dict[str, Any]) -> None:
+    row = {"id": 101, "name": "HW1", **fields}
+    assert reason_of(Canvas({A: ([row], None)})) == "MALFORMED_ITEM"
+
+
+@pytest.mark.parametrize("stamp", [None, "2026-11-10T14:59:59Z", "2026-11-10T23:59:59.123456+09:00",
+                                   "2026-11-10T08:59:59-06:00"])
+def test_assignment_explicit_null_and_zoned_deadlines_are_kept(stamp: str | None) -> None:
+    collected = collect_course(Canvas({A: ([assignment(1, due_at=stamp)], None)}).fetch, CID, origin=ORIGIN)
+    assert collected["ASSIGNMENT"][0]["due_at"] == stamp
+
+
 def test_module_items_are_refetched_when_the_inline_list_is_short() -> None:
     items_url = f"/api/v1/courses/{CID}/modules/7/items?per_page={PER_PAGE}"
     canvas = Canvas({M: ([module(7, "1주차", [item(1)], count=2)], None), items_url: ([item(1), item(2)], None)})
@@ -504,6 +521,36 @@ def test_return_briefing_uses_last_complete_and_existing_mirror(linked: Database
     assert after_empty["previous_changes"] == briefing
     restarted.run()
     assert restarted.status()["courses"][0]["previous_changes"] == briefing
+
+
+def test_unproven_assignment_deadline_preserves_last_complete_until_explicit_removal(linked: Database) -> None:
+    canvas = Canvas({A: ([assignment(1)], None)})
+    sync = make_sync(linked, canvas)
+    assert sync.run()[0]["status"] == "COMPLETE"
+    baseline = sync.status()["courses"][0]["briefing"]
+    prior_due = "2026-11-10T23:59:59+09:00"
+
+    # Do not apply even an otherwise valid row before the unproven one.
+    for fields in ({}, {"due_at": "bad timestamp"}):
+        canvas.routes[A] = ([assignment(2), {"id": 101, "name": "HW1", **fields}], None)
+        assert sync.run()[0]["status"] == "INCOMPLETE"
+        course = sync.status()["courses"][0]
+        assert (course["last"]["status"], course["last"]["reason"]) == ("INCOMPLETE", "MALFORMED_ITEM")
+        assert course["briefing"] == baseline
+        assert rows(linked, "SELECT briefing_json FROM canvas_collections ORDER BY id DESC LIMIT 1") == [(None,)]
+        assert rows(linked, "SELECT resource_id, due_at FROM canvas_items") == [("101", prior_due)]
+        assert rows(linked, "SELECT canvas_assignment_id, due_at FROM activities") == [("101", prior_due)]
+
+    canvas.routes[A] = ([assignment(1, due_at=None)], None)
+    assert sync.run()[0]["status"] == "COMPLETE"
+    briefing = sync.status()["courses"][0]["briefing"]
+    assert briefing["since"] == baseline["through"] and briefing["count"] == 1
+    [change] = briefing["changes"]
+    assert (change["change"], change["previous_due_at"], change["due_at"]) == ("DUE_CHANGED", prior_due, None)
+    assert rows(linked, "SELECT due_at FROM canvas_items") == [(None,)]
+    assert rows(linked, "SELECT due_at FROM activities") == [(None,)]
+    assert sync.run()[0]["status"] == "COMPLETE"
+    assert sync.status()["courses"][0]["briefing"]["count"] == 0
 
 
 def test_return_briefing_is_bounded_and_never_exposes_old_connection(linked: Database) -> None:
