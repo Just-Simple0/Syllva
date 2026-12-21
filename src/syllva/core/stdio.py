@@ -32,6 +32,8 @@ from syllva import __version__
 from syllva.core.backup_job import REQUESTS as NATIVE_LIBRARY_REQUESTS
 from syllva.core.backup_job import NativeBackup
 from syllva.core.logging import configure, log_event
+from syllva.core.recovered_handoff import REQUESTS as HANDOFF_REQUESTS
+from syllva.core.recovered_handoff import Admission, ViewerHandoff
 from syllva.core.secret import Secret
 from syllva.library.dblock import DatabaseLocked
 from syllva.library.paths import layout
@@ -45,6 +47,7 @@ LOOPBACK_HOST = "127.0.0.1"
 WINDOW_LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 
 EXIT_OK, EXIT_PROTOCOL, EXIT_DB_LOCKED, EXIT_MIGRATION, EXIT_SHELL_GONE = 0, 2, 3, 4, 5
+_HANDOFF = -1  # internal sentinel, never a process exit status
 
 # Origins the relayed webview presents (design rev 5, errata E25/E29): Tauri 2 serves a custom
 # scheme as ``<scheme>://localhost`` on macOS/Linux and ``http://<scheme>.localhost`` on Windows.
@@ -111,15 +114,22 @@ class Channel:
         self._stdin = stdin
         self._out = out_fd
         self._lock = threading.Lock()
+        self.quiet = True  # no logger until the first valid ordinary handshake
 
     def send(self, message: dict[str, Any]) -> None:
         data = json.dumps({"v": PROTOCOL_VERSION, **message}, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
         with self._lock:
             try:
-                os.write(self._out, data)
+                remain = memoryview(data)
+                while remain:
+                    count = os.write(self._out, remain)
+                    if not count:
+                        raise ShellGone
+                    remain = remain[count:]
             except OSError as exc:  # BrokenPipe / EPIPE: the Shell is gone (§2.4)
                 raise ShellGone from exc
-        log_event("PROTO_OUT", t=message.get("t"), size=len(data))
+        if not self.quiet:
+            log_event("PROTO_OUT", t=message.get("t"), size=len(data))
 
     def read(self) -> dict[str, Any] | None:
         line = self._stdin.readline(MAX_LINE + 1)
@@ -128,13 +138,21 @@ class Channel:
         if len(line) > MAX_LINE or not line.endswith(b"\n"):
             raise ProtocolViolation("line too long or unterminated")
         try:
-            message = json.loads(line)
-        except (ValueError, UnicodeDecodeError) as exc:
+            message = json.loads(line, object_pairs_hook=_unique_fields)
+        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
             raise ProtocolViolation("not json") from exc
         if not isinstance(message, dict) or not isinstance(message.get("t"), str):
             raise ProtocolViolation("not a message")
-        log_event("PROTO_IN", t=message["t"], size=len(line))
+        if not self.quiet:
+            log_event("PROTO_IN", t=message["t"], size=len(line))
         return message
+
+
+def _unique_fields(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(items)
+    if len(fields) != len(items):
+        raise ValueError("duplicate protocol field")
+    return fields
 
 
 @dataclass
@@ -186,10 +204,11 @@ class _UiServer:
         while not self._server.started and time.monotonic() < deadline and self._thread.is_alive():
             time.sleep(0.01)
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         self._server.should_exit = True
         self._thread.join(timeout=5)
         self._sock.close()
+        return not self._thread.is_alive()
 
 
 def run_stdio(stdin: BinaryIO | None = None) -> int:
@@ -199,12 +218,17 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
         first = channel.read()
         if first is None:
             return EXIT_SHELL_GONE
+        if first["t"] == "view.hello":
+            from syllva.core.recovered_stdio import run_recovered_stdio
+
+            return run_recovered_stdio(channel, first, timeout=PING_TIMEOUT_S)
         hello = parse_hello(first)
     except ProtocolViolation:
         return EXIT_PROTOCOL
 
     data = layout()
     configure(data.root / "logs")
+    channel.quiet = False
     log_event("CORE_START", core_version=__version__, platform=hello.platform)
     try:
         db = open_database(data)
@@ -256,9 +280,18 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
     port = int(sock.getsockname()[1])
     from syllva.ui.relay import RelayVerifier
 
+    native = sys.platform == hello.platform == "darwin"
+    admission = Admission() if native else None
     app = create_app(sessions, port=port, allowed_origins=APP_ORIGINS[hello.platform], gate=gate, library=library,
                      relay=RelayVerifier(hello.secret), canvas=CanvasApi(credentials, canvas_client, canvas_sync),
-                     transcription=transcription)
+                     transcription=transcription, local_admission=admission.wrap if admission else None)
+    backups = NativeBackup(db) if native else None
+    handoff = None
+    if admission is not None and backups is not None:
+        durable = backups
+        handoff = ViewerHandoff(data.root, admission, busy=lambda: (
+            durable.running or canvas_sync.running or transcription.blocks_handoff() or models.blocks_handoff()
+        ), park_worker=worker.park_if_idle, normal_lock=db.lock.identity)
     server = _UiServer(app, sock)
     server.start()
     worker.start()
@@ -266,20 +299,26 @@ def run_stdio(stdin: BinaryIO | None = None) -> int:
         canvas_sync.start(automatic=True)  # catch up established baselines once per app start
     channel.send({"t": "ready", "port": port, "bootstrap": sessions.issue_bootstrap("main"), "core_version": __version__})
     log_event("CORE_READY", port=port)
-    backups = NativeBackup(db) if sys.platform == hello.platform == "darwin" else None
     try:
-        return _loop(channel, sessions, gate, backups)
+        code = _loop(channel, sessions, gate, backups, handoff=handoff)
     finally:
         if backups is not None:
             backups.close()
         worker.stop()
-        server.stop()
+        server_stopped = server.stop()
         if models.setup is not None:
             models.setup.close()
         canvas_sync.wait(5)  # a run still going is RUNNING in the DB and becomes INTERRUPTED at the next start
-        if not worker.alive and not canvas_sync.running:  # never close the connection under a running statement
-            db.close()
+        idle = not worker.alive and not canvas_sync.running
+        if idle and (handoff is None or handoff.releasing is None or server_stopped):
+            db.close()  # never signal an expected release if its live DB was not closed
         log_event("CORE_STOP")
+    if code != _HANDOFF:
+        return code
+    if not server_stopped or not idle or handoff is None or handoff.releasing is None:
+        return EXIT_PROTOCOL
+    channel.send({"t": "view.released", "ticket": handoff.releasing})
+    return EXIT_OK
 
 
 def main_stdio() -> int:
@@ -357,7 +396,7 @@ def _gate_message(gate: Any, item: dict[str, Any]) -> dict[str, Any]:
 
 
 def _loop(channel: Channel, sessions: Any, gate: Any = None, backups: NativeBackup | None = None,
-          *, clock: Callable[[], float] = time.monotonic) -> int:
+          *, handoff: ViewerHandoff | None = None, clock: Callable[[], float] = time.monotonic) -> int:
     inbox: queue.Queue[dict[str, Any] | None | ProtocolViolation] = queue.Queue()
     last_ping = clock()
     heartbeat = threading.Lock()
@@ -427,6 +466,11 @@ def _loop(channel: Channel, sessions: Any, gate: Any = None, backups: NativeBack
                 channel.send({"t": "error", "code": "BAD_WINDOW_LABEL", "message": "invalid window label"})
                 continue
             channel.send({"t": "session.bootstrap_ok", "window_label": label, "bootstrap": sessions.issue_bootstrap(label)})
+        elif kind in HANDOFF_REQUESTS and handoff is not None:
+            answer = handoff.handle(item)
+            if answer is None:
+                return _HANDOFF
+            channel.send(answer)
         elif kind in NATIVE_LIBRARY_REQUESTS and backups is not None:
             channel.send(backups.handle(item))
         elif kind in ("gate.get", "gate.confirm", "gate.deny") and gate is not None:

@@ -189,6 +189,11 @@ class FixedModelSetup:
                 if action in {"skip", "remove", "cleanup"} and not error:
                     self._hint_loaded = self._deferred = True
 
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._thread is not None
+
     def close(self) -> None:
         """Don't admit work at shutdown; an interrupted staging tree is never a model."""
         with self._lock:

@@ -36,6 +36,7 @@ pub fn relay_mac(key: &[u8; 32], label: &str) -> [u8; 32] {
 #[derive(Default, Debug)]
 pub struct Jar {
     sids: HashMap<String, String>,
+    sealed: bool,
 }
 
 impl Jar {
@@ -51,8 +52,15 @@ impl Jar {
         self.sids.clear();
     }
 
+    /// Irrevocably retire this Core's jar (including late HTTP completions).
+    pub fn seal(&mut self) {
+        self.clear();
+        self.sealed = true;
+    }
+
     /// Absorb `Set-Cookie` values of a response to a request of `label`.
     pub fn absorb(&mut self, label: &str, set_cookies: &[String]) {
+        if self.sealed { return; }
         for line in set_cookies {
             let mut parts = line.split(';').map(str::trim);
             let Some((name, value)) = parts.next().and_then(|p| p.split_once('=')) else { continue };
@@ -95,4 +103,20 @@ pub fn shape_response(headers: &[(String, String)]) -> Vec<(String, String)> {
         .filter(|(name, _)| RESPONSE_HEADERS.iter().any(|allowed| allowed.eq_ignore_ascii_case(name)))
         .cloned()
         .collect()
+}
+
+
+#[cfg(test)]
+mod retired_jar_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_the_core_cannot_repopulate_a_sealed_jar_from_a_late_response() {
+        let mut jar = Jar::default();
+        jar.absorb("main", &["syllva_sid=old".into()]);
+        assert_eq!(jar.get("main"), Some("old"));
+        jar.seal();
+        jar.absorb("main", &["syllva_sid=late".into()]);
+        assert_eq!(jar.get("main"), None);
+    }
 }

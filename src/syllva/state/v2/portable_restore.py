@@ -84,6 +84,10 @@ def _unpack(archive: zipfile.ZipFile, fd: int, tree: Tree, db_hash: str, payload
     with tree.file(fd, "state.sqlite3") as db:
         _copy(archive, "state.sqlite3", db, db_hash, cancelled, readonly=False)
         _database(db.fileno(), payloads, cancelled)
+    # Publish the same inode ordinary Core would flock. It is never acquired
+    # or populated during restore, and it is not a portable archive member.
+    with tree.file(fd, "db.lock") as lock:
+        os.fsync(lock.fileno())
     for name in ("backups", "logs", "tmp"):
         with tree.directory(fd, name):
             pass

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -183,6 +183,7 @@ def create_app(
     relay: RelayVerifier | None = None,
     canvas: CanvasApi | None = None,
     transcription: TranscriptionApi | None = None,
+    local_admission: Callable[[ASGIApp], ASGIApp] | None = None,
 ) -> ASGIApp:
     def window_of(request: Request) -> str | None:
         return request.scope.get("state", {}).get("syllva_window") if relay is not None else None
@@ -275,7 +276,8 @@ def create_app(
         ],
         exception_handlers={404: not_found, _BodyTooLarge: too_large, WrongWindow: wrong_window},
     )
-    return Boundary(app, port=port, allowed_origins=allowed_origins,
+    routed = local_admission(app) if local_admission is not None else app
+    return Boundary(routed, port=port, allowed_origins=allowed_origins,
                     upload_limit=library.upload_limit if library is not None else MAX_BODY, relay=relay)
 
 

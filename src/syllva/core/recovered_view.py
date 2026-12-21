@@ -1,13 +1,13 @@
-"""Internal recovered-library reader. Not a launch mode, IPC message or HTTP route.
+"""Read a recovered library only after the ordinary Core has stopped.
 
-Only a future Shell/Core transition may call this, after the ordinary Core
-has stopped. The chosen folder is input, not the active DataLayout: never run
-its SQLite file with the normal VFS, create its lock, migrate it, or initialize
-any runtime service. SQLite opens only a detached, locked private snapshot.
+Never create a lock or modify anything in the selected folder. Retain an
+exclusive read-only lease on the exact preplaced db.lock inode and open
+SQLite only on a detached, independently locked private snapshot.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import sqlite3
@@ -29,7 +29,8 @@ from syllva.study.practice import Outcome, PracticeRefused
 from syllva.study.practice_store import PracticeStore
 
 _VIEW_SLOT = threading.Lock()
-_ACTIVE = ("db.lock", "state.sqlite3-wal", "state.sqlite3-shm", "state.sqlite3-journal")
+LOCK_NAME = "db.lock"
+_ACTIVE = ("state.sqlite3-wal", "state.sqlite3-shm", "state.sqlite3-journal")
 _TEXT_LIMIT = 8 * 1024 * 1024
 _PAGE = 50
 _IMMUTABLE_CATALOG = """
@@ -74,14 +75,104 @@ def _inactive(fd: int) -> None:
             os.stat(marker, dir_fd=fd, follow_symlinks=False)
         except FileNotFoundError:
             continue
-        # Even a previously used, empty or stale marker is not a fresh restore.
-        # A read-only viewer must not open a potentially live SQLite/WAL pair.
+        # Even a stale journal indicates this is not a pristine restore.
         raise RecoveredViewError("NOT_INACTIVE")
 
 
 def _identity(path: Path, directory: int) -> None:
-    if not os.path.samestat(path.stat(), os.fstat(directory)):
+    if not os.path.samestat(path.lstat(), os.fstat(directory)):
         raise RecoveredViewError("SELECTION_CHANGED")
+
+
+@dataclass(frozen=True)
+class RecoveredStamp:
+    """Cheap preflight metadata, not a hash or a statement of content validity."""
+
+    lock: tuple[int, int, int, int, int]
+    database: tuple[int, int, int, int, int]
+    blobs: tuple[int, int]
+
+
+def _regular_private(info: os.stat_result, device: int) -> bool:
+    return (stat.S_ISREG(info.st_mode) and info.st_dev == device and info.st_uid == os.geteuid()
+            and not stat.S_IMODE(info.st_mode) & 0o077 and info.st_nlink == 1)
+
+
+def _lock_identity(folder: int, descriptor: int, expected: tuple[int, int, int, int, int]) -> None:
+    public = os.stat(LOCK_NAME, dir_fd=folder, follow_symlinks=False)
+    if _stamp(public) != expected or _stamp(os.fstat(descriptor)) != expected:
+        raise RecoveredViewError("SELECTION_CHANGED")
+
+
+@contextmanager
+def _source_lock(folder: int, device: int) -> Iterator[tuple[int, tuple[int, int, int, int, int]]]:
+    import fcntl  # the viewer does not support Windows
+
+    try:
+        fd = os.open(LOCK_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except FileNotFoundError:
+        # Existing early restores lack the actual writer's lock inode; never
+        # create a replacement in the chosen folder or trust the scratch lock.
+        raise RecoveredViewError("RESTORE_AGAIN") from None
+    except OSError:
+        raise RecoveredViewError("NOT_INACTIVE") from None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            code = "VIEW_LOCKED" if exc.errno in {errno.EAGAIN, errno.EACCES} else "UNSUPPORTED_FILESYSTEM"
+            raise RecoveredViewError(code) from None
+        before = os.fstat(fd)
+        if not _regular_private(before, device) or before.st_size != 0:
+            raise RecoveredViewError("NOT_INACTIVE")
+        known = _stamp(before)
+        _lock_identity(folder, fd, known)
+        yield fd, known
+    finally:
+        os.close(fd)  # releases the OS lock without writing a marker/PID
+
+
+def _workspace(resources: ExitStack, selected: Path, selected_identity: tuple[int, int],
+               *, active_root: Path | None = None) -> tuple[Path, int, int, RecoveredStamp]:
+    if sys.platform not in ("darwin", "linux"):
+        raise RecoveredViewError("UNSUPPORTED_FILESYSTEM")
+    if not selected.is_absolute() or not selected.name or ".." in selected.parts:
+        raise RecoveredViewError("INVALID_LIBRARY")
+    root = v1._resolve(selected, "INVALID_LIBRARY")
+    if active_root is not None:
+        active = v1._resolve(active_root, "INVALID_LIBRARY")
+        v1._outside(root, active)
+        v1._outside(active, root)
+    folder = resources.enter_context(v1._directory(root))
+    info = os.fstat(folder)
+    if (info.st_dev, info.st_ino) != selected_identity:
+        raise RecoveredViewError("SELECTION_CHANGED")
+    _identity(selected, folder)
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise RecoveredViewError("NOT_INACTIVE")
+    lock, lock_stamp = resources.enter_context(_source_lock(folder, info.st_dev))
+    _inactive(folder)
+    db = os.stat("state.sqlite3", dir_fd=folder, follow_symlinks=False)
+    if not _regular_private(db, info.st_dev):
+        raise RecoveredViewError("INVALID_LIBRARY")
+    if not 0 < db.st_size <= fmt.MAX_DB:
+        raise RecoveredViewError("BACKUP_LIMIT")
+    blobs = os.stat("blobs", dir_fd=folder, follow_symlinks=False)
+    if (not stat.S_ISDIR(blobs.st_mode) or blobs.st_dev != info.st_dev
+            or blobs.st_uid != os.geteuid() or stat.S_IMODE(blobs.st_mode) & 0o077):
+        raise RecoveredViewError("INVALID_LIBRARY")
+    return root, folder, lock, RecoveredStamp(lock_stamp, _stamp(db), (blobs.st_dev, blobs.st_ino))
+
+
+def preflight_recovered_view(selected: Path, *, selected_identity: tuple[int, int], active_root: Path) -> RecoveredStamp:
+    """Bounded metadata-only examination while the ordinary Core still runs."""
+    with ExitStack() as resources:
+        try:
+            return _workspace(resources, selected, selected_identity, active_root=active_root)[3]
+        except v1.BackupError as exc:
+            raise RecoveredViewError("NOT_INACTIVE" if exc.code == "INVALID_TARGET" else exc.code) from None
+        except (OSError, ValueError):
+            raise RecoveredViewError("INVALID_LIBRARY") from None
 
 
 @contextmanager
@@ -146,10 +237,10 @@ def _cleanup(resources: ExitStack, *, report: bool) -> None:
 class RecoveredView:
     """Material bytes and historical observations only; no generic SQL or path API."""
 
-    def __init__(self, root: Path, root_fd: int, tree: int, database: sqlite3.Connection,
-                 original: os.stat_result, inventory: dict[str, int], scratch: Path,
+    def __init__(self, root: Path, root_fd: int, source_lock: int, tree: int, database: sqlite3.Connection,
+                 original: RecoveredStamp, inventory: dict[str, int], scratch: Path,
                  cancelled: Callable[[], bool]) -> None:
-        self._root, self._root_fd, self._tree = root, root_fd, tree
+        self._root, self._root_fd, self._source_lock, self._tree = root, root_fd, source_lock, tree
         self._db, self._original, self._inventory = database, original, inventory
         self._scratch, self._cancelled = scratch, cancelled
         self._closed = self._stale = False
@@ -166,9 +257,10 @@ class RecoveredView:
         try:
             _identity(self._root, self._root_fd)
             _inactive(self._root_fd)
+            _lock_identity(self._root_fd, self._source_lock, self._original.lock)
             now = os.stat("state.sqlite3", dir_fd=self._root_fd, follow_symlinks=False)
             blobs = os.stat("blobs", dir_fd=self._root_fd, follow_symlinks=False)
-            if _stamp(now) != _stamp(self._original) or not os.path.samestat(blobs, os.fstat(self._tree)):
+            if _stamp(now) != self._original.database or not os.path.samestat(blobs, os.fstat(self._tree)):
                 raise RecoveredViewError("SELECTION_CHANGED")
         except (OSError, RecoveredViewError):
             self._stale = True
@@ -249,7 +341,7 @@ class RecoveredView:
                 self._asset.release()
 
     @contextmanager
-    def pdf(self, material: str, version: int) -> Iterator[RecoveredPDF]:
+    def pdf(self, material: str, version: int, *, max_bytes: int = fmt.MAX_BLOB) -> Iterator[RecoveredPDF]:
         """Read an exact original without promoting it to citable evidence."""
         row = self._source(material, version)
         if row["kind"] == "TRANSCRIPT" or not row["title"].lower().endswith(".pdf"):
@@ -264,7 +356,7 @@ class RecoveredView:
             "AND c.reason_code IN ('NO_EXTRACTABLE_TEXT','NO_PAGE_INDEX'))) LIMIT 1", (material, version),
         ):
             raise RecoveredViewError("SOURCE_STALE")
-        with self._verified_blob(row["blob_sha256"], fmt.MAX_BLOB) as reader:
+        with self._verified_blob(row["blob_sha256"], min(max_bytes, fmt.MAX_BLOB)) as reader:
             with _owned_io("VIEW_UNAVAILABLE"):
                 size = reader.seek(0, os.SEEK_END)
                 reader.seek(max(0, size - 2048))
@@ -292,6 +384,19 @@ class RecoveredView:
             if "\x00" in result:
                 raise RecoveredViewError("INVALID_RECORD")
             return result
+
+    def exams(self, after: str = "") -> dict[str, Any]:
+        if after and (not _label(after, 124) or not EXAM.fullmatch(after)):
+            raise RecoveredViewError("UNKNOWN_RECORD")
+        rows = self._query(
+            "SELECT e.exam_id, c.course_key, coalesce(substr((SELECT d.title FROM exam_scope_drafts d "
+            "WHERE d.exam_row_id=e.id ORDER BY d.revision DESC LIMIT 1),1,255), e.exam_id) AS title "
+            "FROM exams e JOIN courses c ON c.id=e.course_id "
+            "WHERE length(e.exam_id) BETWEEN 1 AND 124 AND length(c.course_key) BETWEEN 1 AND 120 "
+            "AND e.exam_id>? ORDER BY e.exam_id LIMIT 51", (after,),
+        )
+        return {"items": [dict(row) for row in rows[:_PAGE]],
+                "next_after": rows[_PAGE - 1]["exam_id"] if len(rows) > _PAGE else None}
 
     def notes(self, exam: str) -> list[dict[str, Any]]:
         """Keep authored text; do not label recovered citations as current or actionable."""
@@ -334,8 +439,10 @@ class RecoveredView:
 
 
 def _prepare_view(resources: ExitStack, selected: Path, selected_identity: tuple[int, int],
-                  scratch_parent: Path, cancelled: Callable[[], bool]) -> RecoveredView:
-    root = v1._resolve(selected, "INVALID_LIBRARY")
+                  scratch_parent: Path, cancelled: Callable[[], bool], expected: RecoveredStamp | None) -> RecoveredView:
+    root, original_fd, lock, observed = _workspace(resources, selected, selected_identity)
+    if expected is not None and expected != observed:
+        raise RecoveredViewError("SELECTION_CHANGED")
     with _owned_io("VIEW_UNAVAILABLE"):
         if not scratch_parent.is_absolute():
             raise RecoveredViewError("VIEW_UNAVAILABLE")
@@ -347,24 +454,19 @@ def _prepare_view(resources: ExitStack, selected: Path, selected_identity: tuple
             raise RecoveredViewError("VIEW_UNAVAILABLE")
     v1._outside(system_tmp, root)
     v1._check(cancelled)
-    original_fd = resources.enter_context(v1._directory(root))
-    info = os.fstat(original_fd)
-    if (info.st_dev, info.st_ino) != selected_identity:
-        raise RecoveredViewError("SELECTION_CHANGED")
-    _identity(selected, original_fd)
-    _inactive(original_fd)
     with _owned_io("VIEW_UNAVAILABLE"):
         folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="syllva-offline-view-", dir=system_tmp))
         scratch = Path(folder)
-        # Lock only the copy we open with SQLite; never the selected or normal library.
+        # The copied SQLite file also has its own private database lock.
         resources.enter_context(DatabaseLock(scratch / "db.lock"))
     copied = scratch / "state.sqlite3"
     with _file(original_fd, "state.sqlite3") as (src, original):
-        if not 0 < original.st_size <= fmt.MAX_DB:
-            raise RecoveredViewError("BACKUP_LIMIT")
+        if _stamp(original) != observed.database:
+            raise RecoveredViewError("SELECTION_CHANGED")
         with _owned_io("VIEW_UNAVAILABLE"), copied.open("xb") as snapshot:
             _copy_to_scratch(src, snapshot, original.st_size, cancelled, source_error="INVALID_LIBRARY")
     _inactive(original_fd)
+    _lock_identity(original_fd, lock, observed.lock)
     _identity(selected, original_fd)
     try:
         database = resources.enter_context(closing(sqlite3.connect(copied.as_uri() + "?mode=ro&immutable=1", uri=True)))
@@ -376,11 +478,14 @@ def _prepare_view(resources: ExitStack, selected: Path, selected_identity: tuple
     inventory = v1._portable_inventory(database, original.st_size, cancelled)
     database.row_factory = sqlite3.Row
     tree = resources.enter_context(v1._directory("blobs", original_fd))
+    tree_info = os.fstat(tree)
+    if (tree_info.st_dev, tree_info.st_ino) != observed.blobs:
+        raise RecoveredViewError("SELECTION_CHANGED")
     for key, size in inventory.items():
         v1._check(cancelled)
         with v1._blob(tree, key, size):
             pass  # presence and per-asset size before claiming an available view
-    view = RecoveredView(selected, original_fd, tree, database, original, inventory, scratch, cancelled)
+    view = RecoveredView(selected, original_fd, lock, tree, database, observed, inventory, scratch, cancelled)
     resources.callback(view._close)
     view._check()
     return view
@@ -388,7 +493,8 @@ def _prepare_view(resources: ExitStack, selected: Path, selected_identity: tuple
 
 @contextmanager
 def open_recovered_view(selected: Path, *, selected_identity: tuple[int, int], scratch_parent: Path,
-                        cancelled: Callable[[], bool] = lambda: False) -> Iterator[RecoveredView]:
+                        cancelled: Callable[[], bool] = lambda: False,
+                        expected: RecoveredStamp | None = None) -> Iterator[RecoveredView]:
     """Read an inactive recovery after the ordinary Core stops.
 
     scratch_parent is an owned local temp root created by the Core coordinator,
@@ -404,7 +510,7 @@ def open_recovered_view(selected: Path, *, selected_identity: tuple[int, int], s
     returned = False
     try:
         try:
-            view = _prepare_view(resources, selected, selected_identity, scratch_parent, cancelled)
+            view = _prepare_view(resources, selected, selected_identity, scratch_parent, cancelled, expected)
         except v1.BackupError as exc:
             raise RecoveredViewError(exc.code) from None
         except DatabaseLocked:

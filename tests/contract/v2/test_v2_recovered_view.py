@@ -17,13 +17,17 @@ import pytest
 from test_v2_intake_local import make_pdf_bytes
 
 from syllva.core import recovered_view
-from syllva.core.recovered_view import RecoveredViewError, open_recovered_view
+from syllva.core.recovered_view import (
+    RecoveredViewError,
+    open_recovered_view,
+    preflight_recovered_view,
+)
 from syllva.core.secret import Secret
 from syllva.gate import mac
 from syllva.gate.service import GateService
 from syllva.intake.v2 import LocalIntake
 from syllva.library.blobs import BlobStore
-from syllva.library.dblock import DatabaseLocked
+from syllva.library.dblock import DatabaseLock, DatabaseLocked
 from syllva.library.paths import layout
 from syllva.state.v2.database import open_database
 from syllva.state.v2.portable_backup import export_backup
@@ -270,8 +274,8 @@ def test_read_rejects_stale_version_corrupted_blob_and_new_active_marker(recover
         with pytest.raises(RecoveredViewError) as caught, view.pdf(lecture, 1):
             pytest.fail("leaked unverified prefix or returned corrupt bytes")
         _failure("INCOMPLETE_LIBRARY", caught)
-        # A normal data-layout start would create a marker. The view never
-        # ignores it or falls back to a different isolated copy.
+        # Unexpected changes to the real lock inode invalidate the view.
+        # A cooperating normal Core cannot write the inode while it's leased.
         marker = root / "db.lock"
         marker.write_bytes(b"synthetic")
         with pytest.raises(RecoveredViewError) as caught:
@@ -519,3 +523,319 @@ def test_raw_image_only_pdf_requires_exact_intake_observation_without_claiming_e
                 pytest.fail("a failed or unaudited source must not be returned")
             _failure("SOURCE_STALE", caught)
     assert _tree(root) == before
+
+
+def test_older_restore_without_lock_requires_fresh_restore_no_source_write(recovered, monkeypatch):
+    active, root, scratch, *_ = recovered
+    marker = root / "db.lock"
+    marker.unlink()
+    before = _tree(root)
+    monkeypatch.setattr(sqlite3, "connect", lambda *_args, **_kw: pytest.fail("opened an unbound SQLite file"))
+    with pytest.raises(RecoveredViewError) as caught:
+        preflight_recovered_view(root, selected_identity=_id(root), active_root=active.root)
+    _failure("RESTORE_AGAIN", caught)
+    with pytest.raises(RecoveredViewError) as caught, _open(root, scratch):
+        pytest.fail("opened an old restore without a writer lock inode")
+    _failure("RESTORE_AGAIN", caught)
+    assert _tree(root) == before and not list(scratch.iterdir())
+
+
+def test_preflight_uses_metadata_only_and_lease_excludes_original_writer(recovered, monkeypatch):
+    active, root, scratch, *_ = recovered
+    marker = root / "db.lock"
+    before = _tree(root)
+    with monkeypatch.context() as scope:
+        scope.setattr(sqlite3, "connect", lambda *_args, **_kw: pytest.fail("preflight opened SQLite"))
+        expected = preflight_recovered_view(root, selected_identity=_id(root), active_root=active.root)
+    with open_recovered_view(root, selected_identity=_id(root), expected=expected, scratch_parent=scratch):
+        with pytest.raises(DatabaseLocked):
+            DatabaseLock(marker).acquire()  # actual ordinary writer primitive, same inode
+        assert marker.read_bytes() == b""
+    assert _tree(root) == before
+    with DatabaseLock(marker) as writer:
+        assert writer.held
+        with pytest.raises(RecoveredViewError) as caught, _open(root, scratch):
+            pytest.fail("opened while the writer owns the selected inode")
+        _failure("VIEW_LOCKED", caught)
+
+
+@pytest.mark.parametrize("change", ["lock", "database", "blob-dir"])
+def test_preflight_stamp_detects_moved_record_before_sqlite(recovered, monkeypatch, change):
+    active, root, scratch, *_ = recovered
+    stamp = preflight_recovered_view(root, selected_identity=_id(root), active_root=active.root)
+    parent, choice = root.parent, root / {"lock": "db.lock", "database": "state.sqlite3", "blob-dir": "blobs"}[change]
+    choice.rename(parent / (choice.name + "-previous"))
+    if change == "blob-dir":
+        choice.mkdir(mode=0o700)
+    else:
+        choice.write_bytes((parent / (choice.name + "-previous")).read_bytes())
+        choice.chmod(0o600)
+    monkeypatch.setattr(sqlite3, "connect", lambda *_args, **_kw: pytest.fail("opened after a changed choice"))
+    with pytest.raises(RecoveredViewError) as caught, open_recovered_view(
+        root, selected_identity=_id(root), expected=stamp, scratch_parent=scratch,
+    ):
+        pytest.fail("opened another restored generation")
+    _failure("SELECTION_CHANGED", caught)
+
+
+def _fixture_pipe(tmp_path, *, offline, heartbeat_s=30.0, default=None):
+    """Real stdio program and OS pipes, no account, service, or GUI."""
+    import queue
+    import subprocess
+    import threading
+
+    fake_home = tmp_path / "fixture-home"
+    fake_home.mkdir(exist_ok=True, mode=0o700)
+    normal = default if default is not None else fake_home / "untouched"
+    env = {"HOME": str(fake_home), "TMPDIR": str(tmp_path), "SYLLVA_DATA_DIR": str(normal),
+           "PATH": "/usr/bin:/bin", "PYTHONPATH": os.pathsep.join(filter(None, (
+               str(Path(__file__).resolve().parents[3] / "src"), os.environ.get("PYTHONPATH")))),
+           "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+           "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+    common = """
+import socket
+from syllva.core import stdio
+def forbidden(*args, **kwargs):
+    raise AssertionError("fixture disallows real services")
+socket.socket.connect = forbidden
+socket.socket.connect_ex = forbidden
+"""
+    if offline:
+        patched = """
+import sys
+class NoServices:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.startswith(("syllva.canvas.credential", "syllva.canvas.client",
+                                "syllva.core.transcription_models", "syllva.ui.http", "keyring", "uvicorn")):
+            forbidden()
+sys.meta_path.insert(0, NoServices())
+stdio.layout = forbidden
+stdio.configure = forbidden
+stdio.bind_loopback = forbidden
+socket.socket.bind = forbidden
+"""
+    else:
+        patched = """
+from syllva.canvas.credential import CanvasCredentials
+from syllva.core import transcription_models
+CanvasCredentials.recover = lambda self: None
+CanvasCredentials.status = lambda self: {"connected": False}
+transcription_models.fixed_bundle = lambda: False
+transcription_models._available = lambda: False
+bind = socket.socket.bind
+def local_fixture_bind(sock, address):
+    if address != ("127.0.0.1", 0):
+        forbidden()
+    return bind(sock, address)
+socket.socket.bind = local_fixture_bind
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", common + patched + f"\nstdio.PING_TIMEOUT_S={heartbeat_s!r}\nstdio.main_stdio()"],
+        env=env, cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stdin is not None
+    inbox = queue.Queue()
+
+    def pump():
+        for line in proc.stdout:
+            inbox.put(line)
+        inbox.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def send(item):
+        import json
+        proc.stdin.write(json.dumps({"v": 1, **item}, separators=(",", ":")).encode() + b"\n")
+        proc.stdin.flush()
+
+    def receive():
+        import json
+        line = inbox.get(timeout=10)
+        return None if line is None else json.loads(line)
+
+    @contextmanager
+    def opened():
+        try:
+            yield proc, send, receive
+        finally:
+            if not proc.stdin.closed:
+                proc.stdin.close()
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            assert proc.stderr is not None
+            assert not proc.stderr.read()
+
+    return opened()
+
+
+def _viewer_hello(active, root, scratch, auth):
+    expected = preflight_recovered_view(root, selected_identity=_id(root), active_root=active.root)
+    device, inode = _id(root)
+    return {"t": "view.hello", "platform": "darwin", "folder": str(root), "dev": device, "ino": inode,
+            "auth": auth, "ticket": "a" * 32, "lock": expected.lock, "db": expected.database,
+            "blobs": expected.blobs, "scratch": str(scratch)}
+
+
+def _body(receive, seq):
+    header = receive()
+    assert header["t"] == "view.body" and header["seq"] == seq
+    body = bytearray()
+    while True:
+        reply = receive()
+        assert reply["seq"] == seq
+        if reply["t"] == "view.done":
+            assert header["size"] == len(body)
+            return header, bytes(body)
+        assert reply["t"] == "view.chunk" and reply["offset"] == len(body)
+        body.extend(base64.b64decode(reply["data"], validate=True))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the selected native mode is macOS only")
+def test_real_inherited_viewer_protocol_reads_assets_and_leaves_no_default_services(recovered, tmp_path):
+    import json
+
+    active, root, scratch, lecture, transcript, exam, pdf = recovered
+    untouched = tmp_path / "fixture-home" / "untouched"
+    before_default, before_root = _tree(active.root), _tree(root)
+    auth = base64.urlsafe_b64encode(b"R" * 32).decode().rstrip("=")
+    frame = _viewer_hello(active, root, scratch, auth)
+    with _fixture_pipe(tmp_path, offline=True) as (proc, send, receive):
+        send(frame)
+        assert receive() == {"v": 1, "t": "view.ready", "ticket": "a" * 32}
+        with pytest.raises(DatabaseLocked):
+            DatabaseLock(root / "db.lock").acquire()
+        for seq, op, fields, check in (
+            (1, "catalog", {"after": ""}, lambda b: {i["material_id"] for i in json.loads(b)["items"]} == {lecture, transcript}),
+            (2, "pdf", {"record": lecture, "revision": 1}, lambda b: b == pdf),
+            (3, "transcript", {"record": transcript, "revision": 1}, lambda b: b.decode() == TRANSCRIPT),
+            (4, "exams", {"after": ""}, lambda b: json.loads(b)["items"][0]["exam_id"] == exam),
+            (5, "history", {"exam": exam}, lambda b: (
+                json.loads(b)["notes"][0]["body"] == "The note is retained."
+                and json.loads(b)["mistakes"][0]["question_id"] == "Q1")),
+        ):
+            send({"t": "view.read", "auth": auth, "seq": seq, "op": op, **fields})
+            info, data = _body(receive, seq)
+            assert check(data) and str(root).encode() not in data and auth.encode() not in data
+            if op == "pdf":
+                assert info["status"] == "READY"
+        send({"t": "view.read", "auth": auth, "seq": 6, "op": "catalog", "after": "", "folder": str(root)})
+        assert receive() == {"v": 1, "t": "view.error", "seq": 6, "code": "BAD_REQUEST"}
+        send({"t": "view.close", "auth": auth})
+        assert proc.wait(timeout=5) == 0
+    assert not list(scratch.iterdir()) and not untouched.exists()
+    assert _tree(active.root) == before_default and _tree(root) == before_root
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the selected native mode is macOS only")
+@pytest.mark.parametrize(("end", "code"), [("eof", 5), ("other-epoch", 2), ("not-heartbeat", 5)])
+def test_offline_pipe_lifetime_auth_and_cleanup(recovered, tmp_path, end, code):
+    import time
+
+    active, root, scratch, *_ = recovered
+    auth = base64.urlsafe_b64encode(b"N" * 32).decode().rstrip("=")
+    before = _tree(root)
+    with _fixture_pipe(tmp_path, offline=True, heartbeat_s=1.2 if end == "not-heartbeat" else 30.) as (proc, send, receive):
+        send(_viewer_hello(active, root, scratch, auth))
+        assert receive()["t"] == "view.ready"
+        if end == "eof":
+            proc.stdin.close()
+        elif end == "other-epoch":
+            send({"t": "view.ping", "auth": base64.urlsafe_b64encode(b"O" * 32).decode().rstrip("=")})
+        else:
+            seq = 0
+            while proc.poll() is None:
+                seq += 1
+                try:
+                    send({"t": "view.read", "auth": auth, "seq": seq, "op": "catalog", "after": ""})
+                except BrokenPipeError:
+                    break
+                reply = receive()
+                if reply is None:
+                    break
+                while reply["t"] != "view.done" and (reply := receive()) is not None:
+                    pass
+                time.sleep(.08)
+            assert 2 <= seq <= 35
+        assert proc.wait(timeout=5) == code
+    assert _tree(root) == before and not list(scratch.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the selected native mode is macOS only")
+def test_real_ordinary_handoff_releases_lock_before_its_successful_exit(recovered, tmp_path):
+    import time
+
+    active, root, _, *_ = recovered
+    auth = base64.urlsafe_b64encode(b"O" * 32).decode().rstrip("=")
+    device, inode = _id(root)
+    ticket = "1" * 32
+    with _fixture_pipe(tmp_path, offline=False, default=active.root) as (proc, send, receive):
+        send({"t": "hello", "platform": "darwin", "secret_b64": auth, "shell_version": "fixture"})
+        assert receive()["t"] == "ready"
+        # The short-lived initial intake pass may not yet be idle.
+        for _ in range(20):
+            send({"t": "view.check", "ticket": ticket, "folder": str(root), "dev": device, "ino": inode})
+            result = receive()
+            assert result["ticket"] == ticket
+            if result["t"] == "view.checked":
+                break
+            assert result["code"] == "VIEW_BUSY"
+            time.sleep(.02)
+        assert result["t"] == "view.checked" and tuple(result["normal_lock"]) == _id(active.lock_path)
+        assert str(root) not in str(result)
+        send({"t": "view.end", "ticket": ticket, "folder": str(root)})
+        assert receive() == {"v": 1, "t": "view.released", "ticket": ticket}
+        with DatabaseLock(active.lock_path) as lock:
+            assert lock.held
+        assert proc.wait(timeout=5) == 0
+
+
+def test_handoff_refuses_an_active_admission_and_does_not_retire_it(recovered):
+    import asyncio
+
+    from syllva.core.recovered_handoff import Admission, ViewerHandoff
+
+    active, root, _, *_ = recovered
+    admission = Admission()
+    parked = []
+    handoff = ViewerHandoff(active.root, admission, busy=lambda: False,
+                            park_worker=lambda: not parked.append("park"), normal_lock=lambda: _id(active.lock_path))
+    device, inode = _id(root)
+    ticket = "a" * 32
+
+    def check():
+        result = handoff.handle({"v": 1, "t": "view.check", "ticket": ticket, "folder": str(root),
+                                 "dev": device, "ino": inode})
+        assert result["t"] == "view.checked"
+
+    async def exercise():
+        entered, release = asyncio.Event(), asyncio.Event()
+        sent = []
+
+        async def app(scope, receive, send):
+            entered.set()
+            await release.wait()
+
+        async def send(note):
+            sent.append(note)
+
+        guarded = admission.wrap(app)
+        in_flight = asyncio.create_task(guarded({"type": "http"}, None, send))
+        await entered.wait()
+        check()
+        assert handoff.handle({"v": 1, "t": "view.end", "ticket": ticket, "folder": str(root)})["code"] == "VIEW_BUSY"
+        assert not parked
+        release.set()
+        await in_flight
+        await guarded({"type": "http"}, None, send)
+        assert not sent  # refusal left ordinary admission active
+        check()
+        assert handoff.handle({"v": 1, "t": "view.end", "ticket": ticket, "folder": str(root)}) is None
+        assert parked == ["park"] and handoff.releasing == ticket
+        await guarded({"type": "http"}, None, send)
+        assert sent[0]["status"] == 503
+
+    asyncio.run(exercise())

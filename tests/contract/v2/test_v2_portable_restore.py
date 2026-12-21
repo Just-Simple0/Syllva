@@ -62,13 +62,14 @@ def test_explicit_new_tree_is_private_readable_but_never_activated(v2_db, archiv
     assert not target.root.exists()
     summary = restore.restore_backup(active, source, target.root)
     assert summary == backup.BackupSummary(1, len(content))
-    assert {p.name for p in target.root.iterdir()} == {"state.sqlite3", "blobs", "logs", "tmp", "backups"}
+    assert {p.name for p in target.root.iterdir()} == {"state.sqlite3", "db.lock", "blobs", "logs", "tmp", "backups"}
     assert all(stat.S_IMODE(path.stat().st_mode) == 0o700 for path in (target.root, target.blobs_dir, target.tmp_dir,
                                                                        target.logs_dir, target.backups_dir, target.blobs_dir/key[:2]))
     blob = target.blobs_dir/key[:2]/key
     assert blob.read_bytes() == content and stat.S_IMODE(blob.stat().st_mode) == 0o444
     assert stat.S_IMODE(target.db_path.stat().st_mode) == 0o600
-    assert not target.lock_path.exists()  # no activation
+    assert target.lock_path.read_bytes() == b""  # preplaced, not activated
+    assert stat.S_IMODE(target.lock_path.stat().st_mode) == 0o600
     assert v2_db.lock.held
     with open_database(target) as opened:
         assert opened.applied_migrations == [] and [r[0] for r in opened.connection.execute("SELECT sha256 FROM blobs")] == [key]

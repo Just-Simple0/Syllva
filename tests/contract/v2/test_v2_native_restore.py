@@ -201,7 +201,7 @@ def test_real_stdio_restore_stays_inactive_and_paths_are_not_returned(v2_db, pat
             reply = sim.recv()
             time.sleep(.01)
         assert reply == {"v": 1, "t": "restore.state", "job": JOB, "state": "RESTORED", "code": ""}
-        assert not (target / "db.lock").exists() and source.read_bytes() == original
+        assert (target / "db.lock").read_bytes() == b"" and source.read_bytes() == original
         assert (target / "blobs" / key[:2] / key).read_bytes() == b"synthetic material"
         with open_database(layout(target)) as restored:
             assert not restored.applied_migrations
