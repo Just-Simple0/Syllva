@@ -8,6 +8,7 @@ any runtime service. SQLite opens only a detached, locked private snapshot.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import stat
@@ -15,7 +16,8 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -34,7 +36,7 @@ _IMMUTABLE_CATALOG = """
     SELECT m.material_id, c.course_key, substr(f.display_name,1,255) AS title,
            substr(m.kind,1,80) AS kind, m.processing_status,
            v.source_version, v.blob_sha256,
-           (u.verified=1 AND g.id IS NOT NULL) AS recorded_verified
+           (u.verified=1 AND g.id IS NOT NULL) AS recorded_material_verified
     FROM materials m JOIN courses c ON c.id=m.course_id JOIN source_files f ON f.id=m.source_file_id
     JOIN source_versions v ON v.source_file_id=f.id AND v.source_version=(
         SELECT max(n.source_version) FROM source_versions n WHERE n.source_file_id=f.id
@@ -45,6 +47,13 @@ _IMMUTABLE_CATALOG = """
     WHERE f.deleted_at IS NULL AND length(m.material_id) BETWEEN 1 AND 124
         AND length(c.course_key) BETWEEN 1 AND 120
 """
+
+
+@dataclass(frozen=True)
+class RecoveredPDF:
+    """Raw validated PDF byte stream, not an indexed or citable locator."""
+    stream: BinaryIO
+    source_status: str
 
 
 class RecoveredViewError(RuntimeError):
@@ -90,6 +99,48 @@ def _file(parent: int, name: str) -> Iterator[tuple[BinaryIO, os.stat_result]]:
 
 def _label(value: object, limit: int) -> bool:
     return isinstance(value, str) and 0 < len(value) <= limit and "\x00" not in value
+
+
+@contextmanager
+def _owned_io(code: str) -> Iterator[None]:
+    """Translate a specific owned I/O operation, never a caller's work."""
+    try:
+        yield
+    except OSError:
+        raise RecoveredViewError(code) from None
+
+
+def _copy_to_scratch(src: BinaryIO, out: BinaryIO, size: int, cancelled: Callable[[], bool],
+                     *, source_error: str) -> str:
+    # Only this pair of regular streams is involved. Keep their I/O failures
+    # distinct: a full local scratch disk doesn't invalidate a recovered file.
+    digest = hashlib.sha256()
+    remain = size
+    while remain:
+        v1._check(cancelled)
+        with _owned_io(source_error):
+            block = src.read(min(remain, v1._CHUNK))
+        if not block:
+            raise RecoveredViewError(source_error)
+        with _owned_io("VIEW_UNAVAILABLE"):
+            if out.write(block) != len(block):
+                raise RecoveredViewError("VIEW_UNAVAILABLE")
+        digest.update(block)
+        remain -= len(block)
+    with _owned_io(source_error):
+        if src.read(1):
+            raise RecoveredViewError(source_error)
+    return digest.hexdigest()
+
+
+def _cleanup(resources: ExitStack, *, report: bool) -> None:
+    try:
+        resources.close()
+    except (OSError, sqlite3.Error):
+        # Don't replace a consumer exception (or GeneratorExit on EOF) with a
+        # private-resource cleanup diagnosis.
+        if report:
+            raise RecoveredViewError("VIEW_UNAVAILABLE") from None
 
 
 class RecoveredView:
@@ -141,7 +192,7 @@ class RecoveredView:
         return {
             "items": [{"material_id": r["material_id"], "course_key": r["course_key"], "title": r["title"],
                        "kind": r["kind"], "source_version": r["source_version"], "status": r["processing_status"],
-                       "recorded_verified": bool(r["recorded_verified"])} for r in rows[:_PAGE]],
+                       "recorded_material_verified": bool(r["recorded_material_verified"])} for r in rows[:_PAGE]],
             "next_after": rows[_PAGE - 1]["material_id"] if len(rows) > _PAGE else None,
         }
 
@@ -152,7 +203,7 @@ class RecoveredView:
         if not rows:
             raise RecoveredViewError("UNKNOWN_RECORD")
         row = rows[0]
-        if row["source_version"] != version or row["processing_status"] != "READY":
+        if row["source_version"] != version:
             raise RecoveredViewError("SOURCE_STALE")
         return row
 
@@ -166,55 +217,76 @@ class RecoveredView:
             raise RecoveredViewError("BACKUP_LIMIT")
         if not self._asset.acquire(blocking=False):
             raise RecoveredViewError("VIEW_BUSY")
+        resources = ExitStack()
+        returned = False
         try:
             # A read lease exposes only a verified private copy, never an
             # unverified prefix or a mutable source file descriptor.
-            with tempfile.NamedTemporaryFile(dir=self._scratch) as staged:
-                try:
-                    with v1._directory(key[:2], self._tree) as bucket, _file(bucket, key) as (src, info):
-                        if info.st_size != length or v1._transfer(src, staged.file, length, self._cancelled) != key:
-                            raise RecoveredViewError("INCOMPLETE_LIBRARY")
-                        if not os.path.samestat(os.stat(key[:2], dir_fd=self._tree, follow_symlinks=False), os.fstat(bucket)):
-                            raise RecoveredViewError("SELECTION_CHANGED")
-                except v1.BackupError as exc:
-                    raise RecoveredViewError(exc.code) from None
-                except OSError:
-                    self._check()
-                    raise RecoveredViewError("INCOMPLETE_LIBRARY") from None
-                staged.flush()
-                self._check()
-                with open(staged.name, "rb") as stream:
-                    self._stream = stream
-                    try:
-                        yield stream
-                    finally:
-                        self._stream = None
-        except OSError:
+            with _owned_io("VIEW_UNAVAILABLE"):
+                staged = resources.enter_context(tempfile.NamedTemporaryFile(dir=self._scratch))  # noqa: SIM115 - owned by ExitStack
+            try:
+                with _owned_io("INCOMPLETE_LIBRARY"), v1._directory(key[:2], self._tree) as bucket, _file(bucket, key) as (src, info):
+                    if info.st_size != length or _copy_to_scratch(
+                        src, staged.file, length, self._cancelled, source_error="INCOMPLETE_LIBRARY",
+                    ) != key:
+                        raise RecoveredViewError("INCOMPLETE_LIBRARY")
+                    if not os.path.samestat(os.stat(key[:2], dir_fd=self._tree, follow_symlinks=False), os.fstat(bucket)):
+                        raise RecoveredViewError("SELECTION_CHANGED")
+            except v1.BackupError as exc:
+                raise RecoveredViewError(exc.code) from None
             self._check()
-            raise RecoveredViewError("VIEW_UNAVAILABLE") from None
+            with _owned_io("VIEW_UNAVAILABLE"):
+                staged.flush()
+                stream = resources.enter_context(open(staged.name, "rb"))  # noqa: SIM115 - owned by ExitStack
+            self._stream = stream
+            yield stream
+            returned = True
         finally:
-            self._asset.release()
+            self._stream = None
+            try:
+                _cleanup(resources, report=returned)
+            finally:
+                self._asset.release()
 
     @contextmanager
-    def pdf(self, material: str, version: int) -> Iterator[BinaryIO]:
-        """Read the exact selected version of a local PDF, with no old-version fallback."""
+    def pdf(self, material: str, version: int) -> Iterator[RecoveredPDF]:
+        """Read an exact original without promoting it to citable evidence."""
         row = self._source(material, version)
         if row["kind"] == "TRANSCRIPT" or not row["title"].lower().endswith(".pdf"):
             raise RecoveredViewError("UNSUPPORTED_MATERIAL")
+        status = row["processing_status"]
+        if status != "READY" and not self._query(
+            "SELECT 1 FROM intake_candidates c JOIN materials m ON m.id=c.material_id "
+            "JOIN source_versions v ON v.id=c.source_version_id AND v.source_file_id=m.source_file_id "
+            "WHERE m.material_id=? AND v.source_version=? AND ("
+            "(m.processing_status='PARTIAL' AND c.state='PARTIAL') OR "
+            "(m.processing_status='NEEDS_REVIEW' AND c.state='FAILED' "
+            "AND c.reason_code IN ('NO_EXTRACTABLE_TEXT','NO_PAGE_INDEX'))) LIMIT 1", (material, version),
+        ):
+            raise RecoveredViewError("SOURCE_STALE")
         with self._verified_blob(row["blob_sha256"], fmt.MAX_BLOB) as reader:
-            if reader.read(5) != b"%PDF-":
-                raise RecoveredViewError("INVALID_RECORD")
-            reader.seek(0)
-            yield reader
+            with _owned_io("VIEW_UNAVAILABLE"):
+                size = reader.seek(0, os.SEEK_END)
+                reader.seek(max(0, size - 2048))
+                if not reader.read().rstrip(b"\0 \r\n\t\f").endswith(b"%%EOF"):
+                    raise RecoveredViewError("INVALID_RECORD")
+                reader.seek(0)
+                if reader.read(5) != b"%PDF-":
+                    raise RecoveredViewError("INVALID_RECORD")
+                reader.seek(0)
+            yield RecoveredPDF(reader, status)
 
     def transcript(self, material: str, version: int) -> str:
         """Read stored transcript text verbatim, including its original timestamps."""
         row = self._source(material, version)
         if row["kind"] != "TRANSCRIPT":
             raise RecoveredViewError("UNSUPPORTED_MATERIAL")
+        if row["processing_status"] != "READY":
+            raise RecoveredViewError("SOURCE_STALE")
         with self._verified_blob(row["blob_sha256"], _TEXT_LIMIT) as reader:
             try:
-                result = reader.read().decode("utf-8-sig")
+                with _owned_io("VIEW_UNAVAILABLE"):
+                    result = reader.read().decode("utf-8-sig")
             except UnicodeDecodeError:
                 raise RecoveredViewError("INVALID_RECORD") from None
             if "\x00" in result:
@@ -245,7 +317,7 @@ class RecoveredView:
             "JOIN exams e ON e.id=d.exam_row_id JOIN exam_scope_confirmations c "
             "ON c.draft_id=d.id AND c.exam_row_id=e.id AND c.gate_id=p.gate_id "
             "LEFT JOIN practice_question_results x ON x.attempt_id=a.attempt_id "
-            "WHERE e.exam_id=? AND a.submitted_at IS NOT NULL "
+            "WHERE e.exam_id=? AND a.submitted_at IS NOT NULL AND a.outcome='WRONG' "
             "ORDER BY a.submitted_at DESC,a.attempt_id DESC LIMIT 50", (exam,),
         )
         try:
@@ -259,6 +331,59 @@ class RecoveredView:
         self._closed = True
         if self._stream is not None:
             self._stream.close()
+
+
+def _prepare_view(resources: ExitStack, selected: Path, selected_identity: tuple[int, int],
+                  scratch_parent: Path, cancelled: Callable[[], bool]) -> RecoveredView:
+    root = v1._resolve(selected, "INVALID_LIBRARY")
+    with _owned_io("VIEW_UNAVAILABLE"):
+        if not scratch_parent.is_absolute():
+            raise RecoveredViewError("VIEW_UNAVAILABLE")
+        system_tmp = v1._resolve(scratch_parent, "VIEW_UNAVAILABLE")
+        scratch_info = scratch_parent.lstat()
+        if (system_tmp != scratch_parent or not stat.S_ISDIR(scratch_info.st_mode)
+                or scratch_info.st_uid != os.geteuid() or stat.S_IMODE(scratch_info.st_mode) & 0o077
+                or any(system_tmp.iterdir())):
+            raise RecoveredViewError("VIEW_UNAVAILABLE")
+    v1._outside(system_tmp, root)
+    v1._check(cancelled)
+    original_fd = resources.enter_context(v1._directory(root))
+    info = os.fstat(original_fd)
+    if (info.st_dev, info.st_ino) != selected_identity:
+        raise RecoveredViewError("SELECTION_CHANGED")
+    _identity(selected, original_fd)
+    _inactive(original_fd)
+    with _owned_io("VIEW_UNAVAILABLE"):
+        folder = resources.enter_context(tempfile.TemporaryDirectory(prefix="syllva-offline-view-", dir=system_tmp))
+        scratch = Path(folder)
+        # Lock only the copy we open with SQLite; never the selected or normal library.
+        resources.enter_context(DatabaseLock(scratch / "db.lock"))
+    copied = scratch / "state.sqlite3"
+    with _file(original_fd, "state.sqlite3") as (src, original):
+        if not 0 < original.st_size <= fmt.MAX_DB:
+            raise RecoveredViewError("BACKUP_LIMIT")
+        with _owned_io("VIEW_UNAVAILABLE"), copied.open("xb") as snapshot:
+            _copy_to_scratch(src, snapshot, original.st_size, cancelled, source_error="INVALID_LIBRARY")
+    _inactive(original_fd)
+    _identity(selected, original_fd)
+    try:
+        database = resources.enter_context(closing(sqlite3.connect(copied.as_uri() + "?mode=ro&immutable=1", uri=True)))
+    except sqlite3.Error as exc:
+        code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xff
+        if code in {sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL}:
+            raise RecoveredViewError("VIEW_UNAVAILABLE") from None
+        raise
+    inventory = v1._portable_inventory(database, original.st_size, cancelled)
+    database.row_factory = sqlite3.Row
+    tree = resources.enter_context(v1._directory("blobs", original_fd))
+    for key, size in inventory.items():
+        v1._check(cancelled)
+        with v1._blob(tree, key, size):
+            pass  # presence and per-asset size before claiming an available view
+    view = RecoveredView(selected, original_fd, tree, database, original, inventory, scratch, cancelled)
+    resources.callback(view._close)
+    view._check()
+    return view
 
 
 @contextmanager
@@ -275,58 +400,23 @@ def open_recovered_view(selected: Path, *, selected_identity: tuple[int, int], s
         raise RecoveredViewError("INVALID_LIBRARY")
     if not _VIEW_SLOT.acquire(blocking=False):
         raise RecoveredViewError("VIEW_BUSY")
+    resources = ExitStack()
+    returned = False
     try:
-        root = v1._resolve(selected, "INVALID_LIBRARY")
-        if not scratch_parent.is_absolute():
-            raise RecoveredViewError("VIEW_UNAVAILABLE")
-        system_tmp = v1._resolve(scratch_parent, "VIEW_UNAVAILABLE")
-        scratch_info = scratch_parent.lstat()
-        if (system_tmp != scratch_parent or not stat.S_ISDIR(scratch_info.st_mode)
-                or scratch_info.st_uid != os.geteuid() or stat.S_IMODE(scratch_info.st_mode) & 0o077
-                or any(system_tmp.iterdir())):
-            raise RecoveredViewError("VIEW_UNAVAILABLE")
-        v1._outside(system_tmp, root)  # not even temporary writes under the selected input
-        v1._check(cancelled)
-        with v1._directory(root) as original_fd:
-            info = os.fstat(original_fd)
-            if (info.st_dev, info.st_ino) != selected_identity:
-                raise RecoveredViewError("SELECTION_CHANGED")
-            _identity(selected, original_fd)
-            _inactive(original_fd)
-            with tempfile.TemporaryDirectory(prefix="syllva-offline-view-", dir=system_tmp) as folder:
-                scratch = Path(folder)
-                # The only SQLite file this session opens is under this lock,
-                # never the input file or default app's library.
-                with DatabaseLock(scratch / "db.lock"):
-                    copied = scratch / "state.sqlite3"
-                    with _file(original_fd, "state.sqlite3") as (src, original):
-                        if not 0 < original.st_size <= fmt.MAX_DB:
-                            raise RecoveredViewError("BACKUP_LIMIT")
-                        with copied.open("xb") as snapshot:
-                            v1._transfer(src, snapshot, original.st_size, cancelled)
-                    _inactive(original_fd)
-                    _identity(selected, original_fd)
-                    with closing(sqlite3.connect(copied.as_uri() + "?mode=ro&immutable=1", uri=True)) as database:
-                        inventory = v1._portable_inventory(database, original.st_size, cancelled)
-                        database.row_factory = sqlite3.Row
-                        with v1._directory("blobs", original_fd) as tree:
-                            for key, size in inventory.items():
-                                v1._check(cancelled)
-                                with v1._blob(tree, key, size):
-                                    pass  # presence and per-asset size before claiming an available view
-                            view = RecoveredView(selected, original_fd, tree, database, original, inventory, scratch, cancelled)
-                            try:
-                                view._check()
-                                yield view
-                            finally:
-                                view._close()
-    except v1.BackupError as exc:
-        raise RecoveredViewError(exc.code) from None
-    except DatabaseLocked:
-        raise RecoveredViewError("VIEW_LOCKED") from None
-    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RecursionError):
-        if cancelled():
-            raise RecoveredViewError("CANCELLED") from None
-        raise RecoveredViewError("INVALID_LIBRARY") from None
+        try:
+            view = _prepare_view(resources, selected, selected_identity, scratch_parent, cancelled)
+        except v1.BackupError as exc:
+            raise RecoveredViewError(exc.code) from None
+        except DatabaseLocked:
+            raise RecoveredViewError("VIEW_LOCKED") from None
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RecursionError):
+            if cancelled():
+                raise RecoveredViewError("CANCELLED") from None
+            raise RecoveredViewError("INVALID_LIBRARY") from None
+        yield view
+        returned = True
     finally:
-        _VIEW_SLOT.release()
+        try:
+            _cleanup(resources, report=returned)
+        finally:
+            _VIEW_SLOT.release()

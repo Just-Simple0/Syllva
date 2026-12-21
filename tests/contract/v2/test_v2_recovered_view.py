@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import io
 import os
@@ -9,6 +10,8 @@ import socket
 import sqlite3
 import sys
 from contextlib import closing, contextmanager, nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from test_v2_intake_local import make_pdf_bytes
@@ -38,7 +41,9 @@ TRANSCRIPT = "[00:01:00] synthetic Korean 강의 기록.\n"
 
 
 @pytest.fixture
-def recovered(tmp_path):
+def recovered(tmp_path, request):
+    case = getattr(request, "param", "")
+    mock = case == "mock-with-newer-correct"
     active = layout(tmp_path / "ordinary")
     backup, restored = tmp_path / "class.syllvabackup", tmp_path / "restored"
     scratch = (tmp_path / "private").resolve()
@@ -92,18 +97,41 @@ def recovered(tmp_path):
         notes.edit(exam, {**note, "preview_token": preview["preview_token"]},
                    save=True, session="fixture", alive=alive, lease=lease)
         practice = PracticeStore(db.writer(), draft)
-        prompt = {"revision": revision, "locator": citations[0], "question": "Recorded question?",
+        prompt = {"locator": citations[0], "question": "Recorded question?",
                   "choices": ["First", "Second"], "correct_choice": 1, "explanation": "Historical explanation"}
-        practice.author(exam, prompt, session="fixture", session_alive=alive, session_lease=lease)
-        attempt = practice.start(exam, "fixture", "main", {"revision": revision, "retry_of": None},
-                                 session_alive=alive, session_lease=lease)
-        graded = practice.submit(exam, attempt["attempt_id"], "fixture", "main", {"selected_choice": 0},
-                                 session_alive=alive, session_lease=lease)
-        assert graded["outcome"] == "WRONG"
+        supplied = {"questions": [prompt, {**prompt, "question": "Second question?"}]} if mock else prompt
+        practice.author(exam, {**supplied, "revision": revision}, session="fixture",
+                        session_alive=alive, session_lease=lease)
+
+        def submit(choice):
+            attempt = practice.start(exam, "fixture", "main", {"revision": revision, "retry_of": None},
+                                     session_alive=alive, session_lease=lease)
+            body = {"choices": {"Q1": choice, "Q2": 1}} if mock else {"selected_choice": choice}
+            return practice.submit(exam, attempt["attempt_id"], "fixture", "main", body,
+                                   session_alive=alive, session_lease=lease)["outcome"]
+
+        assert submit(0) == "WRONG"
+        if case.endswith("-with-newer-correct"):
+            for _ in range(51):
+                assert submit(1) == "CORRECT"
         # The recovered view must not re-enable this unfinished attempt.
         practice.start(exam, "fixture", "main", {"revision": revision, "retry_of": None},
                        session_alive=alive, session_lease=lease)
 
+        if case == "replaced":
+            pdf = make_pdf_bytes(["Unverified second source revision"])
+            revised = intake.replace(lecture.material_id, io.BytesIO(pdf), display_name="Lec.1 fixture.pdf")
+            assert intake.process(revised.candidate_id).state == "READY"
+        if case in ("image-only", "unaudited-image"):
+            pdf = make_pdf_bytes([None, None])
+            scan = intake.receive(io.BytesIO(pdf), display_name="Lec.9 scan.pdf",
+                                  mime_type="application/pdf", course_hint="NET")
+            assert intake.classify(scan.candidate_id).state == "AUTO_CONFIRMED"
+            scan = intake.process(scan.candidate_id)
+            assert scan.state == "FAILED"
+            if case == "unaudited-image":
+                db.connection.execute("UPDATE intake_candidates SET reason_code='PROCESSING_ERROR' WHERE candidate_id=?",
+                                      (scan.candidate_id,))
         export_backup(db, backup)
     restore_backup(active, backup, restored)
     backup.unlink()
@@ -155,8 +183,10 @@ def test_view_round_trip_is_detached_read_only_and_never_opens_default(recovered
         assert {p.name for p in next(scratch.iterdir()).iterdir()} == {"db.lock", "state.sqlite3"}
         listing = view.catalog()["items"]
         assert {entry["material_id"] for entry in listing} == {lecture, transcript}
-        assert next(entry for entry in listing if entry["material_id"] == lecture)["recorded_verified"]
-        with view.pdf(lecture, 1) as handle:
+        assert next(entry for entry in listing if entry["material_id"] == lecture)["recorded_material_verified"]
+        with view.pdf(lecture, 1) as original:
+            assert original.source_status == "READY"
+            handle = original.stream
             assert not handle.writable()
             assert handle.read() == pdf
             with pytest.raises(RecoveredViewError) as caught:
@@ -268,8 +298,8 @@ def test_cancel_and_caller_eof_clean_temporary_session(recovered):
     assert not list(scratch.iterdir())
 
     def caller():
-        with _open(root, scratch) as view, view.pdf(lecture, 1) as file:
-            yield view, file
+        with _open(root, scratch) as view, view.pdf(lecture, 1) as original:
+            yield view, original.stream
 
     command_loop = caller()
     lease, asset = next(command_loop)
@@ -283,10 +313,10 @@ def test_cancel_and_caller_eof_clean_temporary_session(recovered):
 
 def test_source_change_during_snapshot_refuses_before_opening_sqlite(recovered, monkeypatch):
     _, root, scratch, *_ = recovered
-    copy = recovered_view.v1._transfer
+    copy = recovered_view._copy_to_scratch
 
-    def changes(*args):
-        result = copy(*args)
+    def changes(*args, **kwargs):
+        result = copy(*args, **kwargs)
         db = root / "state.sqlite3"
         info = db.stat()
         os.utime(db, ns=(info.st_atime_ns, info.st_mtime_ns - 1_000_000_000))
@@ -295,7 +325,7 @@ def test_source_change_during_snapshot_refuses_before_opening_sqlite(recovered, 
     def no_sqlite(*args, **kwargs):
         pytest.fail("possibly stale copy must not be opened")
 
-    monkeypatch.setattr(recovered_view.v1, "_transfer", changes)
+    monkeypatch.setattr(recovered_view, "_copy_to_scratch", changes)
     monkeypatch.setattr(sqlite3, "connect", no_sqlite)
     with pytest.raises(RecoveredViewError) as caught, _open(root, scratch):
         pytest.fail("accepted a changed source")
@@ -339,3 +369,153 @@ def test_credential_bearing_folder_is_refused_never_recovered_or_connected(recov
         pytest.fail("fallback opened an offline source as a regular library")
     _failure("NONPORTABLE_METADATA", caught)
     assert _tree(root) == before and not list(scratch.iterdir())
+
+
+@pytest.mark.parametrize("recovered", ["single-with-newer-correct", "mock-with-newer-correct"], indirect=True)
+def test_newer_correct_history_does_not_evict_a_recorded_wrong_answer(recovered):
+    _, root, scratch, _, _, exam, _ = recovered
+    with _open(root, scratch) as view:
+        wrong = view.wrong_answers(exam)
+    assert len(wrong) == 1
+    assert (wrong[0]["question_id"], wrong[0]["selected_choice"], wrong[0]["outcome"]) == ("Q1", 0, "WRONG")
+
+
+@pytest.mark.parametrize("fault", ["create", "write", "close"])
+def test_database_scratch_failures_are_not_library_failures(recovered, monkeypatch, fault):
+    _, root, scratch, *_ = recovered
+    before = _tree(root)
+    normal = Path.open
+
+    class FullFile:
+        def write(self, _block):
+            raise OSError(errno.ENOSPC, "synthetic scratch path")
+
+    @contextmanager
+    def wrapped(path, *args, **kwargs):
+        with normal(path, *args, **kwargs) as stream:
+            yield FullFile() if fault == "write" else stream
+            if fault == "close":
+                raise OSError(errno.ENOSPC, "synthetic delayed write")
+
+    def open_file(path, *args, **kwargs):
+        if path.name == "state.sqlite3" and scratch in path.parents and args == ("xb",):
+            if fault == "create":
+                raise OSError(errno.ENOSPC, "synthetic scratch creation")
+            return wrapped(path, *args, **kwargs)
+        return normal(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_file)
+    with pytest.raises(RecoveredViewError) as caught, _open(root, scratch):
+        pytest.fail("a failed scratch copy must not open a view")
+    _failure("VIEW_UNAVAILABLE", caught)
+    assert _tree(root) == before and not list(scratch.iterdir())
+
+
+@pytest.mark.parametrize("fault", ["create", "write", "flush"])
+def test_asset_scratch_failures_clean_the_lease_but_do_not_corrupt_the_view(recovered, monkeypatch, fault):
+    _, root, scratch, lecture, _, _, _ = recovered
+    before = _tree(root)
+    normal = recovered_view.tempfile.NamedTemporaryFile
+
+    class FullFile:
+        def write(self, _block):
+            raise OSError(errno.ENOSPC, "synthetic output storage")
+
+    def bad_flush():
+        raise OSError(errno.ENOSPC, "synthetic delayed flush")
+
+    @contextmanager
+    def bad_temporary(**kwargs):
+        if fault == "create":
+            raise OSError(errno.ENOSPC, "synthetic asset creation")
+        with normal(**kwargs) as file:
+            yield SimpleNamespace(file=FullFile() if fault == "write" else file.file,
+                                  name=file.name, flush=bad_flush if fault == "flush" else file.flush)
+
+    with _open(root, scratch) as view:
+        monkeypatch.setattr(recovered_view.tempfile, "NamedTemporaryFile", bad_temporary)
+        with pytest.raises(RecoveredViewError) as caught, view.pdf(lecture, 1):
+            pytest.fail("a failed scratch copy must not expose an asset")
+        _failure("VIEW_UNAVAILABLE", caught)
+        monkeypatch.setattr(recovered_view.tempfile, "NamedTemporaryFile", normal)
+        with view.pdf(lecture, 1) as original:
+            assert original.stream.read(5) == b"%PDF-"
+    assert _tree(root) == before and not list(scratch.iterdir())
+
+
+@pytest.mark.parametrize("target", ["database", "asset"])
+def test_source_io_failures_remain_library_failures_not_scratch_diagnoses(recovered, monkeypatch, target):
+    _, root, scratch, lecture, _, _, _ = recovered
+    original = recovered_view._file
+
+    class BrokenSource:
+        def read(self, _size):
+            raise OSError(errno.EIO, "synthetic input path")
+
+    @contextmanager
+    def failing(parent, name):
+        with original(parent, name) as (stream, info):
+            if (name == "state.sqlite3") == (target == "database"):
+                yield BrokenSource(), info
+            else:
+                yield stream, info
+
+    monkeypatch.setattr(recovered_view, "_file", failing)
+    if target == "database":
+        with pytest.raises(RecoveredViewError) as caught, _open(root, scratch):
+            pytest.fail("an unreadable source DB must not open a view")
+        _failure("INVALID_LIBRARY", caught)
+    else:
+        with _open(root, scratch) as view, pytest.raises(RecoveredViewError) as caught, view.pdf(lecture, 1):
+            pytest.fail("an unreadable asset must not be exposed")
+        _failure("INCOMPLETE_LIBRARY", caught)
+    assert not list(scratch.iterdir())
+
+
+@pytest.mark.parametrize("task", ["view", "asset"])
+def test_consumer_pipe_error_retains_identity_while_owned_resources_close(recovered, task):
+    _, root, scratch, lecture, _, _, _ = recovered
+    pipe = BrokenPipeError("synthetic caller signal")
+    asset = None
+    with pytest.raises(BrokenPipeError) as observed, _open(root, scratch) as view:
+        if task == "asset":
+            with view.pdf(lecture, 1) as original:
+                asset = original.stream
+                raise pipe
+        raise pipe
+    assert observed.value is pipe and not list(scratch.iterdir())
+    if asset is not None:
+        assert asset.closed
+
+
+@pytest.mark.parametrize("recovered", ["replaced"], indirect=True)
+def test_recorded_material_verification_does_not_review_a_replacement(recovered):
+    _, root, scratch, material, _, _, replacement = recovered
+    with _open(root, scratch) as view:
+        row = next(item for item in view.catalog()["items"] if item["material_id"] == material)
+        assert row["source_version"] == 2 and row["recorded_material_verified"] is True
+        assert "verified" not in row and "recorded_verified" not in row
+        with pytest.raises(RecoveredViewError) as caught, view.pdf(material, 1):
+            pytest.fail("a historical gate must not select its earlier source")
+        _failure("SOURCE_STALE", caught)
+        with view.pdf(material, 2) as original:
+            assert original.stream.read() == replacement
+
+
+@pytest.mark.parametrize("recovered", ["image-only", "unaudited-image"], indirect=True)
+def test_raw_image_only_pdf_requires_exact_intake_observation_without_claiming_evidence(recovered, request):
+    _, root, scratch, _, _, _, image_pdf = recovered
+    before = _tree(root)
+    with _open(root, scratch) as view:
+        row = next(item for item in view.catalog()["items"] if item["title"] == "Lec.9 scan.pdf")
+        assert row["status"] == "NEEDS_REVIEW" and not row["recorded_material_verified"]
+        material, version = row["material_id"], row["source_version"]
+        if request.node.callspec.params["recovered"] == "image-only":
+            with view.pdf(material, version) as original:
+                assert original.source_status == "NEEDS_REVIEW"
+                assert original.stream.read() == image_pdf
+        else:
+            with pytest.raises(RecoveredViewError) as caught, view.pdf(material, version):
+                pytest.fail("a failed or unaudited source must not be returned")
+            _failure("SOURCE_STALE", caught)
+    assert _tree(root) == before
