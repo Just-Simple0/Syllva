@@ -101,60 +101,70 @@ class Tree:
 
 
 @contextmanager
-def new_workspace(destination: Path, active_root: Path, cancelled: Callable[[], bool]) -> Iterator[tuple[int, Tree]]:
+def new_workspace(destination: Path, active_root: Path, cancelled: Callable[[], bool], *,
+                  expected_parent: tuple[int, int] | None = None) -> Iterator[tuple[int, Tree]]:
     if not destination.is_absolute() or ".." in destination.parts or not _valid_name(destination.name):
         raise BackupError("INVALID_TARGET")
     parent = _resolve(destination.parent, "INVALID_TARGET")
     _outside(parent, active_root)
     stage = ".syllva-restore-" + secrets.token_hex(16)
-    with _directory(parent) as selected:
-        _assert_selected(destination, selected, active_root)
-        try:
-            os.stat(destination.name, dir_fd=selected, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            raise BackupError("TARGET_EXISTS")
-        os.mkdir(stage, 0o700, dir_fd=selected)
-        expected = os.stat(stage, dir_fd=selected, follow_symlinks=False)
-        tree, published = Tree(), False
-        try:
-            with _directory(stage, selected) as fd:
-                if (not os.path.samestat(expected, os.fstat(fd)) or expected.st_uid != os.geteuid()
-                        or stat.S_IMODE(expected.st_mode) & 0o077):
-                    raise BackupError("TARGET_CHANGED")
-                try:
-                    yield fd, tree
-                    tree.finish(fd, discard=False, cancelled=cancelled)
-                    _assert_selected(destination, selected, active_root)
-                    if not os.path.samestat(expected, os.stat(stage, dir_fd=selected, follow_symlinks=False)):
+    published = False
+    try:
+        with _directory(parent) as selected:
+            info = os.fstat(selected)
+            if expected_parent is not None and (info.st_dev, info.st_ino) != expected_parent:
+                raise BackupError("TARGET_CHANGED")
+            _assert_selected(destination, selected, active_root)
+            try:
+                os.stat(destination.name, dir_fd=selected, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise BackupError("TARGET_EXISTS")
+            os.mkdir(stage, 0o700, dir_fd=selected)
+            expected = os.stat(stage, dir_fd=selected, follow_symlinks=False)
+            tree = Tree()
+            try:
+                with _directory(stage, selected) as fd:
+                    if (not os.path.samestat(expected, os.fstat(fd)) or expected.st_uid != os.geteuid()
+                            or stat.S_IMODE(expected.st_mode) & 0o077):
                         raise BackupError("TARGET_CHANGED")
-                    _check(cancelled)
-                    _publish(selected, stage, destination.name)
-                    published = True
                     try:
-                        os.fsync(selected)
-                    except OSError:
-                        raise BackupError("PUBLISHED_SYNC_UNCONFIRMED") from None
-                    try:
-                        # A folder can retain its identity while a file inside it
-                        # is moved. Never announce success for an incomplete tree.
-                        tree.finish(fd, discard=False, cancelled=lambda: False, sync=False)
-                        same_parent = os.path.samestat(os.stat(destination.parent), os.fstat(selected))
-                        same_root = os.path.samestat(os.lstat(destination), expected)
-                    except (OSError, BackupError):
-                        same_parent = same_root = False
-                    if not same_parent or not same_root:
-                        raise BackupError("PUBLISHED_TARGET_CHANGED")
-                finally:
-                    if not published:
+                        yield fd, tree
+                        tree.finish(fd, discard=False, cancelled=cancelled)
+                        _assert_selected(destination, selected, active_root)
+                        if not os.path.samestat(expected, os.stat(stage, dir_fd=selected, follow_symlinks=False)):
+                            raise BackupError("TARGET_CHANGED")
+                        _check(cancelled)
+                        _publish(selected, stage, destination.name)
+                        published = True
                         try:
-                            tree.finish(fd, discard=True, cancelled=cancelled)
+                            os.fsync(selected)
                         except OSError:
-                            raise BackupError("STAGING_CLEANUP_INCOMPLETE") from None
-        finally:
-            if not published:
-                try:
-                    _remove_owned(selected, stage, expected, directory=True)
-                except OSError:
-                    raise BackupError("STAGING_CLEANUP_INCOMPLETE") from None
+                            raise BackupError("PUBLISHED_SYNC_UNCONFIRMED") from None
+                        try:
+                            # A folder can retain its identity while a file inside it
+                            # is moved. Never announce success for an incomplete tree.
+                            tree.finish(fd, discard=False, cancelled=lambda: False, sync=False)
+                            same_parent = os.path.samestat(os.stat(destination.parent), os.fstat(selected))
+                            same_root = os.path.samestat(os.lstat(destination), expected)
+                        except (OSError, BackupError):
+                            same_parent = same_root = False
+                        if not same_parent or not same_root:
+                            raise BackupError("PUBLISHED_TARGET_CHANGED")
+                    finally:
+                        if not published:
+                            try:
+                                tree.finish(fd, discard=True, cancelled=cancelled)
+                            except OSError:
+                                raise BackupError("STAGING_CLEANUP_INCOMPLETE") from None
+            finally:
+                if not published:
+                    try:
+                        _remove_owned(selected, stage, expected, directory=True)
+                    except OSError:
+                        raise BackupError("STAGING_CLEANUP_INCOMPLETE") from None
+    except (OSError, ValueError, MemoryError):
+        if published:
+            raise BackupError("PUBLISHED_CLEANUP_INCOMPLETE") from None
+        raise

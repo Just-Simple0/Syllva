@@ -179,7 +179,7 @@ fn main() {
         if let RunEvent::Exit = event {
             #[cfg(target_os = "macos")]
             if backup_menu::active(_app) {
-                core.shutdown_during_backup();
+                core.shutdown_during_portable_job();
                 return;
             }
             core.shutdown();

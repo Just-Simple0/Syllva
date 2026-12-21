@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any, BinaryIO
 
 from syllva import __version__
+from syllva.core.backup_job import REQUESTS as NATIVE_LIBRARY_REQUESTS
 from syllva.core.backup_job import NativeBackup
 from syllva.core.logging import configure, log_event
 from syllva.core.secret import Secret
@@ -426,7 +427,7 @@ def _loop(channel: Channel, sessions: Any, gate: Any = None, backups: NativeBack
                 channel.send({"t": "error", "code": "BAD_WINDOW_LABEL", "message": "invalid window label"})
                 continue
             channel.send({"t": "session.bootstrap_ok", "window_label": label, "bootstrap": sessions.issue_bootstrap(label)})
-        elif kind in ("backup.start", "backup.status", "backup.cancel") and backups is not None:
+        elif kind in NATIVE_LIBRARY_REQUESTS and backups is not None:
             channel.send(backups.handle(item))
         elif kind in ("gate.get", "gate.confirm", "gate.deny") and gate is not None:
             channel.send(_gate_message(gate, item))

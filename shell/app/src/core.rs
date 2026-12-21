@@ -226,11 +226,11 @@ impl Core {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn shutdown_during_backup(&self) {
+    pub fn shutdown_during_portable_job(&self) {
         // Give cancellable IO time to unwind; don't claim cancellation or
         // success if a stalled filesystem forces the existing kill fallback.
         if !self.stop_with_grace(300) {
-            eprintln!("syllva: library backup outcome unconfirmed; inspect the chosen location");
+            eprintln!("syllva: library operation outcome unconfirmed; inspect the chosen location");
         }
     }
 
