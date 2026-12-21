@@ -373,20 +373,15 @@ def export_backup(
             return result
     except BackupError:
         raise
-    except FileExistsError:
-        raise BackupError("TARGET_EXISTS") from None
-    except OSError as exc:
+    except (OSError, sqlite3.Error, ValueError, zipfile.BadZipFile, KeyError, MemoryError) as exc:
+        # Check the publication boundary before any ordinary failure or cancel
+        # mapping. Even EEXIST can originate during directory cleanup (rmdir).
         if published:
             raise BackupError("PUBLISHED_CLEANUP_INCOMPLETE") from None
+        if isinstance(exc, FileExistsError):
+            raise BackupError("TARGET_EXISTS") from None
         _check(cancelled)
-        if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
+        if (isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None))
+                or isinstance(exc, sqlite3.Error) and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL):
             raise BackupError("NO_SPACE") from None
-        raise BackupError("BACKUP_FAILED") from None
-    except sqlite3.Error as exc:
-        _check(cancelled)
-        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
-            raise BackupError("NO_SPACE") from None
-        raise BackupError("BACKUP_FAILED") from None
-    except (ValueError, zipfile.BadZipFile, KeyError, MemoryError):
-        _check(cancelled)
         raise BackupError("BACKUP_FAILED") from None

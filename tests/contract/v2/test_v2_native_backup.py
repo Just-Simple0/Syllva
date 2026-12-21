@@ -232,3 +232,19 @@ def test_real_stdio_transport_against_synthetic_library(tmp_path, hello):
                 assert destination.name.encode() not in file.read_bytes()
     finally:
         shell.stop()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="publish requires local POSIX hard links")
+@pytest.mark.parametrize("cleanup_error", [FileExistsError, MemoryError])
+def test_after_publication_precedence_over_existing_or_late_cancel(v2_db, tmp_path, monkeypatch, cleanup_error):
+    from syllva.state.v2 import portable_backup
+    target = tmp_path / "sample.syllvabackup"
+    def cleanup(*_args):
+        assert target.is_file()
+        raise cleanup_error()
+    monkeypatch.setattr(portable_backup, "_verify_published", cleanup)
+    with pytest.raises(BackupError) as caught:
+        portable_backup.export_backup(v2_db, target, cancelled=target.exists)
+    assert caught.value.code == "PUBLISHED_CLEANUP_INCOMPLETE"
+    with zipfile.ZipFile(target) as saved:
+        assert saved.testzip() is None
