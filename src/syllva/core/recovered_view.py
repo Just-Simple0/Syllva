@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import IO, Any, BinaryIO
 
 from syllva.library.dblock import DatabaseLock, DatabaseLocked
 from syllva.state.v2 import portable_backup as v1
@@ -110,7 +110,7 @@ def _owned_io(code: str) -> Iterator[None]:
         raise RecoveredViewError(code) from None
 
 
-def _copy_to_scratch(src: BinaryIO, out: BinaryIO, size: int, cancelled: Callable[[], bool],
+def _copy_to_scratch(src: BinaryIO, out: IO[bytes], size: int, cancelled: Callable[[], bool],
                      *, source_error: str) -> str:
     # Only this pair of regular streams is involved. Keep their I/O failures
     # distinct: a full local scratch disk doesn't invalidate a recovered file.
