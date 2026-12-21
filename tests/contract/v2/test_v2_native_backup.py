@@ -14,6 +14,7 @@ from test_v2_gate import material as gate_material  # noqa: F401 - synthetic ver
 
 from syllva.core import backup_job
 from syllva.core.stdio import _loop
+from syllva.state.v2 import portable_format
 from syllva.state.v2.portable_backup import BackupError
 
 pytestmark = pytest.mark.contract
@@ -93,6 +94,21 @@ def test_exact_job_lifetime_cancellation_and_terminal_mapping(v2_db, tmp_path, m
         release.set()
         api.close()
     assert api.handle(start(path, OTHER))["code"] == "STOPPING"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="export requires a POSIX filesystem")
+def test_native_limit_refusal_is_explicit_without_publishing(v2_db, tmp_path, monkeypatch):
+    # Real native worker + exporter; only the size bound is a small test fixture.
+    monkeypatch.setattr(portable_format, "MAX_DB", 4096)
+    path = tmp_path / "does-not-fit.syllvabackup"
+    api = backup_job.NativeBackup(v2_db)
+    try:
+        assert api.handle(start(path))["state"] == "RUNNING"
+        assert terminal(api) == {"t": "backup.state", "job": JOB, "state": "FAILED", "code": "BACKUP_LIMIT"}
+        assert not path.exists()
+        assert not list(tmp_path.glob(".syllva-backup-*")) and v2_db.lock.held
+    finally:
+        api.close()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="export requires a POSIX filesystem")

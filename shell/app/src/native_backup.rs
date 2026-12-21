@@ -22,6 +22,7 @@ pub enum Outcome {
     Invalid,
     Busy,
     NoSpace,
+    Limit,
     Incomplete,
     Failed,
     Uncertain,
@@ -35,6 +36,7 @@ impl Outcome {
             Self::Invalid => "새 .syllvabackup 파일을 만들 수 있는, 동기화되지 않는 로컬 폴더를 선택해 주세요. 라이브러리 내부나 변경된 위치에는 저장하지 않습니다.",
             Self::Busy => "라이브러리 작업이 진행 중이라 이번 백업은 저장하지 않았습니다. 작업이 끝난 뒤 다시 선택해 주세요.",
             Self::NoSpace => "디스크 공간이 부족해 백업을 저장하지 못했습니다. 백업 위치와 Mac의 여유 공간을 확인해 주세요.",
+            Self::Limit => "백업 형식이 허용하는 용량이나 파일 개수 한도를 넘었습니다. 새 백업 파일은 저장하지 않았습니다.",
             Self::Incomplete => "자료가 누락됐거나 지원하지 않는 형식이 있어 라이브러리 전체를 백업할 수 없습니다. 백업은 저장하지 않았습니다.",
             Self::Failed => "백업을 저장하지 못했습니다. 라이브러리와 저장 위치를 확인해 주세요.",
             Self::Uncertain => "백업 파일이 이미 만들어졌을 수 있지만 선택한 위치에 저장이 완료됐는지는 확인하지 못했습니다. 자동으로 다시 저장하지 않습니다. 먼저 Finder에서 선택한 위치를 확인해 주세요.",
@@ -111,6 +113,7 @@ fn failed(code: &str) -> Outcome {
         "INVALID_TARGET" | "TARGET_CHANGED" | "UNSUPPORTED_FILESYSTEM" => Outcome::Invalid,
         "LIBRARY_BUSY" => Outcome::Busy,
         "NO_SPACE" => Outcome::NoSpace,
+        "BACKUP_LIMIT" => Outcome::Limit,
         "INCOMPLETE_LIBRARY"
         | "NONPORTABLE_METADATA"
         | "UNSUPPORTED_LIBRARY"
@@ -211,6 +214,24 @@ mod tests {
             assert_eq!(seen[1], json!({"t":"backup.cancel","job":job}));
             assert_eq!(seen[2], json!({"t":"backup.status","job":job}));
         }
+    }
+
+    #[test]
+    fn only_confirmed_prepublication_limit_gets_a_definite_failure() {
+        for (status, expected) in [("FAILED", Outcome::Limit), ("UNCERTAIN", Outcome::Uncertain)] {
+            let mut sends = 0;
+            let result = run(
+                fixture(),
+                |r| {
+                    sends += 1;
+                    Some(state(&r["job"], status, "BACKUP_LIMIT"))
+                },
+                || panic!("terminal result must not poll or retry"),
+            );
+            assert_eq!(result, expected);
+            assert_eq!(sends, 1);
+        }
+        assert!(Outcome::Limit.message().contains("새 백업 파일은 저장하지 않았습니다"));
     }
 
     #[test]

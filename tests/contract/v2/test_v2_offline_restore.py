@@ -6,11 +6,10 @@ import base64
 import hashlib
 import io
 import ipaddress
-import os
 import shutil
 import socket
 import sqlite3
-import zipfile
+import sys
 from contextlib import ExitStack, closing
 
 import pytest
@@ -31,6 +30,7 @@ from syllva.library.paths import layout
 from syllva.retrieval.service import RetrievalService
 from syllva.state.v2.database import open_database
 from syllva.state.v2.portable_backup import export_backup
+from syllva.state.v2.portable_restore import restore_backup
 from syllva.study.exam_drafts import ExamDrafts
 from syllva.ui.http import create_app
 from syllva.ui.library import LibraryApi
@@ -61,7 +61,7 @@ def client_for(db, intake, stack):
     return client
 
 
-@pytest.mark.parametrize("portable", [False, pytest.param(True, marks=pytest.mark.skipif(os.name != "posix", reason="POSIX export v1"))])
+@pytest.mark.parametrize("portable", [False, pytest.param(True, marks=pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="no-replace directory publication"))])
 def test_offline_restore(study, v2_db, monkeypatch, tmp_path, handles, portable):  # noqa: F811 - fixture injection
     # TestClient runs in-process, but Windows asyncio can use a numeric
     # loopback TCP connection for its internal socketpair.
@@ -155,27 +155,29 @@ def test_offline_restore(study, v2_db, monkeypatch, tmp_path, handles, portable)
     coverage.record("NET-S01", picked.material_id, 1, "SECOND", 60, 119)
 
     original = v2_db.layout
-    backup = layout(tmp_path / "backup").ensure()
+    backup = layout(tmp_path / "backup")
+    good = layout(tmp_path / "restored")
+    bad = layout(tmp_path / "database-only").ensure()
     handles.close()
     if portable:
         bundle = tmp_path / "chosen.syllva-backup"
         export_backup(v2_db, bundle)
         v2_db.close()
-        # Only inspect the test's own freshly created bundle. This is not an
-        # end-user restore implementation and never applies an existing archive.
-        with zipfile.ZipFile(bundle) as archive:
-            backup.db_path.write_bytes(archive.read("state.sqlite3"))
-            with closing(sqlite3.connect(backup.db_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as snapshot:
-                assert snapshot.execute("PRAGMA foreign_key_check").fetchone() is None
-                assert all(not snapshot.execute(f"SELECT 1 FROM {t}").fetchone() for t in ("canvas_profile", "canvas_courses"))
-                assert snapshot.execute("SELECT 1 FROM canvas_files WHERE status='STORED'").fetchone()
-                for (key,) in snapshot.execute("SELECT sha256 FROM blobs"):
-                    target = BlobStore(backup.blobs_dir, backup.tmp_dir).path_for(key)
-                    target.parent.mkdir(exist_ok=True)
-                    target.write_bytes(archive.read(f"blobs/{key[:2]}/{key}"))
+        original.root.rename(tmp_path / "source-detached")
+        active = layout(tmp_path / "other-active-library").ensure()
+        # Product restore into a fresh root, not the active library; the original
+        # path is already gone. Remove the archive before reopening as well.
+        assert restore_backup(active, bundle, good.root).blob_count > 0
+        assert not active.db_path.exists()
         bundle.unlink()
+        with closing(sqlite3.connect(good.db_path.as_uri() + "?mode=ro&immutable=1", uri=True)) as snapshot:
+            assert snapshot.execute("PRAGMA foreign_key_check").fetchone() is None
+            assert all(not snapshot.execute(f"SELECT 1 FROM {t}").fetchone() for t in ("canvas_profile", "canvas_courses"))
+            assert snapshot.execute("SELECT 1 FROM canvas_files WHERE status='STORED'").fetchone()
     else:
         v2_db.close()
+        backup.ensure()
+        good.ensure()
         with (
             closing(sqlite3.connect(original.db_path.as_uri() + "?mode=ro", uri=True)) as source,
             closing(sqlite3.connect(backup.db_path)) as dest,
@@ -183,13 +185,11 @@ def test_offline_restore(study, v2_db, monkeypatch, tmp_path, handles, portable)
             source.backup(dest)
             assert dest.execute("PRAGMA quick_check").fetchone()[0] == "ok"
         shutil.copytree(original.blobs_dir, backup.blobs_dir, dirs_exist_ok=True)
-    good = layout(tmp_path / "restored").ensure()
-    bad = layout(tmp_path / "database-only").ensure()
-    shutil.copy2(backup.db_path, good.db_path)
-    shutil.copy2(backup.db_path, bad.db_path)
-    shutil.copytree(backup.blobs_dir, good.blobs_dir, dirs_exist_ok=True)
-    original.root.rename(tmp_path / "source-detached")
-    backup.root.rename(tmp_path / "backup-detached")
+        shutil.copy2(backup.db_path, good.db_path)
+        shutil.copytree(backup.blobs_dir, good.blobs_dir, dirs_exist_ok=True)
+        original.root.rename(tmp_path / "source-detached")
+        backup.root.rename(tmp_path / "backup-detached")
+    shutil.copy2(good.db_path, bad.db_path)
     assert not original.root.exists() and not backup.root.exists()
 
     def reopen(restored, complete):
