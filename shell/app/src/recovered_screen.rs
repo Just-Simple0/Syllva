@@ -14,7 +14,7 @@ const HOST: &str = "offline";
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'";
 const CSP_META: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'";
 const SHELL_LIMIT: usize = 512;
-const STYLE: &str = "html{color-scheme:light dark;font:17px system-ui}body{margin:0;background:Canvas;color:CanvasText}header,main{padding:1.3rem clamp(1rem,4vw,3rem);max-width:66rem;margin:auto}header{border-bottom:1px solid GrayText}small,.muted{color:GrayText}nav{display:flex;flex-wrap:wrap;gap:1.2rem}a{color:LinkText}a:focus-visible{outline:2px solid Highlight;outline-offset:4px}li{margin:.8rem 0;overflow-wrap:anywhere}article{border-top:1px solid GrayText;padding:.75rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;font:inherit}img{display:block;max-width:100%;background:#fff;margin:1.2rem auto}h1,h2{overflow-wrap:anywhere}";
+const STYLE: &str = "html{color-scheme:light dark;font:17px system-ui}body{margin:0;background:Canvas;color:CanvasText}header,main{padding:1.3rem clamp(1rem,4vw,3rem);max-width:66rem;margin:auto}header{border-bottom:1px solid GrayText}small,.muted{color:CanvasText;font-size:.875rem}nav{display:flex;flex-wrap:wrap;gap:1.2rem}a{color:LinkText}a:focus-visible{outline:2px solid Highlight;outline-offset:4px}li{margin:.8rem 0;overflow-wrap:anywhere}article{border-top:1px solid GrayText;padding:.75rem 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55;font:inherit}img{display:block;max-width:100%;background:#fff;margin:1.2rem auto}h1,h2{overflow-wrap:anywhere}";
 
 #[derive(Clone)]
 enum Link {
@@ -465,6 +465,30 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_viewer_labels_use_the_canvas_foreground_in_every_color_scheme() {
+        for (selector, expected) in [
+            ("html", "color-scheme:light dark"),
+            ("body", "background:Canvas"),
+            ("body", "color:CanvasText"),
+            ("small,.muted", "color:CanvasText"),
+            ("small,.muted", "font-size:.875rem"),
+            ("header", "border-bottom:1px solid GrayText"),
+            ("article", "border-top:1px solid GrayText"),
+        ] {
+            let rules = STYLE
+                .split('}')
+                .filter_map(|rule| rule.split_once('{'))
+                .find_map(|(key, rules)| (key == selector).then_some(rules))
+                .expect("static viewer selector");
+            assert!(
+                rules.split(';').any(|rule| rule == expected),
+                "{selector}: {expected}"
+            );
+        }
+        assert!(!STYLE.contains("forced-color-adjust"));
+    }
 
     #[test]
     fn renderer_cannot_select_paths_or_touch_another_origin_or_window() {

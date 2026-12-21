@@ -119,6 +119,51 @@ def test_background_preview_import_stays_session_bound(audio) -> None:
     assert db.connection.execute("SELECT COUNT(*) FROM source_files").fetchone()[0] == 1
 
 
+def test_handoff_busy_during_the_real_audio_draft_import(v2_db: Database, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from syllva.core.recovered_handoff import Admission
+
+    blobs = BlobStore(v2_db.layout.blobs_dir, v2_db.layout.tmp_dir)
+    sessions = SessionStore()
+    intake = LocalIntake(v2_db.writer(), blobs)
+    library = LibraryApi(v2_db, blobs, intake, kick=lambda: intake.run_pending(), upload_limit=64 * 1024)
+    engine = SyntheticEngine()
+    api = TranscriptionApi(library, sessions.alive, engine)
+    admission = Admission()
+    app = create_app(sessions, port=49152, allowed_origins=[ORIGIN], library=library, transcription=api,
+                     local_admission=admission.wrap)
+    client = login(app, sessions, "main")
+    engine.allow.set()
+    staged = send(client, wav_bytes())
+    assert staged.status_code == 202
+    loc = f"{PATH}/{staged.json()['job_id']}"
+    assert finished(client, loc)["state"] == "READY"
+
+    entered, release = threading.Event(), threading.Event()
+    original_receive = intake.receive
+
+    def receive(*args, **kwargs):
+        entered.set()
+        assert release.wait(5), "test must release the synthetic import"
+        return original_receive(*args, **kwargs)
+
+    monkeypatch.setattr(intake, "receive", receive)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(client.post, loc + "/import")
+        try:
+            assert entered.wait(5)
+            assert not admission.freeze_if_idle()  # the live HTTP request already guards this path
+            assert api.blocks_handoff()  # independent protection while the draft is IMPORTING
+        finally:
+            release.set()
+        result = pending.result(timeout=5)
+
+    assert result.status_code == 200 and result.json()["state"] == "NEEDS_REVIEW"
+    assert not api.blocks_handoff()
+    assert admission.freeze_if_idle()
+
+
 def test_invalid_audio_discard_and_session_replacement(audio, monkeypatch) -> None:
     app, store, provider, _ = audio
     old = login(app, store, "main")

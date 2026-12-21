@@ -76,8 +76,8 @@ class TranscriptionApi:
     def blocks_handoff(self) -> bool:
         with self._lock:
             self._prune()
-            # An unsaved ready draft is also user work, even though STT is idle.
-            return self._job is not None and self._job.state in {"UPLOADING", "RUNNING", "READY"}
+            # A pending draft or its intake import is user work even when STT is idle.
+            return self._job is not None and self._job.state in {"UPLOADING", "RUNNING", "READY", "IMPORTING"}
 
     def _prune(self) -> None:
         job = self._job
