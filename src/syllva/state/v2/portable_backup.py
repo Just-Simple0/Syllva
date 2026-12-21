@@ -10,6 +10,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -17,15 +18,18 @@ import tempfile
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import IO, BinaryIO
 
 from syllva.library.blobs import InvalidBlobKey, validate_key
 from syllva.state.v2 import migrate
+from syllva.state.v2 import portable_format as fmt
 from syllva.state.v2.database import Database
+from syllva.state.v2.portable_format import BackupError, BackupSummary
 
-_SCHEMA = 20  # A new migration needs an explicit portability review.
+__all__ = ["BackupError", "BackupSummary", "export_backup"]
+
+_SCHEMA = fmt.SCHEMA
 _CHUNK = 1 << 20
 _REFERENCES = """
   SELECT blob_sha256 FROM source_versions UNION SELECT blob_sha256 FROM derivatives
@@ -36,20 +40,6 @@ _REFERENCES = """
 _SUGGESTION = frozenset({"course_hint", "archive_review_reason", "canvas_replacement", "blockers",
                          "suggested_course_key", "suggested_kind", "suggested_date", "suggested_week",
                          "suggestion_source", "suggestion_note", "canvas_basis", "error"})
-
-
-class BackupError(RuntimeError):
-    """Stable, path- and content-free result suitable for a native UI."""
-
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
-
-
-@dataclass(frozen=True)
-class BackupSummary:
-    blob_count: int
-    blob_bytes: int
 
 
 def _check(cancelled: Callable[[], bool]) -> None:
@@ -230,21 +220,64 @@ def _transfer(src: IO[bytes], out: IO[bytes] | None, size: int, cancelled: Calla
     return digest.hexdigest()
 
 
+def _portable_inventory(db: sqlite3.Connection, size: int, cancelled: Callable[[], bool]) -> dict[str, int]:
+    """Validate the same detached DB before publishing an export or accepting a restore."""
+    if size > fmt.MAX_DB:
+        raise BackupError("BACKUP_LIMIT")
+    db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, fmt.MAX_SQLITE_VALUE)
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("PRAGMA query_only=ON")
+    db.execute("PRAGMA temp_store=MEMORY")
+    db.set_progress_handler(lambda: int(cancelled()), 10_000)
+    try:
+        _validate_database(db)
+        if size > fmt.MAX_SQLITE_VALUE:
+            # Named columns come exclusively from the already verified reference
+            # schema. Inspect lengths in SQLite rather than loading library text.
+            for (table,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'"):
+                columns = [name for (name,) in db.execute("SELECT name FROM pragma_table_info(?)", (table,))]
+                lengths = "+".join(f'coalesce(length(CAST("{col}" AS BLOB)),0)' for col in columns)
+                if db.execute(f'SELECT 1 FROM "{table}" WHERE {lengths} > ? LIMIT 1', (fmt.MAX_SQLITE_VALUE,)).fetchone():
+                    raise BackupError("BACKUP_LIMIT")
+        _metadata(db, project=False)
+        if (db.execute("PRAGMA freelist_count").fetchone() != (0,)
+                or db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0] != size):
+            raise BackupError("INVALID_BACKUP")
+        if (any(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in
+                ("canvas_profile", "canvas_courses", "canvas_inbox_baselines"))
+                or db.execute("SELECT 1 FROM intake_candidates WHERE reason_message IS NOT NULL LIMIT 1").fetchone()):
+            raise BackupError("NONPORTABLE_METADATA")
+        generations = ("SELECT profile_generation FROM canvas_collections UNION "
+                       "SELECT link_generation FROM canvas_collections")
+        for (key,) in db.execute(generations):
+            if key is not None and (not isinstance(key, str) or not re.fullmatch(r"offline-[1-9][0-9]*", key)):
+                raise BackupError("NONPORTABLE_METADATA")
+        if db.execute("SELECT count(*) FROM blobs").fetchone()[0] > fmt.MAX_BLOBS:
+            raise BackupError("BACKUP_LIMIT")
+        if db.execute(f"SELECT sha256 FROM blobs EXCEPT SELECT * FROM ({_REFERENCES}) LIMIT 1").fetchone():
+            raise BackupError("INCOMPLETE_LIBRARY")
+        rows = dict(db.execute("SELECT sha256,size_bytes FROM blobs ORDER BY sha256"))
+        if any(length > fmt.MAX_BLOB for length in rows.values()) or size + sum(rows.values()) > fmt.MAX_ARCHIVE:
+            raise BackupError("BACKUP_LIMIT")
+        return rows
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_TOOBIG:
+            raise BackupError("BACKUP_LIMIT") from None
+        raise
+
+
 def _build(live: Database, out: BinaryIO, db_file: Path, cancelled: Callable[[], bool]) -> BackupSummary:
     # Read the compacted file itself, not the transient DB, when enumerating
     # payloads. Foreign-key owners are authoritative even if blob_refs lags.
     with (closing(sqlite3.connect(db_file.as_uri() + "?mode=ro&immutable=1", uri=True)) as portable,
           _directory(live.layout.blobs_dir) as tree):
-        if (portable.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or
-                portable.execute("PRAGMA foreign_key_check").fetchone() is not None):
-            raise BackupError("INCOMPLETE_LIBRARY")
-        rows = "SELECT sha256,size_bytes FROM blobs ORDER BY sha256"
-        total = BackupSummary(*portable.execute("SELECT count(*),coalesce(sum(size_bytes),0) FROM blobs").fetchone())
         size = db_file.stat().st_size
+        rows = _portable_inventory(portable, size, cancelled)
+        total = BackupSummary(len(rows), sum(rows.values()))
         with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED) as archive:
             with db_file.open("rb") as src, archive.open("state.sqlite3", "w", force_zip64=True) as dest:
                 digest = _transfer(src, dest, size, cancelled)
-            for key, length in portable.execute(rows):
+            for key, length in rows.items():
                 try:
                     with _blob(tree, key, length) as source, archive.open(f"blobs/{key[:2]}/{key}", "w", force_zip64=True) as dest:
                         if _transfer(source, dest, length, cancelled) != key:
@@ -257,13 +290,13 @@ def _build(live: Database, out: BinaryIO, db_file: Path, cancelled: Callable[[],
             archive.writestr("manifest.json", manifest)
         out.flush()
         os.fsync(out.fileno())
-        with zipfile.ZipFile(out, "r") as check:
-            if len(check.infolist()) != 2 + total.blob_count or check.read("manifest.json") != manifest:
+        with fmt.read_archive(out.fileno()) as check:
+            if fmt.index(check) != (digest, rows, total) or check.read("manifest.json") != manifest:
                 raise BackupError("INVALID_OUTPUT")
             with check.open("state.sqlite3") as stored:
                 if _transfer(stored, None, size, cancelled) != digest:
                     raise BackupError("INVALID_OUTPUT")
-            for key, length in portable.execute(rows):
+            for key, length in rows.items():
                 with check.open(f"blobs/{key[:2]}/{key}") as stored:
                     if _transfer(stored, None, length, cancelled) != key:
                         raise BackupError("INVALID_OUTPUT")

@@ -17,6 +17,7 @@ from test_v2_portable_backup import assert_code, put
 
 from syllva.library.paths import layout
 from syllva.state.v2 import portable_backup as backup
+from syllva.state.v2 import portable_format as fmt
 from syllva.state.v2 import portable_restore as restore
 from syllva.state.v2 import portable_restore_tree as publication
 from syllva.state.v2.database import open_database
@@ -126,7 +127,7 @@ def test_incomplete_or_unsupported_backup_refuses_without_partial(v2_db, archive
             copy.write_bytes(pkg.read("state.sqlite3"))
     elif case == "limit":
         copy = source
-        monkeypatch.setattr(restore, "_MAX_ARCHIVE", source.stat().st_size - 1)
+        monkeypatch.setattr(fmt, "MAX_ARCHIVE", source.stat().st_size - 1)
         code = "BACKUP_LIMIT"
     else:
         values = {"db-digest": {"database_sha256": "0" * 64}, "unknown-version": {"version": 2}, "count": {"blob_count": False},
@@ -230,3 +231,47 @@ def test_unsupported_platform_refuses_before_access(tmp_path, monkeypatch):
     monkeypatch.setattr(restore.sys, "platform", "unsupported")
     assert_code("UNSUPPORTED_FILESYSTEM", lambda: restore.restore_backup(layout(tmp_path),
                 tmp_path / "not-read", tmp_path / "not-created"))
+
+
+@supported
+@pytest.mark.parametrize("limit", ["MAX_BLOBS", "MAX_BLOB", "MAX_DB", "MAX_ARCHIVE", "MAX_MANIFEST", "MAX_INDEX", "MAX_SQLITE_VALUE"])
+def test_same_v1_limits_gate_new_exports_and_preserve_older_packages(v2_db, archive, tmp_path, monkeypatch, limit):
+    source, _, content = archive
+    if limit == "MAX_SQLITE_VALUE":
+        # Real academic row with two ordinary text fields; each individually
+        # fits the small test budget, their combined portable representation does not.
+        v2_db.connection.execute("INSERT INTO courses(course_key,name,semester,created_at) VALUES(?,?, 'term','t')",
+                                 ("a" * 12_000, "b" * 12_000))
+        source = tmp_path / "older-backup"
+        backup.export_backup(v2_db, source)
+    existing = source.read_bytes()
+    with zipfile.ZipFile(source) as zip_file:
+        size = zip_file.getinfo("state.sqlite3").file_size
+        manifest = zip_file.getinfo("manifest.json").file_size
+        data_bytes = sum(member.file_size for member in zip_file.infolist())
+    # In the outer-size case every member plus the manifest *fits*, but the
+    # actual completed ZIP (headers and index included) is one byte too large.
+    assert data_bytes < len(existing) - 1
+    bound = {"MAX_BLOBS": 0, "MAX_BLOB": len(content) - 1, "MAX_DB": size - 1, "MAX_ARCHIVE": len(existing)-1,
+             "MAX_MANIFEST": manifest - 1, "MAX_INDEX": 96, "MAX_SQLITE_VALUE": 20_000}[limit]
+    monkeypatch.setattr(fmt, limit, bound)
+    new, target = tmp_path / "should-not-publish", tmp_path / "should-not-restore"
+    assert_code("BACKUP_LIMIT", lambda: backup.export_backup(v2_db, new))
+    assert_code("BACKUP_LIMIT", lambda: restore.restore_backup(v2_db.layout, source, target))
+    assert not new.exists() and not target.exists()
+    assert source.read_bytes() == existing and v2_db.lock.held
+    assert not list(tmp_path.glob(".syllva-restore-*")) and not list(tmp_path.glob(".syllva-backup-*"))
+
+
+@supported
+def test_exact_shared_physical_limits_allow_roundtrip(v2_db, archive, tmp_path, monkeypatch):
+    source, _, content = archive
+    with zipfile.ZipFile(source) as zip_file:
+        size = zip_file.getinfo("state.sqlite3").file_size
+        manifest = zip_file.getinfo("manifest.json").file_size
+    for name, value in {"MAX_BLOBS": 1, "MAX_BLOB": len(content), "MAX_DB": size,
+                        "MAX_ARCHIVE": source.stat().st_size, "MAX_MANIFEST": manifest}.items():
+        monkeypatch.setattr(fmt, name, value)
+    new = tmp_path / "same-envelope"
+    assert backup.export_backup(v2_db, new) == restore.restore_backup(v2_db.layout, new, tmp_path / "restored")
+    assert new.stat().st_size == source.stat().st_size
