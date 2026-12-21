@@ -186,6 +186,7 @@ R1c 삭제 PR(정오표 E19)에서 대응 코드와 함께 지웠다. `폐기`�
 - `tests/unit/test_v2_cli.py`
 - `tests/unit/test_v2_core_selfcheck.py`
 - `tests/unit/test_v2_macos_fixed_candidate.py`
+- `tests/unit/test_v2_macos_library_acceptance_fixture.py`
 
 ## R3-5에서 처리한 기존 행
 
