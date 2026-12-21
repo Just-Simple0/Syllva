@@ -38,6 +38,31 @@ def test_ordinary_snapshot_has_evidence_but_no_runtime_artifacts(fixture_case):
     assert tool._snapshot(fixture_case, "ordinary", None) == recorded
 
 
+def test_quiescent_ordinary_snapshot_detects_only_runtime_changes(fixture_case):
+    root = fixture_case / "ordinary"
+    log = root / "logs" / "fixture.log"
+    temp = root / "tmp" / "readable-fixture"
+    for path in (log, temp):
+        path.parent.mkdir()
+        path.write_bytes(b"synthetic original")
+    (root / "state.sqlite3").write_bytes(b"unchanged database")
+    baseline = tool._snapshot(fixture_case, "ordinary", None)
+    before = tool._snapshot(fixture_case, "ordinary-quiescent", None)
+    assert before["role"] == "ordinary-quiescent"
+    assert tool._snapshot(fixture_case, "ordinary-quiescent", None) == before
+
+    log.write_bytes(b"changed fixture log")
+    temp.write_bytes(b"changed fixture temporary data")
+    assert tool._snapshot(fixture_case, "ordinary", None) == baseline
+    after = tool._snapshot(fixture_case, "ordinary-quiescent", None)
+    initial_rows = {entry["name"]: entry for entry in before["entries"]}
+    current_rows = {entry["name"]: entry for entry in after["entries"]}
+    assert initial_rows.keys() == current_rows.keys()
+    assert {name for name in current_rows if current_rows[name] != initial_rows[name]} == {
+        "ordinary/logs/fixture.log", "ordinary/tmp/readable-fixture",
+    }
+
+
 def test_snapshot_refuses_an_unrecognized_root_role_traversal_or_link(fixture_case):
     outside = fixture_case.parent / "another-fixture"
     outside.mkdir(mode=0o700)

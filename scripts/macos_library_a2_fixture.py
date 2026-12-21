@@ -23,6 +23,7 @@ PREFIX = "syllva-native-a2-"
 MARKER = ".syllva-native-a2"
 MARKER_BYTES = b"synthetic native library A2 fixture v1\n"
 ARCHIVE = "a2-synthetic.syllvabackup"
+SNAPSHOT_ROLES = ("ordinary", "ordinary-quiescent", "reference", "archive", "restored")
 RESTORED = re.compile(r"Syllva-복원-[0-9a-f]{16}\Z")
 SEED_TEST = REPO / "tests/contract/v2/test_v2_recovered_view.py"
 SEED_NODE = "test_view_round_trip_is_detached_read_only_and_never_opens_default"
@@ -113,7 +114,7 @@ def _record(name: str, fd: int, *, tree: bool, skip_runtime: bool = False) -> It
         yield row
         for child in sorted(os.listdir(fd)):
             if skip_runtime and child in {"logs", "tmp"}:
-                # The ordinary Core legitimately writes these around shutdown/reopen.
+                # Only the seed/ordinary baseline omits normal runtime changes.
                 continue
             expected = os.stat(child, dir_fd=fd, follow_symlinks=False)
             is_dir = stat.S_ISDIR(expected.st_mode)
@@ -145,7 +146,7 @@ def _restored(root: int, name: str) -> Iterator[int]:
 
 
 def _snapshot(case: Path, role: str, name: str | None) -> dict[str, Any]:
-    if role not in {"ordinary", "reference", "archive", "restored"}:
+    if role not in SNAPSHOT_ROLES:
         raise FixtureError("Expected a named synthetic snapshot role.")
     if (role == "restored") != (name is not None):
         raise FixtureError("Use the generated folder name only with the restored role.")
@@ -157,8 +158,9 @@ def _snapshot(case: Path, role: str, name: str | None) -> dict[str, Any]:
             with _restored(root, name) as opened:
                 rows = list(_record("restored", opened, tree=True))
         else:
-            with _open(role, DIR_FLAGS, root) as opened:
-                rows = list(_record(role, opened, tree=True, skip_runtime=role == "ordinary"))
+            directory = "ordinary" if role == "ordinary-quiescent" else role
+            with _open(directory, DIR_FLAGS, root) as opened:
+                rows = list(_record(directory, opened, tree=True, skip_runtime=role == "ordinary"))
     return {"role": role, "entries": rows}
 
 
@@ -181,7 +183,7 @@ def main() -> None:
     mode.add_parser("seed")
     snap = mode.add_parser("snapshot")
     snap.add_argument("case", type=Path)
-    snap.add_argument("role", choices=("ordinary", "reference", "archive", "restored"))
+    snap.add_argument("role", choices=SNAPSHOT_ROLES)
     snap.add_argument("restored_folder", nargs="?")
     hold = mode.add_parser("hold-lock")
     hold.add_argument("case", type=Path)
