@@ -8,6 +8,16 @@ mod archive_menu;
 mod backup_menu;
 #[cfg(target_os = "macos")]
 mod native_backup;
+#[cfg(target_os = "macos")]
+mod recovered_menu;
+#[cfg(target_os = "macos")]
+mod recovered_native;
+#[cfg(target_os = "macos")]
+mod recovered_ownership;
+#[cfg(target_os = "macos")]
+mod recovered_pdf;
+#[cfg(target_os = "macos")]
+mod recovered_screen;
 mod core;
 mod gate;
 #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
@@ -91,7 +101,10 @@ fn main() {
             let menu = Menu::default(handle)?;
             let save = MenuItem::with_id(handle, archive_menu::ID, "보관 PDF 저장", true, None::<&str>)?;
             #[cfg(target_os = "macos")]
-            backup_menu::install(handle, &menu, &save)?;
+            {
+                backup_menu::install(handle, &menu, &save)?;
+                recovered_menu::install(handle, &menu)?;
+            }
             #[cfg(not(target_os = "macos"))]
             menu.append(&Submenu::with_items(handle, "자료", true, &[&save])?)?;
             if fixed_model {
@@ -106,7 +119,8 @@ fn main() {
         })
         .on_menu_event(move |app, event| {
             #[cfg(target_os = "macos")]
-            if backup_menu::handle(app, event.id()) {
+            if recovered_menu::handle(app, event.id(), &jar) || !recovered_menu::normal_allowed(app)
+                || backup_menu::handle(app, event.id()) {
                 return;
             }
             if event.id() == archive_menu::ID {
@@ -131,21 +145,34 @@ fn main() {
             // the window identity comes from Tauri (the webview that made the request), never from page content
             let label = ctx.webview_label().to_string();
             let app = ctx.app_handle().clone();
+            #[cfg(target_os = "macos")]
+            if label != "main" || !recovered_menu::normal_allowed(&app) {
+                responder.respond(recovered_screen::denied());
+                return;
+            }
             let (secret, jar, core) = (Arc::clone(&relay_secret), Arc::clone(&relay_jar), Arc::clone(&relay_core));
             std::thread::spawn(move || {
                 let relayed = relay::handle(port, secret.bytes(), &label, &jar, request);
                 responder.respond(relayed.response);
                 if relayed.session_lost {
+                    #[cfg(target_os = "macos")]
+                    if !recovered_menu::normal_allowed(&app) { return; }
                     recover_session(&app, &core, &label);
                 }
             });
         })
         .on_window_event(move |window, event| {
             #[cfg(target_os = "macos")]
+            recovered_menu::window_event(window, event);
+            #[cfg(target_os = "macos")]
             if matches!(event, WindowEvent::Focused(true)) && window.label() == "main" {
                 backup_menu::show_previous(window.app_handle());
             }
             if let WindowEvent::Destroyed = event {
+                #[cfg(target_os = "macos")]
+                if window.label() != "main" || !recovered_menu::normal_allowed(window.app_handle()) {
+                    return;
+                }
                 let label = window.label().to_string();
                 window_jar.lock().expect("jar lock").forget(&label); // the session id dies with the window
                 let core = Arc::clone(&window_core);
@@ -155,7 +182,17 @@ fn main() {
                 });
             }
         })
-        .invoke_handler(tauri::generate_handler![gate::confirm_gate])
+        .invoke_handler(tauri::generate_handler![gate::confirm_gate]);
+    #[cfg(target_os = "macos")]
+    let app = app.register_asynchronous_uri_scheme_protocol(recovered_screen::SCHEME, move |ctx, request, responder| {
+        let label = ctx.webview_label().to_owned();
+        let Some(screen) = recovered_menu::screen(ctx.app_handle()).filter(|s| s.accepts(&label, &request)) else {
+            responder.respond(recovered_screen::denied());
+            return;
+        };
+        tauri::async_runtime::spawn_blocking(move || responder.respond(screen.respond(&label, &request)));
+    });
+    let app = app
         .setup(move |app| {
             let url = WebviewUrl::CustomProtocol(bootstrap_url(&bootstrap).parse()?);
             #[cfg(all(feature = "fixed-macos-gui-smoke", target_os = "macos"))]
@@ -176,7 +213,13 @@ fn main() {
         .build(context)
         .expect("failed to build the Syllva shell");
     app.run(move |_app, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::ExitRequested { code, api, .. } = &event {
+            if recovered_menu::defer_exit(_app, *code) { api.prevent_exit(); }
+        }
         if let RunEvent::Exit = event {
+            #[cfg(target_os = "macos")]
+            recovered_menu::close_screen(_app);
             #[cfg(target_os = "macos")]
             if backup_menu::active(_app) {
                 core.shutdown_during_portable_job();

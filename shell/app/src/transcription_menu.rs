@@ -21,6 +21,11 @@ pub const CHOOSE: &str = "choose-transcription-model";
 pub const CLEAR: &str = "clear-transcription-model";
 static PICKING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "macos")]
+pub(crate) fn active() -> bool {
+    PICKING.load(Ordering::Acquire)
+}
+
 struct Release;
 impl Drop for Release {
     fn drop(&mut self) {

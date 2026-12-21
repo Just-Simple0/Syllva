@@ -131,9 +131,9 @@ class Database:
 def open_database(layout: DataLayout) -> Database:
     """Lock, open, check, back up (if migrating an existing DB) and migrate."""
 
-    layout.ensure()
-    lock = DatabaseLock(layout.lock_path).acquire()  # raises DatabaseLocked
+    lock = DatabaseLock(layout.lock_path).acquire()  # creates a missing private root, raises on contention
     try:
+        layout.ensure()  # only the owner may initialize or chmod existing directories
         existed = layout.db_path.exists() and layout.db_path.stat().st_size > 0
         conn = sqlite3.connect(layout.db_path, isolation_level=None, check_same_thread=False, timeout=30.0)
         try:

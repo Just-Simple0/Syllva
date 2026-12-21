@@ -16,6 +16,11 @@ use crate::archive_http::Exchange;
 pub const ID: &str = "save-archived-pdf";
 static SAVING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_os = "macos")]
+pub(crate) fn active() -> bool {
+    SAVING.load(Ordering::Acquire)
+}
+
 struct Release;
 impl Drop for Release {
     fn drop(&mut self) {

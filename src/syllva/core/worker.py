@@ -20,6 +20,9 @@ class IntakeWorker:
         self._idle = idle_s
         self._wake = threading.Event()
         self._stop = threading.Event()
+        self._work = threading.Lock()
+        self._parked = False
+        self._initial_done = False
         self._thread = threading.Thread(target=self._run, name="intake-worker", daemon=True)
 
     def start(self) -> None:
@@ -37,19 +40,38 @@ class IntakeWorker:
     def alive(self) -> bool:
         return self._thread.is_alive()
 
-    def _run(self) -> None:
+    def park_if_idle(self) -> bool:
+        """Expected Core handoff only; never interrupt an active intake."""
+        if not self._work.acquire(blocking=False):
+            return False
+        try:
+            if not self._initial_done or self._wake.is_set():
+                return False
+            self._parked = True
+            return True
+        finally:
+            self._work.release()
+
+    def _recover(self) -> None:
         try:
             recovered = self._intake.recover()
             if recovered:
                 log_event("INTAKE_RECOVERED", count=recovered)
         except Exception as exc:  # noqa: BLE001 - keep the worker alive; the cause is logged by class
             log_event("INTAKE_WORKER_ERROR", error=type(exc).__name__)
+    def _run(self) -> None:
+        with self._work:
+            if not self._parked:
+                self._recover()
         while not self._stop.is_set():
-            try:
-                done = self._intake.run_pending()
-                if done:
-                    log_event("INTAKE_PROCESSED", count=len(done))
-            except Exception as exc:  # noqa: BLE001
-                log_event("INTAKE_WORKER_ERROR", error=type(exc).__name__)
-            if self._wake.wait(self._idle):
-                self._wake.clear()  # cleared before the next pass, so a kick during the pass is not lost
+            with self._work:
+                if not self._parked and not self._stop.is_set():
+                    self._wake.clear()  # a kick during the pass survives for the next pass
+                    try:
+                        done = self._intake.run_pending()
+                        if done:
+                            log_event("INTAKE_PROCESSED", count=len(done))
+                    except Exception as exc:  # noqa: BLE001
+                        log_event("INTAKE_WORKER_ERROR", error=type(exc).__name__)
+                    self._initial_done = True
+            self._wake.wait(self._idle)

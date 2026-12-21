@@ -11,6 +11,19 @@ use base64::Engine;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_os = "macos")]
+use tauri::Manager;
+
+#[cfg(target_os = "macos")]
+static OPEN: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn active() -> bool {
+    OPEN.load(Ordering::SeqCst) != 0
+}
+
 use syllva_shell_proto::{mac, secret::ShellSecret};
 
 use crate::core::Core;
@@ -90,6 +103,22 @@ pub async fn confirm_gate(
     secret: tauri::State<'_, Arc<ShellSecret>>,
     nonce_id: String,
 ) -> Result<GateResult, String> {
+    if webview.label() != "main" {
+        return Ok(GateResult { status: "REJECTED".into(), reason: Some("BAD_WINDOW_LABEL".into()) });
+    }
+    #[cfg(target_os = "macos")]
+    let _active = {
+        struct Active;
+        impl Drop for Active {
+            fn drop(&mut self) { OPEN.fetch_sub(1, Ordering::SeqCst); }
+        }
+        OPEN.fetch_add(1, Ordering::SeqCst);
+        let guard = Active;
+        if !crate::recovered_menu::normal_allowed(webview.app_handle()) {
+            return Ok(GateResult { status: "REJECTED".into(), reason: Some("VIEW_TRANSITION".into()) });
+        }
+        guard
+    };
     if !valid_nonce(&nonce_id) {
         return Ok(GateResult { status: "REJECTED".into(), reason: Some("BAD_NONCE".into()) });
     }

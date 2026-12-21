@@ -156,6 +156,13 @@ class TranscriptionModels:
                 self._fixed_check_running = False
                 return
 
+    def blocks_handoff(self) -> bool:
+        # Setup starts a fixed-check before retiring; don't invert its lock order.
+        if self.setup is not None and self.setup.running:
+            return True
+        with self._lock:
+            return self._fixed_check_running
+
     def snapshot(self) -> tuple[Engine | None, str]:
         with self._lock:
             return self._engine, self._state

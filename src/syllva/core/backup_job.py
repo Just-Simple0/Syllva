@@ -144,6 +144,11 @@ class NativeBackup:
         with self._lock:
             self._state, self._code = state, code
 
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._state == "RUNNING"
+
     def close(self) -> None:
         with self._lock:
             self._stop = True

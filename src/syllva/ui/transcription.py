@@ -73,6 +73,12 @@ class TranscriptionApi:
         self._lock = threading.Lock()
         self._job: _Job | None = None
 
+    def blocks_handoff(self) -> bool:
+        with self._lock:
+            self._prune()
+            # A pending draft or its intake import is user work even when STT is idle.
+            return self._job is not None and self._job.state in {"UPLOADING", "RUNNING", "READY", "IMPORTING"}
+
     def _prune(self) -> None:
         job = self._job
         if job and job.state in ("READY", "FAILED") and (not self._alive(job.owner) or time.monotonic() >= job.expires):

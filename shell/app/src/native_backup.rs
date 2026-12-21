@@ -143,9 +143,12 @@ fn known_sync_path(path: &Path) -> bool {
     })
 }
 
-fn local_folder(path: &Path) -> Result<fs::File, Outcome> {
+pub(crate) fn local_folder(path: &Path) -> Result<fs::File, Outcome> {
+    if known_sync_path(path) {
+        return Err(Outcome::Invalid);
+    }
     let canonical = path.canonicalize().map_err(|_| Outcome::Invalid)?;
-    if known_sync_path(path) || known_sync_path(&canonical) {
+    if known_sync_path(&canonical) {
         return Err(Outcome::Invalid);
     }
     let dir = fs::OpenOptions::new()
