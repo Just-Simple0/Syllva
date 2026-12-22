@@ -811,7 +811,7 @@ function bindAudio() {
   const keep = get("import"), discard = get("discard");
   const path = "/api/transcription";
   let job = null, max = 0, seconds = 0, busy = false, timer = null, modelRead = 0;
-  let modelTimer = null, fixedModel = false;
+  let modelTimer = null, fixedModel = false, writesBlocked = false;
   const modelRetry = get("model-retry"), modelStatus = get("model-status");
   const modelText = {
     FIXED_MODEL_CHECKING: "한국어 음성 모델 파일을 확인하는 중입니다.",
@@ -883,7 +883,7 @@ function bindAudio() {
     confirmation.hidden = confirmingVersion === null;
     const expanded = String(!confirmation.hidden);
     if (remove.getAttribute("aria-expanded") !== expanded) remove.setAttribute("aria-expanded", expanded);
-    for (const button of buttons) button.disabled = mutatingSetup || !state.csrf;
+    for (const button of buttons) button.disabled = mutatingSetup || !state.csrf || writesBlocked;
     if (!state.csrf && (eligible || active)) updateModelText(setupFeedback, "설정하려면 앱을 다시 열어 주세요.");
     // Keep streaming bytes out of live regions. Received bytes are not
     // evidence of verified readiness.
@@ -924,7 +924,7 @@ function bindAudio() {
     }
   }
   async function setupAction(action) {
-    if (mutatingSetup || !lastSetup) return;
+    if (writesBlocked || mutatingSetup || !lastSetup) return;
     const version = lastSetup.version;
     const destructive = action === "remove" || action === "cleanup";
     if (destructive && (confirmingVersion !== version || confirmation.hidden)) return;
@@ -993,7 +993,7 @@ function bindAudio() {
       const config = await api("GET", path);
       if (reportFailure && !config.ok) throw new Error("model status unavailable");
       if (isCurrent() && config.ok) {
-        form.hidden = !config.data.enabled;
+        form.hidden = writesBlocked || !config.data.enabled;
         max = config.data.max_bytes;
         seconds = config.data.max_seconds;
         updateModelText(modelStatus, config.data.model_setup?.state === "UNAVAILABLE" ?
@@ -1053,9 +1053,23 @@ function bindAudio() {
     if (code === "MODEL_ASSET_INVALID" || code === "MODEL_PREPROCESSOR_INVALID" || code === "MODEL_MULTILINGUAL_REQUIRED") {
       return "모델 파일이 호환되지 않습니다. 한국어에는 다국어 CTranslate2 Whisper 모델이 필요합니다.";
     }
-    return code;
+    const messages = {
+      AUDIO_FORMAT_UNSUPPORTED: "MP3, AAC M4A 또는 WAV 파일을 선택하세요.",
+      AUDIO_UNREADABLE: "녹음 파일을 읽지 못했습니다. 재생되는 파일인지 확인하세요.",
+      M4A_FORMAT_UNSUPPORTED: "AAC 오디오가 담긴 M4A 파일을 선택하세요.",
+      WAV_FORMAT_UNSUPPORTED: "16 kHz, 16비트, 모노 PCM WAV 파일을 선택하세요.",
+      WAV_TRUNCATED: "WAV 파일이 중간에 끊겼습니다. 원본 파일을 확인하세요.",
+      NO_SPEECH: "인식한 음성이 없습니다. 말소리가 들리는 녹음인지 확인하세요.",
+      STT_LANGUAGE_UNSUPPORTED: "목록에서 지원하는 언어를 선택하세요.",
+      STT_TIMESTAMPS_INVALID: "전사 시간 정보를 검증할 수 없어 초안을 만들지 않았습니다.",
+      TRANSCRIPT_TOO_LARGE: "전사문이 너무 깁니다. 짧게 나눈 파일로 다시 시도하세요.",
+    };
+    return Object.hasOwn(messages, code) ? messages[code] : "음성 모델과 녹음 파일을 확인한 뒤 다시 시도하세요.";
   }
-  const setStatus = (message) => { status.textContent = message; };
+  const setStatus = (message, retainAction = false) => {
+    if (updateModelText(status, message) && !retainAction) get("review")?.remove();
+  };
+  const retryStatus = "현재 전사 상태를 읽지 못했습니다. 작업을 다시 시작하지 않고 상태만 다시 확인합니다.";
   const clearPreview = () => {
     panel.hidden = true;
     preview.textContent = "";
@@ -1070,37 +1084,59 @@ function bindAudio() {
     run.disabled = false;
     clearPreview();
   }
+  // A new model snapshot proves readiness, not that a rejected write is now
+  // authorized. Keep those controls unavailable for the rest of this window.
+  function accessDenied(code, readablePreview = false) {
+    writesBlocked = true;
+    if (!readablePreview || code !== 403) clearJob();
+    form.hidden = true;
+    run.disabled = keep.disabled = discard.disabled = true;
+    for (const button of buttons) button.disabled = true;
+    setStatus(!panel.hidden
+      ? "이 창에서는 전사문을 가져오거나 버릴 수 없습니다. 미리보기를 확인한 뒤 앱을 다시 열어 주세요. 저장하지 않은 초안은 남지 않을 수 있습니다."
+      : "이 창에서는 전사 작업을 변경할 수 없습니다. 앱을 다시 열어 주세요.");
+  }
+  const absentAfterDiscard = "이 창에는 남아 있는 초안이 없습니다. 버리기 요청의 완료 여부는 확인할 수 없습니다.";
   async function poll(fallback) {
     const expected = job;
     if (!expected) return;
     try {
       const result = await api("GET", path + "/" + encodeURIComponent(expected));
       if (expected !== job) return;
-      if (result.status === 404 || result.status === 401) {
+      if (result.status === 401 || result.status === 403) {
+        accessDenied(result.status);
+      } else if (result.status === 404) {
         clearJob();
-        setStatus(fallback || "초안을 찾지 못했습니다. 앱에 다시 연결한 뒤 시도하세요.");
-        if (fallback && result.status === 404) await refresh();
+        setStatus(fallback || "이 창에 남아 있는 초안이 없습니다. 다시 전사하려면 파일을 선택하세요.");
+        if (fallback) await refresh().catch(() => {});
       } else if (!result.ok) {
-        setStatus(fallback || "임시 연결 오류입니다. 작업 상태를 다시 확인합니다.");
+        setStatus(retryStatus);
         schedule(fallback);
       } else if (result.data.state === "READY") {
         preview.textContent = result.data.preview;
         note.textContent = result.data.truncated
           ? "앞부분만 표시합니다. 가져오면 전체 전사문이 확인 목록에 추가됩니다."
-          : "가져오면 전사문이 확인 목록에 추가됩니다. 과목과 차시는 거기서 선택하세요.";
+          : "가져오면 전사문이 확인 목록에 추가됩니다. 과목과 수업 날짜는 가져온 뒤 직접 확인하세요.";
         panel.hidden = false;
         discard.hidden = false;
         setStatus("전사 초안이 준비됐습니다. 아직 저장되지 않았습니다.");
       } else if (result.data.state === "FAILED") {
         discard.hidden = false;
-        setStatus("전사할 수 없습니다: " + audioError(result.data.error));
+        setStatus("전사에 실패했습니다. " + audioError(result.data.error) + " 다시 시작하려면 먼저 초안을 버리세요.");
       } else {
-        setStatus(fallback || "로컬에서 전사 중입니다…");
+        // Only acknowledge the state the Core actually returned. A running job
+        // has no measured percentage, duration estimate or saved transcript.
+        const messages = {
+          UPLOADING: "녹음 파일을 이 기기에서 불러오는 중입니다.",
+          RUNNING: "이 기기에서 전사 중입니다. 앱 안에서 다른 화면을 보셔도 됩니다.",
+          IMPORTING: "전사문을 가져오는 중입니다. 결과를 확인할 때까지 다시 요청하지 마세요.",
+        };
+        setStatus(Object.hasOwn(messages, result.data.state) ? messages[result.data.state] : retryStatus);
         schedule(fallback);
       }
     } catch {
       if (expected === job) {
-        setStatus(fallback || "연결이 끊겼습니다. 작업 상태를 다시 확인합니다.");
+        setStatus(retryStatus);
         schedule(fallback);
       }
     }
@@ -1109,12 +1145,17 @@ function bindAudio() {
     // Never repeat a mutation after an uncertain reply. Read the current owned job instead.
     run.disabled = true;
     clearPreview();
+    if (fallback && status.textContent !== retryStatus) setStatus("요청 상태를 확인하는 중입니다. 같은 요청은 다시 보내지 않습니다.");
     try {
       const config = await readModel();
-      if (config.status === 401 || config.status === 404) {
+      if (config.status === 401 || config.status === 403) {
+        accessDenied(config.status);
+        return;
+      }
+      if (config.status === 404) {
         clearJob();
         form.hidden = true;
-        setStatus(fallback || "로컬 전사를 사용할 수 없습니다. 호환 모델과 선택 전사 구성 요소가 필요합니다.");
+        setStatus("이 앱에서는 로컬 전사를 사용할 수 없습니다.");
         return;
       }
       if (!config.ok) throw new Error("temporary connection failure");
@@ -1123,18 +1164,18 @@ function bindAudio() {
         await poll(fallback);
       } else {
         clearJob();
-        setStatus(fallback || "파일은 이 컴퓨터에서만 처리합니다.");
-        if (fallback) await refresh();
+        setStatus(fallback || "진행 중인 전사 작업이 없습니다.");
+        if (fallback) await refresh().catch(() => {});
       }
     } catch {
-      setStatus(fallback || "임시 연결 오류입니다. 전사 작업 상태를 다시 확인합니다.");
+      setStatus(retryStatus);
       timer = setTimeout(() => reconcile(fallback), 1500);
     }
   }
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const file = input.files && input.files[0];
-    if (!file || form.hidden || job || busy) return;
+    if (!file || form.hidden || run.disabled || job || busy) return;
     if (!/\.(?:wav|m4a|mp3)$/i.test(file.name)) {
       setStatus("MP3, AAC M4A 또는 WAV 파일을 선택하세요.");
       return;
@@ -1178,8 +1219,11 @@ function bindAudio() {
       const result = await api("POST", url, body,
         { "X-Syllva-Filename": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" });
       if (!result.ok) {
-        if (result.status >= 500 || result.data.error === "STT_BUSY") {
-          await reconcile("전사를 시작하지 못했습니다: " + result.data.error);
+        if (result.status === 401 || result.status === 403) {
+          accessDenied(result.status);
+        } else if (result.status >= 500 || result.data.error === "STT_BUSY") {
+          await reconcile(result.data.error === "STT_BUSY" ? "다른 전사 작업이 사용 중입니다. 기존 작업을 먼저 확인하세요."
+            : "이 창에 진행 중인 전사 작업이 없습니다. 모델 준비 상태와 파일을 확인한 뒤 다시 시도하세요.");
         } else {
           setStatus("전사를 시작할 수 없습니다: " + audioError(result.data.error));
           run.disabled = false;
@@ -1190,7 +1234,7 @@ function bindAudio() {
       input.value = "";
       await poll();
     } catch {
-      await reconcile("전사 시작 응답을 받지 못했습니다.");
+      await reconcile("전사 시작 응답을 확인하지 못했습니다. 진행 중인 작업이 없으면 파일을 다시 선택하세요.");
     } finally {
       busy = false;
     }
@@ -1211,47 +1255,77 @@ function bindAudio() {
     }
     const jump = el("button", "가져온 전사문 확인", { type: "button" });
     jump.id = "audio-review";
+    let checking = false;
     jump.addEventListener("click", async () => {
-      jump.disabled = true;
-      // Recheck without rerendering the queue: other forms may contain unsaved input.
+      if (checking) return;
+      const origin = document.activeElement;
+      checking = true;
+      // Keep the action focusable during a slow read, without repeating the GET.
+      jump.setAttribute("aria-disabled", "true");
       const review = await api("GET", "/api/intake/candidates").catch(() => null);
       if (!jump.isConnected) return;
-      if (!course.isConnected || !review?.ok || !transcriptRow(review.data?.candidates, id)) {
-        setStatus(unavailable);
+      checking = false;
+      jump.removeAttribute("aria-disabled");
+      if (!review?.ok && course.isConnected && (!review || review.status >= 500 || review.status === 429)) {
+        setStatus("전사문은 가져왔습니다. 확인 목록을 읽지 못했으니 가져온 전사문 확인을 다시 눌러 주세요.", true);
         return;
       }
-      jump.disabled = false;
-      course.focus();
+      if (!course.isConnected || !review?.ok || !transcriptRow(review.data?.candidates, id)) {
+        const focusedHere = document.activeElement === jump;
+        setStatus(unavailable);
+        if (focusedHere) status.focus();
+        return;
+      }
+      // Replace any earlier retry instruction without removing the action.
+      setStatus(message, true);
+      // Do not pull focus back if the student navigated away during the read.
+      if (document.activeElement === origin) course.focus();
     });
-    status.append(" ", jump);
+    get("next-action").append(jump);
   }
   async function finish(commit) {
-    if (!job || busy) return;
+    if (!job || busy || writesBlocked) return;
+    const action = commit ? keep : discard;
+    let restoreFocus = document.activeElement === action;
+    const focusMoved = () => { restoreFocus = false; };
     busy = true;
     keep.disabled = true;
     discard.disabled = true;
+    // Disabling a focused button may drop focus to the document. A later
+    // deliberate focus move takes precedence even if its target disappears.
+    if (restoreFocus) document.addEventListener("focusin", focusMoved, { once: true });
+    setStatus(commit ? "전사문을 가져오는 중입니다." : "초안을 버리는 중입니다.");
     try {
       const result = await api(commit ? "POST" : "DELETE", path + "/" + encodeURIComponent(job) + (commit ? "/import" : ""));
-      if (!result.ok && (result.status >= 500 || result.status === 409)) {
-        await reconcile(commit ? "가져오기 결과가 확실하지 않습니다. 확인 목록을 먼저 확인하세요."
-          : "초안을 버렸는지 다시 확인합니다.");
+      if (result.status === 401 || result.status === 403) {
+        accessDenied(result.status, true);
         return;
       }
-      if (result.ok || result.status === 404 || result.status === 401) clearJob();
+      if (!result.ok && (result.status >= 500 || result.status === 409)) {
+        await reconcile(commit ? "가져오기 결과가 확실하지 않습니다. 확인 목록을 먼저 확인하세요."
+          : absentAfterDiscard);
+        return;
+      }
+      if (result.ok || result.status === 404) clearJob();
       if (commit && result.ok) {
         await showImport(result.data);
         return;
       }
       setStatus(result.ok ? "초안을 버렸습니다."
-        : "완료하지 못했습니다: " + result.data.error);
+        : result.status === 404 ? "이 창에 남아 있는 초안이 없습니다. 확인 목록을 살펴보세요."
+        : "요청을 완료하지 못했습니다. 현재 초안과 확인 목록을 확인하세요.");
       if (commit) await refresh();
     } catch {
       await reconcile(commit ? "가져오기 응답을 받지 못했습니다. 확인 목록을 먼저 확인하세요."
-        : "초안을 버렸는지 다시 확인합니다.");
+        : absentAfterDiscard);
     } finally {
-      keep.disabled = false;
-      discard.disabled = false;
+      document.removeEventListener("focusin", focusMoved);
+      keep.disabled = discard.disabled = writesBlocked;
       busy = false;
+      if (restoreFocus && [action, document.body, document.documentElement].includes(document.activeElement)) {
+        // Retry where the student was; report the result if that button is gone.
+        (action.disabled || action.closest("[hidden]") ? status : action).focus();
+      }
     }
   }
   keep.addEventListener("click", () => finish(true));

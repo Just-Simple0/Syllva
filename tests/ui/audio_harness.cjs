@@ -11,13 +11,15 @@ const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
 const dom = new JSDOM(html, { url: native ? "syllva://localhost/" : "http://syllva.localhost/", runScripts: "outside-only" });
 const w = dom.window;
 const originalTimeout = w.setTimeout.bind(w);
-const modelTimers = new Set();
+const modelTimers = new Set(), jobTimers = new Set();
+let manualPoll = false, loseDiscard = false;
 const originalClear = w.clearTimeout.bind(w);
 w.setTimeout = (fn, delay) => {
   if (delay === 1000) { modelTimers.add(fn); return fn; }
+  if (manualPoll && delay === 1500) { jobTimers.add(fn); return fn; }
   return originalTimeout(fn, delay === 1500 ? 8 : delay);
 };
-w.clearTimeout = (handle) => { if (!modelTimers.delete(handle)) originalClear(handle); };
+w.clearTimeout = (handle) => { if (!modelTimers.delete(handle) && !jobTimers.delete(handle)) originalClear(handle); };
 const nextModelPoll = () => {
   assert.equal(modelTimers.size, 1);
   const fn = [...modelTimers][0];
@@ -29,7 +31,7 @@ const node = (id) => doc.getElementById("audio-" + id);
 const tick = () => new Promise((resolve) => setTimeout(resolve, 15));
 const preview = '[00:00:00] TCP <img src=x onerror="alert(1)">';
 const calls = [];
-const modelReplies = [];
+const modelReplies = [], jobReplies = [];
 const modelChanged = () => w.dispatchEvent(new w.Event("syllva-transcription-model-changed"));
 let owned = false, enabled = false, deletes = 0, imports = 0, importReads = 0;
 const route = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
@@ -48,12 +50,18 @@ w.fetch = async (url, init) => {
   // Native relay reports HTTP 502, even when dispatch or reply delivery is uncertain.
   if (url === startPath) {
     owned = true;
+    if (manualPoll) return route({ job_id: "synthetic" }, 202);
     return route({ error: "CORE_UNREACHABLE" }, 502);
   }
   if (url === "/api/transcription/synthetic" && init.method === "DELETE") {
     deletes += 1;
+    if (manualPoll) {
+      owned = false;
+      return loseDiscard ? route({ error: "CORE_UNREACHABLE" }, 502) : route({ ok: true });
+    }
     throw new Error("not dispatched");
   }
+  if (url === "/api/transcription/synthetic" && jobReplies.length) return jobReplies.shift();
   if (url === "/api/transcription/synthetic" && imports && !importReply) {
     importReads += 1;
     if (importReads === 1) return route({ state: "IMPORTING" });
@@ -73,6 +81,99 @@ w.fetch = async (url, init) => {
   if (url === "/api/intake/candidates") return reviewReply;
   return route({ error: "NOT_FOUND" }, 404);
 };
+// Fresh page for each definitive permission error: reopening the app, not a
+// readiness poll, is the recovery path. These replies do not perform a write.
+async function rejectedWrite(action, code) {
+  const page = new JSDOM(html, { url: "http://syllva.localhost/#synthetic", runScripts: "outside-only" });
+  const win = page.window, get = id => win.document.getElementById("audio-" + id);
+  const calls = [];
+  try {
+    win.fetch = async (url, init) => {
+      if (url === "/api/session") return route({ window_label: "main", csrf: "synthetic" });
+      if (url === "/api/transcription" && init.method === "GET") return route({
+        enabled: true, model_state: "FIXED_MODEL_READY", max_bytes: 200 * 1048576,
+        max_seconds: 7200, job_id: action === "start" ? null : "existing"
+      });
+      if (url === "/api/transcription/existing" && init.method === "GET") {
+        return route({ state: "READY", preview, truncated: false });
+      }
+      if (init.method !== "GET" && url.startsWith("/api/transcription")) {
+        calls.push([init.method, url]);
+        return route({ error: code === 401 ? "NO_SESSION" : "CSRF" }, code);
+      }
+      return route({ error: "NOT_FOUND" }, 404);
+    };
+    win.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
+    await tick();
+    const submit = () => get("form").dispatchEvent(new win.Event("submit", { cancelable: true }));
+    Object.defineProperty(get("file"), "files", { value: [new win.File(["data"], "sample.wav")] });
+    if (action === "start") submit();
+    else {
+      assert.equal(get("preview").textContent, preview);
+      get(action).focus(); get(action).click();
+    }
+    await tick();
+    assert.match(get("status").textContent, /이 창에서는.*앱을 다시 열어/);
+    assert.doesNotMatch(get("status").textContent, /모델과 녹음|버렸습니다|가져왔습니다/);
+    assert.equal(calls.length, 1);
+    // A successful config read must not visibly re-enable an already rejected operation.
+    win.dispatchEvent(new win.Event("syllva-transcription-model-changed"));
+    await tick();
+    assert.equal(get("form").hidden, true);
+    assert.ok(["run", "import", "discard"].every(id => get(id).disabled));
+    if (action !== "start" && code === 403) {
+      assert.equal(get("preview-panel").hidden, false);
+      assert.equal(get("preview").textContent, preview);
+    } else assert.equal(get("preview-panel").hidden, true);
+    submit(); get("import").dispatchEvent(new win.Event("click")); get("discard").dispatchEvent(new win.Event("click"));
+    await tick();
+    assert.equal(calls.length, 1);
+  } finally { page.window.close(); }
+}
+// Chromium drops focus to the document when a focused button is disabled.
+// jsdom may retain it, so model the same fallback while the write is pending.
+async function retryableFinish(action, navigation) {
+  const page = new JSDOM(html, { url: "http://syllva.localhost/#synthetic", runScripts: "outside-only" });
+  const win = page.window, doc = win.document, get = id => doc.getElementById("audio-" + id);
+  let resolveWrite, writes = 0, reads = 0;
+  try {
+    win.fetch = async (url, init) => {
+      if (url === "/api/session") return route({ window_label: "main", csrf: "synthetic" });
+      if (url === "/api/transcription" && init.method === "GET") return route({
+        enabled: true, model_state: "FIXED_MODEL_READY", max_bytes: 200 * 1048576,
+        max_seconds: 7200, job_id: "existing"
+      });
+      if (url === "/api/transcription/existing" && init.method === "GET") {
+        reads++;
+        return route({ state: "READY", preview, truncated: false });
+      }
+      if (init.method === (action === "import" ? "POST" : "DELETE") &&
+          url === "/api/transcription/existing" + (action === "import" ? "/import" : "")) {
+        writes++;
+        return new Promise(resolve => { resolveWrite = resolve; });
+      }
+      return route({ error: "NOT_FOUND" }, 404);
+    };
+    win.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
+    await tick();
+    const button = get(action);
+    button.focus(); button.click();
+    assert.ok(button.disabled);
+    button.blur();
+    if (navigation) {
+      doc.querySelector('#workspace-nav [data-jump="study-heading"]').click();
+      if (navigation === "then-blur") doc.activeElement.blur();
+    }
+    const elsewhere = doc.activeElement;
+    resolveWrite(route({ error: "BUSY" }, 409));
+    await tick();
+    assert.equal(writes, 1);
+    assert.equal(reads, 2); // initial preview + read-only reconciliation
+    assert.equal(button.disabled, false);
+    assert.equal(get("preview-panel").hidden, false);
+    assert.equal(doc.activeElement, navigation ? elsewhere : button);
+  } finally { page.window.close(); }
+}
 const fixedReply = (model_state) => route({ model_state, enabled: model_state === "FIXED_MODEL_READY",
   job_id: null, max_bytes: 200 * 1048576, max_seconds: 7200 });
 modelReplies.push(fixedReply("FIXED_MODEL_CHECKING"));
@@ -291,6 +392,130 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
       await importDraft(candidate, list);
       assert.equal(node("review"), null);
       assert.match(node("status").textContent, /확인 목록/);
+    }
+    // Follow a job through the real entry point. Repeated status responses
+    // must leave the mounted live region alone (even when status reads fail).
+    manualPoll = true;
+    let mutations = 0;
+    const live = node("status");
+    const observer = new w.MutationObserver(records => { mutations += records.length; });
+    observer.observe(live, { subtree: true, childList: true, characterData: true });
+    const advance = async (reply) => {
+      assert.equal(jobTimers.size, 1);
+      jobReplies.push(reply);
+      const next = [...jobTimers][0];
+      jobTimers.delete(next);
+      next();
+      await tick();
+      assert.equal(node("status"), live);
+    };
+    const running = () => route({ state: "RUNNING" });
+    const temporary = () => route({ error: "UNREACHABLE" }, 503);
+    const beforeStart = starts().length, beforeImport = imports, beforeDiscard = deletes;
+    const courseJump = doc.querySelector('.course-tools [data-jump="audio-heading"]');
+    courseJump.click();
+    assert.equal(doc.activeElement, node("heading"));
+    assert.equal(live.getAttribute("role"), "status");
+    jobReplies.push(running());
+    select(file); submit(); await tick();
+    assert.match(live.textContent, /이 기기에서 전사 중/);
+    assert.doesNotMatch(live.textContent, /%|예상 시간/);
+    assert.equal(node("setup-progress").hidden, true);
+    const studyJump = doc.querySelector('#workspace-nav [data-jump="study-heading"]');
+    studyJump.click();
+    const elsewhere = doc.activeElement, onStart = mutations;
+    await advance(running());
+    assert.equal(mutations, onStart);
+    await advance(temporary());
+    assert.match(live.textContent, /다시 시작하지 않고 상태만/);
+    assert.doesNotMatch(live.textContent, /실패/);
+    const onRetry = mutations;
+    await advance(temporary());
+    assert.equal(mutations, onRetry);
+    await advance(running());
+    assert.match(live.textContent, /전사 중/);
+    await advance(route({ state: "READY", preview, truncated: false }));
+    assert.equal(jobTimers.size, 0);
+    assert.equal(doc.activeElement, elsewhere);
+    courseJump.click();
+    assert.equal(node("preview-panel").hidden, false);
+    assert.equal(node("preview").textContent, preview);
+    assert.match(live.textContent, /아직 저장되지 않았습니다/);
+    assert.deepEqual([starts().length, imports, deletes], [beforeStart + 1, beforeImport, beforeDiscard]);
+    reviewReply = sameNames; importReply = route(target);
+    node("import").focus(); node("import").click(); await tick();
+    assert.equal(imports, beforeImport + 1);
+    assert.equal(node("preview-panel").hidden, true);
+    assert.match(live.textContent, /가져왔습니다.*직접 확인/);
+    assert.equal(node("review").parentElement, node("next-action"));
+    assert.equal(live.querySelector("button"), null);
+    assert.equal(doc.activeElement, live);
+    const follow = node("review");
+    reviewReply = temporary(); follow.click(); await tick();
+    assert.equal(node("review"), follow);
+    assert.equal(follow.disabled, false);
+    assert.match(live.textContent, /가져왔습니다.*다시 눌러/);
+    let confirmRow;
+    reviewReply = new Promise(resolve => { confirmRow = resolve; });
+    follow.focus(); follow.click(); follow.click();
+    studyJump.click();
+    confirmRow(sameNames); await tick();
+    assert.equal(doc.activeElement, elsewhere);
+    assert.equal(node("review"), follow);
+    assert.match(live.textContent, /가져왔습니다.*직접 확인/);
+    assert.doesNotMatch(live.textContent, /다시 눌러/);
+    reviewReply = sameNames; follow.click(); await tick();
+    assert.ok(doc.activeElement.closest("#review-list"));
+    assert.equal(imports, beforeImport + 1);
+    // Terminal failure does not poll, imply a saved draft, or silently retry
+    // the mutation. Clearing it is distinct from importing a transcript.
+    jobReplies.push(route({ state: "FAILED", error: "NO_SPEECH" }));
+    select(file); submit(); await tick();
+    assert.equal(node("review"), null);
+    assert.match(live.textContent, /실패.*인식한 음성이 없습니다/);
+    assert.equal(jobTimers.size, 0);
+    assert.equal(node("preview-panel").hidden, true);
+    assert.equal(node("run").disabled, true);
+    node("discard").focus(); node("discard").click(); await tick();
+    assert.match(live.textContent, /초안을 버렸습니다/);
+    assert.equal(node("run").disabled, false);
+    assert.equal(imports, beforeImport + 1);
+    assert.equal(deletes, beforeDiscard + 1);
+    // The delete reached the Core but its reply was lost. A failed read
+    // doesn't prove anything; a later successful read proves only absence.
+    loseDiscard = true;
+    jobReplies.push(route({ state: "READY", preview, truncated: false }));
+    select(file); submit(); await tick();
+    const previousDeletes = deletes, previousStarts = starts().length;
+    let finishRead;
+    modelReplies.push(new Promise(resolve => { finishRead = resolve; }));
+    node("discard").click(); await tick();
+    assert.match(live.textContent, /요청 상태를 확인하는 중/);
+    assert.doesNotMatch(live.textContent, /남아 있는 초안이 없|버렸습니다/);
+    finishRead(temporary()); await tick();
+    assert.match(live.textContent, /상태만 다시 확인/);
+    assert.equal(jobTimers.size, 1);
+    const checkAgain = [...jobTimers][0];
+    jobTimers.delete(checkAgain);
+    modelReplies.push(new Promise(resolve => { finishRead = resolve; }));
+    checkAgain(); await tick(); submit();
+    assert.doesNotMatch(live.textContent, /남아 있는 초안이 없|버렸습니다/);
+    assert.equal(starts().length, previousStarts);
+    finishRead(fixedReply("FIXED_MODEL_READY")); await tick();
+    assert.match(live.textContent, /남아 있는 초안이 없습니다.*완료 여부는 확인할 수 없습니다/);
+    assert.doesNotMatch(live.textContent, /버렸습니다|확인하는 중/);
+    assert.equal(jobTimers.size, 0);
+    assert.equal(node("run").disabled, false);
+    assert.equal(deletes, previousDeletes + 1);
+    assert.equal(imports, beforeImport + 1);
+    observer.disconnect();
+    if (!native && suffix === "wav") {
+      for (const action of ["import", "discard"]) {
+        for (const navigation of [false, true, "then-blur"]) await retryableFinish(action, navigation);
+      }
+      for (const action of ["start", "import", "discard"]) {
+        for (const code of [401, 403]) await rejectedWrite(action, code);
+      }
     }
     assert.ok(calls.every(([url, init]) => init.method === "GET" || url.startsWith("/api/transcription")));
   } finally {

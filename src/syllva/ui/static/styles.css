@@ -128,6 +128,24 @@ li > button, li > select { margin: .12rem .22rem .12rem 0; }
   position: absolute; inline-size: 1px; block-size: 1px; clip-path: inset(50%); overflow: hidden;
   white-space: nowrap;
 }
+/* Local transcription: preparation, file input and the unsaved result stay in reading order. */
+.workspace > .audio-sheet {
+  margin-block: .6rem 1.4rem; padding: clamp(.85rem, 2.5vw, 1.5rem);
+  border: 1px solid var(--rule); background: var(--paper); border-radius: .65rem;
+}
+.audio-step { margin-block-start: 1rem; padding-block-start: .8rem; border-block-start: 1px solid var(--rule); }
+.audio-step h3 { margin: 0 0 .5rem; }
+.audio-subtitle { font-weight: 650; margin-block: .7rem .4rem; scroll-margin-block-start: var(--nav-offset); }
+.audio-step-number { color: var(--accent); font-size: .82rem; font-variant-numeric: tabular-nums; margin-inline-end: .35rem; }
+.audio-format { font-size: .9rem; color: var(--muted); }
+.audio-format summary { cursor: pointer; width: fit-content; padding-block: .35rem; }
+.audio-format p { margin: .3rem 0; }
+#audio-form label { min-width: 0; }
+#audio-setup-progress:not([hidden]) { display: block; margin-block: .35rem; font-variant-numeric: tabular-nums; }
+#audio-status { border-inline-start: .2rem solid var(--accent); padding-inline-start: .65rem; }
+#audio-preview { max-block-size: min(45vh, 24rem); overflow: auto; }
+#audio-run, #audio-import { color: var(--paper); background: var(--accent); border-color: var(--accent); }
+#audio-discard { margin-block-start: .5rem; }
 @media (max-width: 44rem) {
   :root { --nav-offset: .875rem; }
   body { display: block; }
