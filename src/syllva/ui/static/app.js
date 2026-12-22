@@ -1346,7 +1346,7 @@ function setCourseFilter(kind, key) {
   applyCourseFilter(kind);
 }
 
-function courseFailure(code) {
+function courseFailure(code, includeCode = true) {
   if (code === "TOKEN_NOT_SET") return "사용할 수 있는 학교 토큰이 없습니다. 학교 계정을 다시 연결하세요.";
   if (code === "KEYCHAIN_UNAVAILABLE") return "이 기기의 토큰 저장소를 열 수 없습니다. 학교 토큰이 만료됐다는 뜻은 아닙니다.";
   if (code === "INVALID_CREDENTIAL")
@@ -1355,7 +1355,7 @@ function courseFailure(code) {
     return "학교에서 접근을 허용하지 않거나 과목을 찾지 못했습니다. 학기 종료 여부는 여기서 확인할 수 없습니다.";
   if (code === "TIMEOUT" || code === "PROVIDER_UNAVAILABLE")
     return "학교 서버 응답을 받지 못했습니다. 네트워크와 학교 서버 상태를 확인하세요.";
-  return "최근 Canvas 확인을 마치지 못했습니다." + (code ? " (" + code + ")" : "");
+  return "최근 Canvas 확인을 마치지 못했습니다." + (code && includeCode ? " (" + code + ")" : "");
 }
 
 function updateCourseConnection(text) {
@@ -1687,7 +1687,14 @@ function renderUpcoming() {
     "이 기기에 저장된 미제출 과제 중 예정된 마감이 없습니다. 지난 마감과 날짜 없는 과제는 ‘전체 과제’에서 확인하세요.";
   updateUpcomingNote(message + (incomplete ? " 날짜를 읽을 수 없는 과제는 ‘전체 과제’에서 확인하세요." : "") +
     " 조회 " + formatter.format(readAt) + " · 기기 시간");
-  const rows = upcoming.map(({ title, due, course }) => [String(title ?? ""), formatter.format(due), String(course ?? "")]);
+  // Use calendar days in the same device timezone as the formatted deadline, not a 24-hour duration.
+  const today = new Date(now), tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const rows = upcoming.map(({ title, due, course }) => {
+    const day = new Date(due).toDateString();
+    const when = day === today.toDateString() ? "오늘 마감 · " : day === tomorrow.toDateString() ? "내일 마감 · " : "";
+    return [String(title ?? ""), when + formatter.format(due), String(course ?? "")];
+  });
   const list = document.getElementById("today-due-list");
   const unchanged = rows.length === list.children.length &&
     rows.every((row, index) => row.every((text, col) => list.children[index].children[col].textContent === text));
@@ -1807,6 +1814,30 @@ function renderActivities(activities) {
   }
 }
 
+const canvasDateTime = new Intl.DateTimeFormat("ko-KR", { dateStyle: "medium", timeStyle: "medium" });
+function canvasInstant(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  // Date.parse silently rolls 31 February and 24:00 into a different day. Do not present that as verified.
+  const wall = value.slice(0, 19), utc = new Date(wall + "Z"), ms = Date.parse(value);
+  return Number.isFinite(ms) && Number.isFinite(utc.valueOf()) && utc.toISOString().slice(0, 19) === wall ? ms : null;
+}
+function canvasStamp(value) {
+  const ms = canvasInstant(value);
+  return ms === null ? null : canvasDateTime.format(ms);
+}
+function canvasInterval(since, through) {
+  const start = canvasInstant(since), end = canvasInstant(through);
+  return start !== null && end !== null && start <= end
+    ? canvasDateTime.format(start) + " ~ " + canvasDateTime.format(end) : null;
+}
+
+function localProjectionWarning(last) {
+  if (last?.status !== "COMPLETE" || !last.reason) return null;
+  if (last.reason === "COURSE_CODE_INVALID") return "과목 코드 형식 때문에 일부 과제를 이 기기에 추가하지 못했습니다.";
+  if (last.reason === "ID_SPACE_EXHAUSTED") return "배정할 과제 번호가 남지 않아 일부 과제를 이 기기에 추가하지 못했습니다.";
+  return "Canvas 목록은 확인했지만 로컬 반영 결과에 별도 안내가 있습니다.";
+}
+
 function renderSyncStatus(status) {
   const list = document.getElementById("canvas-sync-status");
   clear(list);
@@ -1818,8 +1849,9 @@ function renderSyncStatus(status) {
   }
   for (const course of status.courses || []) {
     const last = course.last;
-    const text = last ? last.status + (last.reason ? " (" + last.reason + ")" : "") + " · " + (last.finished_at || last.started_at)
-      : "아직 동기화하지 않음";
+    const text = !last ? "아직 동기화하지 않음"
+      : (last.status === "COMPLETE" ? (localProjectionWarning(last) ?? "확인 완료") : last.status === "RUNNING" ? "확인 중" : courseFailure(last.reason, false)) +
+        " · " + (canvasStamp(last.finished_at || last.started_at) ?? "시각 미확인");
     list.appendChild(el("li", course.name + " → " + course.course_key + ": " + text));
   }
 }
@@ -1835,6 +1867,32 @@ function resetCourseBriefing(message = "") {
   document.getElementById("canvas-briefing").textContent = message;
 }
 
+// Separate evidence from the latest completed run from the state of this attempt.
+// A retained comparison is not proof that a failed or running check found no changes.
+function briefingState(status, course) {
+  const last = course.last, b = course.briefing;
+  const current = !status.running && !status.error && last?.status === "COMPLETE";
+  const counted = Array.isArray(b?.changes) && Number.isSafeInteger(b.count) && b.count >= b.changes.length;
+  const comparison = counted && typeof b.since === "string" && b.since.length > 0;
+  const baseline = counted && b.count === 0 && b.since === null && canvasStamp(b.through) !== null;
+  const period = comparison ? canvasInterval(b.since, b.through) : null;
+  const quiet = current && comparison && b.count === 0 && period !== null;
+  const warning = localProjectionWarning(last);
+  const files = course.archive_changes;
+  const newFiles = current && files?.previous === false && Array.isArray(files.changes) &&
+    files.changes.some(f => f?.change === "NEW_LOCAL_PDF" || f?.change === "REVISED_PDF");
+  let rank = 1, badge = "확인 기록 없음";
+  if (last?.status === "RUNNING") badge = "확인 중";
+  else if (status.running) badge = "새 결과 대기";
+  else if (status.error || (last && last.status !== "COMPLETE")) badge = "최근 확인 미완료";
+  else if (current && warning) { rank = 0; badge = "로컬 반영 확인 필요"; }
+  else if ((current && comparison && b.count > 0) || newFiles) { rank = 0; badge = "변경 확인"; }
+  else if (current && baseline) { rank = 2; badge = "첫 수집 기준"; }
+  else if (quiet) { rank = 3; badge = "목록 비교 완료"; }
+  else if (current && comparison) badge = "비교 구간 미확인";
+  return { current, comparison, period, baseline, quiet, warning, rank, badge };
+}
+
 function renderBriefing(status) {
   const signature = JSON.stringify(status);
   if (signature === renderedBriefing?.signature) return;
@@ -1844,6 +1902,12 @@ function renderBriefing(status) {
   // Restore only the heading removed by this render, and only in a proven scope.
   const focused = isConnectionGeneration(generation) && renderedBriefing?.generation === generation
     ? [...courseBriefingHeadings].find(([, entry]) => entry.node === active) : null;
+  const topInset = parseFloat(document.documentElement.style.getPropertyValue("--sticky-sidebar-block-size")) || 0;
+  const onScreen = node => {
+    const rect = node.getBoundingClientRect();
+    return rect.bottom > topInset && rect.top < window.innerHeight;
+  };
+  const wasOnScreen = focused && onScreen(active);
   courseBriefingHeadings.clear();
   clear(pane);
   if (status.running) {
@@ -1853,35 +1917,47 @@ function renderBriefing(status) {
     pane.appendChild(el("p", "이번 확인을 완료하지 못했습니다. 아래 내역은 이전 확인 결과일 수 있습니다."));
   }
   if (!(status.courses || []).length) {
-    pane.appendChild(el("p", status.error || status.running ? "아직 표시할 과목 확인 기록이 없습니다." : "연결한 Canvas 과목이 없습니다."));
+    pane.appendChild(el("p", status.error || status.running ? "아직 표시할 과목 확인 기록이 없습니다." : "연결한 Canvas 과목이 없습니다. ‘Canvas 연결·과목 선택’에서 가져올 과목을 선택하세요."));
   }
-  for (const course of status.courses || []) {
+  // Keep source order within each group; keyboard jumps still target the exact same course.
+  const courses = (status.courses || []).map(course => ({ course, view: briefingState(status, course) }))
+    .sort((a, b) => a.view.rank - b.view.rank);
+  for (const { course, view } of courses) {
+    const { current, comparison, baseline, quiet } = view;
     const card = el("section");
-    const heading = el("h3", course.name);
+    card.className = "briefing-card";
+    const header = el("div"), heading = el("h3", course.name);
+    header.className = "briefing-card-head";
     heading.tabIndex = -1;
-    card.appendChild(heading);
+    const badge = el("span", view.badge);
+    badge.className = "briefing-badge" + (view.rank === 0 && !view.warning ? " briefing-changed" : "");
+    header.append(heading, badge);
+    card.appendChild(header);
     courseBriefingHeadings.set(course.course_key, { node: heading, canvasId: course.canvas_course_id });
     const last = course.last;
     const briefing = course.briefing;
-    if (last && last.status !== "COMPLETE" && last.status !== "RUNNING") {
-      card.appendChild(el("p", "최근 확인 미완료" + (last.reason ? ": " + last.reason : "")));
-    }
-    if (!briefing) {
-      card.appendChild(el("p", "아직 비교할 수 있는 기준이 없습니다."));
-    } else if (!briefing.since) {
-      card.appendChild(el("p", "첫 수집 기준을 저장했습니다: " + briefing.through));
-    } else {
-      card.appendChild(el("p", briefing.since + " → " + briefing.through));
-      card.appendChild(el("p", briefing.count ? "확인된 변경 " + briefing.count + "건"
-        : "확인한 Canvas 목록에 변경이 없습니다."));
+    if (view.warning) card.appendChild(el("p", (current ? "" : "마지막 완료 기록 · ") + view.warning));
+    if (last && last.status !== "COMPLETE" && last.status !== "RUNNING") card.appendChild(el("p", courseFailure(last.reason, false)));
+    if (baseline) {
+      card.appendChild(el("p", (current ? "" : "마지막 완료 기록 · ") + "첫 수집 기준을 저장했습니다: " + canvasStamp(briefing.through)));
+    } else if (comparison) {
+      const count = briefing.count;
+      const summary = count > 0 ? (current ? "확인된 변경 " : "마지막 완료 기록의 변경 ") + count + "건"
+        : quiet ? "확인한 Canvas 목록에 변경이 없습니다."
+        : "이번 확인에서 변경 여부를 확정할 수 없습니다.";
+      card.appendChild(el("p", summary));
+      const period = el("p", "마지막 완료 비교 구간: " + (view.period ?? "시각 미확인"));
+      period.className = "briefing-time";
+      card.appendChild(period);
       appendBriefingChanges(card, briefing);
+    } else {
+      card.appendChild(el("p", "아직 비교할 수 있는 기준이 없습니다."));
     }
     if (course.previous_changes) {
       const previous = course.previous_changes;
-      card.appendChild(el("p", "이전에 확인된 변경 " + previous.count + "건: " + previous.since + " → " + previous.through));
+      card.appendChild(el("p", "이전에 확인된 변경 " + previous.count + "건: " + (canvasInterval(previous.since, previous.through) ?? "시각 미확인")));
       appendBriefingChanges(card, previous);
     }
-    const current = !status.running && !status.error && last?.status === "COMPLETE";
     const archive = course.archive;
     if (archive && archive.total) {
       const pending = archive.total - archive.checked;
@@ -1895,12 +1971,12 @@ function renderBriefing(status) {
       card.appendChild(el("p", "외부 도구 항목 " + external + "건 · Canvas 목록만 확인 · 원본 미보관"));
     }
     const files = course.archive_changes;
-    if (files?.changes?.length) {
-      card.appendChild(el("p", files.previous ? "이전 확인에서 보관된 PDF 변경" : "보관된 PDF 변경"));
-      card.appendChild(el("p", "확인 기준: " + files.checked_at + " · 실제 업로드 시각은 아닙니다."));
+    if (Array.isArray(files?.changes) && files.changes.length) {
+      card.appendChild(el("p", !current || files.previous ? "이전 확인에서 보관된 PDF 변경" : "보관된 PDF 변경"));
+      card.appendChild(el("p", "확인 기준: " + (canvasStamp(files.checked_at) ?? "시각 미확인") + " · 실제 업로드 시각은 아닙니다."));
       const list = el("ul");
       for (const file of files.changes) {
-        if (file.change !== "NEW_LOCAL_PDF" && file.change !== "REVISED_PDF") continue;
+        if (file?.change !== "NEW_LOCAL_PDF" && file?.change !== "REVISED_PDF") continue;
         list.appendChild(el("li", (file.change === "NEW_LOCAL_PDF" ? "처음 로컬에 보관 · " : "변경 원본 확인 · ") + file.title));
       }
       card.appendChild(list);
@@ -1915,17 +1991,18 @@ function renderBriefing(status) {
       status.courses.filter(c => c.course_key === focused[0] || c.canvas_course_id === replacement.canvasId).length === 1 &&
       (document.activeElement === document.body || document.activeElement === document.documentElement)) {
     replacement.node.focus({ preventScroll: true });
+    if (wasOnScreen && !onScreen(replacement.node)) replacement.node.scrollIntoView?.({ block: "nearest" });
   }
 }
 
 function appendInboxBriefing(pane, inbox) {
   const card = el("section");
+  card.className = "briefing-card briefing-inbox";
   card.setAttribute("aria-label", "Canvas 받은편지함");
   card.appendChild(el("h3", "Canvas 받은편지함"));
   card.appendChild(el("p", "계정 전체의 보관되지 않은 Canvas 대화만 확인합니다. 새로 받은 메시지나 읽지 않은 메시지 수가 아니며 LearningX는 포함하지 않습니다."));
   const line = (text) => card.appendChild(el("p", text));
-  const stamp = (v) => typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(v);
-  const valid = (scan) => scan && stamp(scan.through) && (scan.since === null || stamp(scan.since))
+  const valid = (scan) => scan && canvasStamp(scan.through) && (scan.since === null || canvasInterval(scan.since, scan.through))
     && Number.isSafeInteger(scan.changed_threads) && scan.changed_threads >= 0;
   const last = valid(inbox.last_complete) ? inbox.last_complete : null;
   const prior = valid(inbox.previous_changes) && inbox.previous_changes.since
@@ -1936,26 +2013,28 @@ function appendInboxBriefing(pane, inbox) {
   if (!last && (inbox.state === "CHECKING" || inbox.state === "INCOMPLETE" || inbox.state === "COMPLETE")) {
     line("비교할 수 있는 완료 기록이 없습니다.");
   } else if (last) {
-    const interval = last.since ? last.since + " → " + last.through : last.through;
+    const interval = last.since ? canvasInterval(last.since, last.through) : canvasStamp(last.through);
     if (!last.since) line("받은편지함 첫 확인 기준을 저장했습니다: " + interval);
     else if (last.changed_threads > 0) line("완료된 확인에서 변경된 대화 " + last.changed_threads + "건: " + interval);
     else if (inbox.state === "COMPLETE") line("완료된 확인 범위에서 변경된 대화가 없습니다: " + interval);
     else line("마지막 완료 확인: " + interval);
   }
   if (prior && (!last || last.changed_threads === 0)) {
-    line("이전에 확인된 변경 대화 " + prior.changed_threads + "건: " + prior.since + " → " + prior.through);
+    line("이전에 확인된 변경 대화 " + prior.changed_threads + "건: " + canvasInterval(prior.since, prior.through));
   }
   pane.appendChild(card);
 }
 
 function appendBriefingChanges(card, briefing) {
-  if (!briefing.changes.length) return;
+  if (!Array.isArray(briefing.changes) || !briefing.changes.length) return;
   const list = el("ul");
+  const date = due => due === null ? "마감 없음" : "마감 " + (canvasStamp(due) ?? "시각 미확인");
   for (const item of briefing.changes) {
+    if (!item) continue;
     const kind = BRIEFING_KINDS.get(item.kind) || "항목";
     const change = BRIEFING_CHANGES.get(item.change) || "변경";
     const due = item.change === "DUE_CHANGED"
-      ? " · " + dueLabel(item.previous_due_at) + " → " + dueLabel(item.due_at) : "";
+      ? " · " + date(item.previous_due_at) + " → " + date(item.due_at) : "";
     list.appendChild(el("li", change + " · " + kind + " · " + item.title + due));
   }
   if (briefing.count > briefing.changes.length) {

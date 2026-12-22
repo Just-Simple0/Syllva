@@ -68,7 +68,6 @@ li:last-child { border-bottom: 0; }
 .deadline-name { font-weight: 650; }
 .deadline-stamp { color: var(--accent); font-weight: 600; font-size: .92rem; font-variant-numeric: tabular-nums; }
 .deadline-course { grid-column: 1 / -1; }
-#canvas-briefing > section { margin-top: .75rem; border-inline-start: 2px solid var(--rule); padding-inline-start: .9rem; }
 form, .workspace section > label { margin-block: .5rem; }
 label, form { max-width: 100%; }
 form { display: flex; gap: .5rem; align-items: end; flex-wrap: wrap; }
@@ -77,6 +76,30 @@ fieldset { min-width: 0; max-width: 100%; border: 1px solid var(--rule); }
 button, select { white-space: normal; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--rail); padding: .75rem; max-width: 100%; }
 li > button, li > select { margin: .12rem .22rem .12rem 0; }
+/* Today: deadlines lead; groups of verified changes remain readable even with long course names. */
+.today-workspace .deadline-sheet {
+  border-radius: .65rem;
+  padding: clamp(.85rem, 2vw, 1.35rem);
+}
+.today-workspace > #canvas-briefing-section { padding-block: 1.1rem .4rem; }
+.briefing-help { margin: .2rem 0 1rem; }
+.briefing-help summary { cursor: pointer; color: var(--accent); font-weight: 600; width: fit-content; padding-block: .35rem; }
+.briefing-help p { margin-block: .3rem .6rem; color: var(--muted); }
+#canvas-briefing { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); gap: .8rem; }
+#canvas-briefing > p, .briefing-inbox { grid-column: 1 / -1; }
+.briefing-card { min-width: 0; background: var(--paper); border: 1px solid var(--rule); border-radius: .65rem; padding: .85rem 1rem; }
+.briefing-card-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: .25rem .6rem; margin-block-end: .45rem; }
+.briefing-card h3 { min-width: 0; margin: 0; }
+.briefing-inbox h3 { margin-block-end: .45rem; }
+.briefing-badge { font-size: .81rem; font-weight: 650; background: var(--rail); color: var(--muted); padding: .14rem .55rem; border-radius: .4rem; }
+.briefing-changed { background: var(--tint); color: var(--accent); }
+.briefing-time { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.briefing-card > :last-child { margin-block-end: 0; }
+#today-model-hint { margin-block-start: .55rem; }
+@media (min-width: 64rem) {
+  #today-due-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .75rem; }
+  #today-due-list li { display: flex; flex-direction: column; align-items: flex-start; gap: .1rem; border: 0; border-block-start: 1px solid var(--rule); padding: .7rem .15rem .1rem; }
+}
 /* Course overview stays useful without opening Canvas management. */
 .workspace > .course-sheet {
   border: 1px solid var(--rule); background: var(--paper);

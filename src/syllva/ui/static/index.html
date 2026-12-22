@@ -19,22 +19,26 @@
     <p id="status" role="status">연결하는 중…</p>
   </header>
   <main id="app">
-    <div class="workspace" aria-labelledby="today-heading" role="region">
+    <div class="workspace today-workspace" aria-labelledby="today-heading" role="region">
       <h1 id="today-heading" tabindex="-1">오늘</h1>
-      <p class="intro">가까운 마감과 최근 동기화에서 확인한 변경을 살펴보세요.</p>
-      <p id="today-model-hint" class="section-note" hidden>녹음 파일을 처음 전사하려면 보관함에서 한국어 음성 모델(1.65 GB)을 받으세요. 다른 기능은 지금 사용할 수 있습니다.</p>
+      <p class="intro">먼저 가까운 마감을 보고, 마지막으로 학교를 확인했을 때 무엇이 달라졌는지 살펴보세요.</p>
       <section class="deadline-sheet" aria-labelledby="due-heading">
         <div class="section-head"><h2 id="due-heading">다가오는 마감</h2><button type="button" data-jump="activities-heading">전체 과제</button></div>
         <p id="today-due-state" class="section-note" role="status">세션 연결 후 로컬 과제 기록을 확인합니다.</p>
-        <ul id="today-due-list"></ul>
+        <ul id="today-due-list" aria-label="가까운 마감순 과제"></ul>
       </section>
-    <section id="canvas-briefing-section"><h2>복귀 브리핑</h2>
-      <p class="section-note">연결한 Canvas 과목의 과제·공지·모듈 목록과 로컬에 보관된 PDF 변경을 구분해서 표시합니다. Canvas 받은편지함은 별도로 표시하며 LearningX 내부 자료는 확인하지 않습니다.</p>
-      <div id="canvas-briefing" aria-live="polite">세션 연결 후 Canvas 확인 기록을 표시합니다.</div></section>
+      <section id="canvas-briefing-section" aria-labelledby="briefing-heading">
+        <div class="section-head"><h2 id="briefing-heading">복귀 브리핑</h2><button type="button" data-jump="canvas-heading">Canvas 연결·과목 선택</button></div>
+        <p class="section-note">과목별로 달라진 내용과 확인하지 못한 범위를 나눠 표시합니다. 시각은 이 기기 기준입니다.</p>
+        <details class="briefing-help"><summary>어디까지 확인하나요?</summary>
+          <p>과제·공지·모듈 목록은 Canvas에서 확인합니다. PDF는 이 기기에 보관한 시점, 받은편지함은 계정 전체의 대화 변경을 따로 봅니다. LearningX 내부 자료는 확인하지 않습니다.</p>
+        </details>
+        <div id="canvas-briefing" aria-live="polite">세션 연결 후 Canvas 확인 기록을 표시합니다.</div>
+      </section>
       <div class="jump-row">
-        <button type="button" data-jump="canvas-heading">Canvas 연결·과목 선택</button>
         <button type="button" data-jump="audio-heading">녹음 파일 전사</button>
       </div>
+      <p id="today-model-hint" class="section-note" hidden>녹음 파일을 처음 전사하려면 보관함에서 한국어 음성 모델(1.65 GB)을 받으세요. 다른 기능은 지금 사용할 수 있습니다.</p>
     </div>
     <div class="workspace" aria-labelledby="courses-heading" role="region">
       <h2 id="courses-heading" class="page-title" tabindex="-1">과목</h2>

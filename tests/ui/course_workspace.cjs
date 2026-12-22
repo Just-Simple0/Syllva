@@ -142,8 +142,17 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
         },
       }],
     });
+    // Reordering can move the same proven heading offscreen. Only reveal focus
+    // when it was actually visible before; unfocused updates must not move the viewport.
+    firstHeading.getBoundingClientRect = () => ({ top:30, bottom:52 });
+    const scrolled = [];
+    const originalScroll = w.HTMLElement.prototype.scrollIntoView;
+    w.HTMLElement.prototype.scrollIntoView = function (opts) { if (this.tagName === "H3") scrolled.push([this, opts.block]); };
     status = scoped(2);
     await actions.loadActivities();
+    assert.deepEqual(scrolled, [[get("canvas-briefing").querySelector("h3"), "nearest"]]);
+    if (originalScroll) w.HTMLElement.prototype.scrollIntoView = originalScroll;
+    else delete w.HTMLElement.prototype.scrollIntoView;
     assert.equal(firstHeading.isConnected, false);
     assert.equal(doc.activeElement, get("canvas-briefing").querySelector("h3"),
       "a changed snapshot restores focus in the same proven course");

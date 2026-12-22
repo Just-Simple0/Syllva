@@ -222,6 +222,8 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     await tick();
     assert.equal(reads, 2);
     assert.match(briefing(), /Canvas를 확인하는 중/);
+    assert.match(briefing(), /변경 여부를 확정할 수 없습니다/);
+    assert.doesNotMatch(briefing(), /확인한 Canvas 목록에 변경이 없습니다/);
     releasePoll(route(polling));
     await tick();
     assert.equal(reads, 3);

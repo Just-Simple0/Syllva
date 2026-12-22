@@ -83,7 +83,7 @@ const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;(
     const text = get("notes-body");
     text.value = "작성 중인 단권화";
     const before = calls.length;
-    for (const button of [...tabs, ...doc.querySelectorAll(".jump-row button"), doc.querySelector(".section-head button")]) {
+    for (const button of [...tabs, ...doc.querySelectorAll(".today-workspace [data-jump]")]) {
       button.click();
       const heading = get(button.dataset.jump);
       assert.equal(doc.activeElement, heading);
@@ -95,6 +95,92 @@ const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;(
     assert.equal(text.value, "작성 중인 단권화");
     assert.equal(calls.length,before);
     assert.equal(w.location.hash,"");
+    // A retained comparison, this attempt, and the account-wide Inbox are independent evidence.
+    {
+      const since = "2026-12-01T02:00:00+09:00", through = "2026-12-02T03:15:00+09:00";
+      const quiet = { since, through, count:0, changes:[] };
+      const delta = { ...quiet, count:1, changes:[{ kind:"ANNOUNCEMENT", change:"NEW", title:"샘플 공지" }] };
+      const course = (id, state, briefing) => ({ canvas_course_id:id, course_key:"C"+id, name:"과목 "+id,
+        last:{ status:state, finished_at:through, reason:state === "INCOMPLETE" ? "TIMEOUT" : null }, briefing });
+      const courses = [course("1", "COMPLETE", quiet), course("2", "INCOMPLETE", quiet),
+        course("3", "COMPLETE", { ...quiet, since:null }), course("4", "COMPLETE", delta)];
+      courses[1].previous_changes = delta;
+      courses[1].archive_changes = { previous:true, checked_at:through, changes:[{change:"NEW_LOCAL_PDF",title:"샘플 자료"}] };
+      const inbox = { state:"INCOMPLETE", last_complete:{since,through,changed_threads:0} };
+      status = { running:false, courses, inbox };
+      const help = doc.querySelector(".briefing-help");
+      help.open = true;
+      help.querySelector("summary").focus();
+      await actions.loadActivities();
+      const cards = () => [...get("canvas-briefing").querySelectorAll("section")];
+      const title = el => el.querySelector("h3").textContent;
+      const card = id => cards().find(el => title(el) === "과목 "+id);
+      const badge = id => card(id).querySelector(".briefing-badge").textContent;
+      assert.deepEqual(cards().map(title), ["과목 4", "과목 2", "과목 3", "과목 1", "Canvas 받은편지함"]);
+      assert.equal(badge("4"), "변경 확인");
+      assert.match(card("4").textContent, /확인된 변경 1건.*샘플 공지/);
+      assert.equal(badge("2"), "최근 확인 미완료");
+      assert.match(card("2").textContent, /학교 서버 응답을 받지 못했습니다/);
+      assert.match(card("2").textContent, /변경 여부를 확정할 수 없습니다/);
+      assert.match(card("2").textContent, /이전에 확인된 변경 1건.*이전 확인에서 보관된 PDF 변경/);
+      assert.doesNotMatch(card("2").textContent, /변경이 없습니다|TIMEOUT/);
+      assert.equal(badge("3"), "첫 수집 기준");
+      assert.doesNotMatch(card("3").textContent, /변경이 없습니다/);
+      assert.match(card("1").textContent, /확인한 Canvas 목록에 변경이 없습니다/);
+      const localized = new Intl.DateTimeFormat("ko-KR", {dateStyle:"medium", timeStyle:"medium"}).format(Date.parse(through));
+      assert.ok(card("1").textContent.includes(localized));
+      assert.doesNotMatch(get("canvas-sync-status").textContent, /COMPLETE|TIMEOUT|T03:15/);
+      assert.doesNotMatch(cards().at(-1).textContent, /변경된 대화가 없습니다|샘플 공지/);
+      assert.equal(help.open, true);
+      assert.equal(doc.activeElement, help.querySelector("summary"));
+
+      status = { ...status, error:"PROVIDER_UNAVAILABLE" };
+      await actions.loadActivities();
+      assert.match(card("4").textContent, /마지막 완료 기록의 변경 1건/);
+      assert.doesNotMatch(card("1").textContent, /변경이 없습니다/);
+      assert.doesNotMatch(card("4").textContent, /확인된 변경 1건/);
+      // A complete list fetch can still fail to create a local assignment.
+      for (const [reason, expected] of [["ID_SPACE_EXHAUSTED", /과제 번호/], ["COURSE_CODE_INVALID", /과목 코드/],
+          ["UNKNOWN_NOTE", /로컬 반영 결과/]]) {
+        const warned = course("5","COMPLETE",delta);
+        warned.last.reason = reason;
+        status = { running:false, courses:[warned] };
+        await actions.loadActivities();
+        assert.equal(badge("5"), "로컬 반영 확인 필요");
+        assert.ok(!card("5").querySelector(".briefing-changed"));
+        assert.match(card("5").textContent, expected);
+        assert.match(get("canvas-sync-status").textContent, expected);
+        assert.ok(!get("canvas-sync-status").textContent.includes(reason));
+        assert.match(card("5").textContent, /확인된 변경 1건/);
+      }
+      const invalid = [undefined, "2026-02-31T10:00:00Z", since, "not-a-time"];
+      for (const end of invalid) {
+        status = { running:false, courses:[course("1","COMPLETE",{ ...quiet, since:through, through:end })] };
+        await actions.loadActivities();
+        assert.doesNotMatch(card("1").textContent, /변경이 없습니다/);
+        assert.match(card("1").textContent, /시각 미확인/);
+      }
+    }
+    {
+      // Use device-local dates. "Tomorrow" is the next calendar day, not a rolling 24h window.
+      const start = now;
+      now = new Date(2040, 2, 15, 22, 50).getTime();
+      const due = (day, hour) => new Date(2040, 2, day, hour).toISOString();
+      activityReply = () => route({ activities:[row("오늘",due(15,23)),row("내일",due(16,23)),row("다음",due(17,10))] });
+      await actions.loadActivities();
+      const stamps = () => Array.from(get("today-due-list").querySelectorAll(".deadline-stamp"), n => n.textContent);
+      assert.match(stamps()[0], /^오늘 마감/);
+      assert.match(stamps()[1], /^내일 마감/);
+      assert.doesNotMatch(stamps()[2], /^(오늘|내일)/);
+      const oldCalls = calls.length;
+      now = new Date(2040, 2, 16, 0, 1).getTime();
+      w.dispatchEvent(new w.Event("focus"));
+      assert.deepEqual(names(), ["내일", "다음"]);
+      assert.match(stamps()[0], /^오늘 마감/);
+      assert.match(stamps()[1], /^내일 마감/);
+      assert.equal(calls.length, oldCalls);
+      now = start;
+    }
     activityReply = () => route({},503);
     status = { running:false, error:"synthetic", courses:[] };
     await actions.loadActivities();
