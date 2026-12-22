@@ -42,20 +42,33 @@
     </div>
     <div class="workspace" aria-labelledby="courses-heading" role="region">
       <h2 id="courses-heading" class="page-title" tabindex="-1">과목</h2>
-      <p class="intro">이 기기에 저장된 수업을 골라 과제와 자료를 살펴보세요. 학교 연결이 없어도 보관 자료는 남습니다.</p>
+      <p class="intro">과목을 고르면 이 기기의 학습 기록과 학교에서 마지막으로 확인한 내용을 나눠 볼 수 있습니다.</p>
       <section class="course-sheet" aria-labelledby="my-courses-heading">
         <h2 id="my-courses-heading">내 과목</h2>
         <p id="course-directory-state" class="section-note" role="status">로컬 과목 목록을 확인하는 중입니다.</p>
         <div id="course-directory" hidden>
           <label for="course-choice">살펴볼 과목</label>
           <select id="course-choice"></select>
-          <p id="course-connection-state" class="course-state" role="status"></p>
-          <p id="course-last-check" class="section-note"></p>
-          <p id="course-record-summary"></p>
           <div class="course-actions">
             <button type="button" id="course-activities">로컬 과제</button>
             <button type="button" id="course-changes">공지·자료 변경 기록</button>
-            <button type="button" id="course-materials">보관 자료</button>
+            <button type="button" id="course-materials">자료 기록</button>
+          </div>
+          <div class="course-evidence">
+            <section aria-labelledby="course-local-title">
+              <h3 id="course-local-title">이 기기의 학습 기록</h3>
+              <p id="course-record-summary" class="course-state"></p>
+              <p class="section-note">자료 기록은 이 과목에 등록한 항목입니다. 기록이 있다고 원본 파일까지 보관된 것은 아닙니다.</p>
+            </section>
+            <section aria-labelledby="course-school-title">
+              <h3 id="course-school-title">학교 목록과 첨부 원본</h3>
+              <p id="course-connection-state" class="course-state" role="status"></p>
+              <p id="course-last-check"></p>
+              <p id="course-projection" class="course-notice"></p>
+              <p id="course-comparison" class="section-note"></p>
+              <p id="course-archive-summary" class="section-note"></p>
+              <p id="course-external" class="section-note"></p>
+            </section>
           </div>
         </div>
         <div class="course-tools"><button type="button" id="course-reload">로컬 기록 새로고침</button><button type="button" data-jump="canvas-heading">Canvas 연결·관리</button></div>
@@ -131,7 +144,7 @@
     </section>
     <section id="review-section"><h2>확인 필요</h2><ul id="review-list"></ul></section>
     <section id="library-section"><h2 id="library-items-heading" tabindex="-1">라이브러리</h2>
-      <p id="material-filter-note" class="section-note"></p><button type="button" id="material-filter-clear" hidden>모든 과목 자료 보기</button><ul aria-label="보관 자료" id="library-list"></ul></section>
+      <p id="material-filter-note" class="section-note"></p><button type="button" id="material-filter-clear" hidden>모든 과목 자료 보기</button><ul aria-label="등록된 자료 기록" id="library-list"></ul></section>
     </div>
     <div class="workspace" aria-labelledby="study-heading" role="region">
       <h2 id="study-heading" class="page-title" tabindex="-1">복습</h2>

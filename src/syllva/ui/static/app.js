@@ -1263,7 +1263,7 @@ function bindAudio() {
 // use a live Canvas enrollment listing as a substitute for this device's courses.
 const courseLists = {
   activity: { list: "activity-list", label: "과제", filter: null, available: false },
-  material: { list: "library-list", label: "보관 자료", filter: null, available: false },
+  material: { list: "library-list", label: "자료 기록", filter: null, available: false },
 };
 let courseStatus = null, localCollectionStamp = null;
 const courseActivityState = new WeakMap();
@@ -1363,52 +1363,87 @@ function updateCourseConnection(text) {
   if (line.textContent !== text) line.textContent = text;
 }
 
+// Archive receipts belong to the last completed collection, not to the whole
+// library. A catalog row or the absence of a receipt cannot prove that bytes exist.
+function courseArchiveSummary(course, current) {
+  const a = course.archive;
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const valid = a && [a.total, a.checked, a.saved, a.skipped, a.failed].every(count) &&
+    a.checked <= a.total && a.saved + a.skipped + a.failed === a.checked;
+  const parts = [!valid ? "첨부 원본 보관 결과 미확인"
+    : a.total === 0 ? "마지막 완료 목록에서 보관 대상으로 식별한 첨부 0건"
+    : "마지막 완료 목록의 보관 대상 첨부 " + a.total + "건 중 원본 보관 확인 " + a.saved + "건"];
+  if (valid && a.skipped) parts.push("보관 제외 " + a.skipped + "건");
+  if (valid && a.failed) parts.push("보관 실패 " + a.failed + "건");
+  if (valid && a.total > a.checked) parts.push("아직 미확인 " + (a.total - a.checked) + "건");
+  const files = course.archive_changes;
+  if ((files?.previous === true || (files?.previous === false && current)) && Array.isArray(files.changes)) {
+    const changed = files.changes.filter(f => ["NEW_LOCAL_PDF", "REVISED_PDF"].includes(f?.change)).length;
+    if (changed) parts.push((files.previous ? "이전 확인에서" : "이번 확인에서") + " 새로 보관되거나 바뀐 PDF " + changed +
+      "건 (목록 확인 기준: " + (canvasStamp(files.checked_at) ?? "시각 미확인") + ")");
+  }
+  return parts.join(" · ");
+}
+
+function renderCourseSchool(status, course) {
+  const known = Boolean(status && (!status.error || course));
+  updateCourseConnection(!known ? "로컬 과목 · Canvas 연결 상태 미확인"
+    : course ? "로컬 과목 · Canvas 연결 설정됨" : "로컬 과목 · Canvas 미연결");
+  let attempt, projection = "", comparison = "", archive = "", external = "";
+  if (!known) attempt = "학교 연결 상태를 읽지 못했습니다. ‘로컬 기록 새로고침’으로 다시 확인하세요.";
+  else if (!course) attempt = "학교의 변경 사항도 보려면 ‘Canvas 연결·관리’에서 이 과목을 연결하세요.";
+  else {
+    const last = course.last, view = briefingState(status, course), b = course.briefing;
+    if (last?.status === "RUNNING") attempt = "이 과목의 Canvas 목록을 확인하는 중입니다.";
+    else if (status.error) attempt = courseFailure(status.error, false);
+    else if (last && last.status !== "COMPLETE") attempt = courseFailure(last.reason, false);
+    else if (status.running) attempt = "동기화 진행 중입니다. 이 과목의 새 결과는 아직 확정되지 않았습니다.";
+    else if (!last) attempt = "처음 동기화하기 전입니다. ‘Canvas 연결·관리’에서 ‘지금 동기화’를 누르세요.";
+    else attempt = "Canvas 목록 확인 완료 · " + (canvasStamp(last.finished_at) ?? "시각 미확인");
+    if (view.warning) projection = (view.current ? "로컬 반영 확인 필요: " : "마지막 완료 기록: ") + view.warning;
+    if (view.baseline) comparison = "첫 목록을 비교 기준으로 저장한 시각: " + canvasStamp(b.through);
+    else if (view.comparison && view.period) comparison = (view.current ? "Canvas 목록 변경 " : "마지막 완료 기록의 Canvas 목록 변경 ") +
+      b.count + "건 · " + view.period;
+    else if (last?.status === "COMPLETE" || b) comparison = "Canvas 목록 비교 구간 미확인";
+    archive = courseArchiveSummary(course, view.current);
+    const n = course.external_tool_count;
+    external = view.current && Number.isSafeInteger(n) && n > 0
+      ? "외부 도구 항목 " + n + "건 · Canvas 목록만 확인 · 원본 미보관"
+      : "LearningX 등 외부 도구는 Canvas 목록만 확인합니다. 내부 자료와 원본은 보관하지 않습니다.";
+  }
+  document.getElementById("course-last-check").textContent = attempt;
+  document.getElementById("course-projection").textContent = projection;
+  document.getElementById("course-comparison").textContent = comparison;
+  document.getElementById("course-archive-summary").textContent = archive;
+  document.getElementById("course-external").textContent = external;
+}
+
 function renderCourseState() {
   const key = chosenCourse();
   if (!courseCatalogReady) return;
   if (!key || !courseNames.has(key)) {
     updateCourseConnection(courseNames.size ? "이전에 선택한 과목을 찾지 못했습니다: " + intendedCourseKey : "");
-    document.getElementById("course-last-check").textContent = "";
-    document.getElementById("course-record-summary").textContent = "";
+    for (const id of ["course-last-check", "course-projection", "course-comparison", "course-archive-summary", "course-external", "course-record-summary"]) {
+      document.getElementById(id).textContent = "";
+    }
     for (const id of ["course-activities", "course-materials", "course-changes"]) {
       document.getElementById(id).disabled = true;
     }
     document.getElementById("course-activities").textContent = "로컬 과제";
-    document.getElementById("course-materials").textContent = "보관 자료";
+    document.getElementById("course-materials").textContent = "자료 기록";
     return;
   }
   const linked = courseStatus?.courses.find(c => c.course_key === key);
-  const last = linked?.last;
-  const known = Boolean(courseStatus && (!courseStatus.error || linked));
-  updateCourseConnection(!known ? "로컬 과목 · Canvas 연결 상태 미확인"
-    : linked ? "Canvas 연결 과목 · 이 기기에 저장됨" : "로컬 과목 · Canvas 미연결");
-  const lastLine = !known ? "학교 연결 상태를 확인하지 못해도 로컬 과제와 자료를 볼 수 있습니다."
-    : !linked ? "이 과목은 현재 Canvas 동기화 대상이 아닙니다."
-    : courseStatus.running || last?.status === "RUNNING" ? "Canvas를 확인하는 중입니다."
-    : courseStatus.error ? courseFailure(courseStatus.error)
-    : !last ? "처음 동기화하기 전입니다. 학교의 변경 사항은 아직 모릅니다."
-    : last.status !== "COMPLETE" ? courseFailure(last.reason)
-    : "마지막 Canvas 확인 완료" + (last.finished_at ? ": " + last.finished_at : "") + " · LearningX 내부는 확인하지 않습니다.";
-  document.getElementById("course-last-check").textContent = lastLine;
+  renderCourseSchool(courseStatus, linked);
   const activities = [...document.getElementById("activity-list").children]
     .filter(row => courseRowKeys.get(row) === key).map(row => courseActivityState.get(row));
-  const summary = [courseLists.activity.available && activities.every(v => typeof v === "boolean")
-    ? "Syllva에서 미제출로 표시한 현재 과제 " + activities.filter(Boolean).length + "건" : "로컬 미제출 과제 수 미확인"];
-  if (linked && !courseStatus.running && !courseStatus.error && last?.status === "COMPLETE") {
-    const briefing = linked.briefing, files = linked.archive_changes;
-    if (briefing?.since && Number.isSafeInteger(briefing.count) && briefing.count >= 0)
-      summary.push("최근 완료 확인에서 Canvas 목록 변경 " + briefing.count + "건");
-    if (files?.previous === false && Array.isArray(files.changes)) {
-      const count = files.changes.filter(f => ["NEW_LOCAL_PDF", "REVISED_PDF"].includes(f?.change)).length;
-      if (count) summary.push("새로 보관되거나 바뀐 PDF " + count + "건");
-    }
-  }
-  document.getElementById("course-record-summary").textContent = summary.join(" · ");
+  document.getElementById("course-record-summary").textContent = courseLists.activity.available && activities.every(v => typeof v === "boolean")
+    ? "Syllva에서 미제출로 표시한 현재 과제 " + activities.filter(Boolean).length + "건" : "로컬 미제출 과제 수 미확인";
   for (const [kind, id] of [["activity", "course-activities"], ["material", "course-materials"]]) {
     const target = courseLists[kind], button = document.getElementById(id);
     button.disabled = !target.available;
     const count = [...document.getElementById(target.list).children].filter(row => courseRowKeys.get(row) === key).length;
-    button.textContent = (kind === "activity" ? "로컬 과제" : "보관 자료") +
+    button.textContent = (kind === "activity" ? "로컬 과제" : "자료 기록") +
       (target.available ? " " + count + "건 보기" : " · 목록 미확인");
   }
   document.getElementById("course-changes").disabled = !linked || !courseBriefingHeadings.has(key);
