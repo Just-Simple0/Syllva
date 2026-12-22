@@ -64,13 +64,14 @@
               <h3 id="course-school-title">학교 목록과 첨부 원본</h3>
               <p id="course-connection-state" class="course-state" role="status"></p>
               <p id="course-last-check"></p>
-              <p id="course-projection" class="course-notice"></p>
               <p id="course-comparison" class="section-note"></p>
               <p id="course-archive-summary" class="section-note"></p>
               <p id="course-external" class="section-note"></p>
             </section>
           </div>
         </div>
+        <!-- Keep this status mounted and exposed even before the course catalog is ready. -->
+        <p id="course-projection" class="course-notice" role="status" aria-atomic="true"></p>
         <div class="course-tools"><button type="button" id="course-reload">로컬 기록 새로고침</button><button type="button" data-jump="canvas-heading">Canvas 연결·관리</button></div>
         <p id="course-network-state" class="section-note" role="status"></p>
       </section>

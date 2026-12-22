@@ -37,6 +37,15 @@ w.fetch = async (url, init) => {
   if (url === "/api/canvas/sync?automatic=1") return route({ started: false, error: "TOKEN_NOT_SET" }, 409);
   return route({}, 404);
 };
+const projection = get("course-projection");
+function assertProjectionStatus(text) {
+  assert.equal(get("course-projection"), projection, "a status must not be replaced on update");
+  assert.equal(projection.getAttribute("role"), "status"); // implicit aria-live=polite
+  assert.equal(projection.getAttribute("aria-atomic"), "true");
+  assert.equal(projection.closest("[hidden], [aria-hidden=true]"), null);
+  assert.equal(projection.textContent, text);
+}
+assertProjectionStatus(""); // before the app and before a local course is selected
 const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;({ loadActivities,loadLocalCatalog })");
 const visible = id => [...get(id).children].filter(row => !row.hidden).map(row => row.textContent);
 const choose = n => { get("course-choice").selectedIndex = n; get("course-choice").dispatchEvent(new w.Event("change")); };
@@ -52,11 +61,20 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     const connectionLine = get("course-connection-state");
     assert.match(connectionLine.textContent, /Canvas 미연결/);
     assert.equal(connectionLine.getAttribute("role"), "status"); // polite live region
-    let connectionChanges = 0;
-    const observer = new w.MutationObserver(records => { connectionChanges += records.length; });
-    observer.observe(connectionLine, { childList: true });
-    await actions.loadActivities();
-    assert.equal(connectionChanges, 0, "unchanged polls do not re-announce the connection");
+    assertProjectionStatus("");
+    const textChanges = [];
+    const observer = new w.MutationObserver(records => {
+      for (const { target } of records) textChanges.push((target.nodeType === w.Node.TEXT_NODE ? target.parentElement : target)?.id);
+    });
+    for (const suffix of ["directory-state", "connection-state", "last-check", "projection", "comparison",
+                          "archive-summary", "external", "record-summary", "activities", "materials", "network-state"]) {
+      observer.observe(get("course-" + suffix), { childList: true, characterData: true, subtree: true });
+    }
+    for (const id of ["activity-filter-note", "material-filter-note"]) {
+      observer.observe(get(id), { childList: true, characterData: true, subtree: true });
+    }
+    await actions.loadActivities({ polling: true });
+    assert.deepEqual(textChanges.splice(0), [], "unchanged polls do not re-announce course fields");
     assert.equal(get("course-changes").disabled, true);
     get("course-materials").click();
     assert.equal(doc.activeElement, get("library-items-heading"));
@@ -113,8 +131,7 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     choose(1);
     assert.match(connectionLine.textContent, /Canvas 연결 설정됨/);
     await Promise.resolve();
-    assert.equal(connectionChanges, 1);
-    observer.disconnect();
+    assert.equal(textChanges.splice(0).filter(id => id === "course-connection-state").length, 1);
     assert.match(get("course-last-check").textContent, /처음 동기화하기 전/);
     assert.match(get("course-record-summary").textContent, /현재 과제 1건/);
     const since = "2026-12-01T08:30:00Z", through = "2026-12-02T09:45:00Z";
@@ -140,6 +157,34 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     choose(0);
     assert.equal(line("projection") + line("comparison") + line("archive-summary") + line("external"), "", "same title cannot inherit school records");
     choose(1);
+    const warningSnapshot = { ...snapshot, last: { ...snapshot.last, reason: "COURSE_CODE_INVALID" } };
+    await Promise.resolve(); // deliver the two selection updates before testing the next poll
+    textChanges.length = 0;
+    await readSchool(warningSnapshot);
+    const warningText = "로컬 반영 확인 필요: 과목 코드 형식 때문에 일부 과제를 이 기기에 추가하지 못했습니다.";
+    assertProjectionStatus(warningText);
+    assert.deepEqual(textChanges.splice(0), ["course-projection"], "poll updates the mounted warning once");
+    await actions.loadActivities({ polling: true });
+    await actions.loadLocalCatalog();
+    assert.deepEqual(textChanges.splice(0), [], "unchanged warnings and surrounding text do not mutate on refresh");
+    choose(0);
+    assertProjectionStatus("");
+    choose(1);
+    assertProjectionStatus(warningText);
+    await Promise.resolve();
+    assert.equal(textChanges.splice(0).filter(id => id === "course-projection").length, 2,
+      "choosing away clears the warning, choosing back changes that same live region");
+
+    catalog = () => route({}, 503);
+    await actions.loadLocalCatalog();
+    assert.equal(get("course-directory").hidden, true);
+    assertProjectionStatus("");
+    textChanges.length = 0;
+    await actions.loadLocalCatalog();
+    await actions.loadActivities({ polling: true });
+    assert.deepEqual(textChanges.splice(0), [], "another catalog failure does not mutate already-cleared text");
+    await readCatalog([item("A<>"), item("B")]);
+    assertProjectionStatus(warningText); // same intended course after recovery
     for (const [reason, hint] of [["COURSE_CODE_INVALID", "과목 코드"], ["ID_SPACE_EXHAUSTED", "과제 번호"]]) {
       await readSchool({...snapshot, last: {...snapshot.last, reason}});
       assert.ok(line("projection").includes(hint) && line("projection").includes("추가하지 못했습니다"));
@@ -149,7 +194,7 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
       archive_changes: {...snapshot.archive_changes, previous: true}, external_tool_count: null});
     assert.match(connectionLine.textContent, /연결 설정됨/, "school access failure does not unlink the course");
     assert.match(line("last-check"), /학기 종료 여부는.*확인할 수 없습니다/);
-    assert.equal(line("projection"), "", "an old collection warning does not survive without a matching receipt");
+    assertProjectionStatus(""); // never keep a projection warning without its matching receipt
     assert.match(line("comparison"), /마지막 완료 기록의 Canvas 목록 변경 2건/);
     assert.match(line("archive-summary"), /마지막 완료 목록의 보관 대상 첨부 5건.*보관 확인 2건.*이전 확인에서.*PDF 1건/);
     assert.doesNotMatch(line("external"), /\d+건/);
@@ -241,13 +286,16 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     assert.match(get("course-last-check").textContent, /학기 종료 여부는.*확인할 수 없습니다/);
     get("course-activities").click();
     assert.equal(visible("activity-list").length, 1);
+    await readSchool(warningSnapshot);
+    assertProjectionStatus(warningText);
     status = () => route({}, 503);
     activities = () => route({}, 503);
     await actions.loadActivities();
     assert.equal(get("activity-list").children.length, 0);
     assert.match(get("activity-filter-note").textContent, /같은 이름 · B · .*목록을 확인하지 못했습니다/);
     assert.match(get("course-connection-state").textContent, /상태 미확인/);
-    assert.equal(line("projection") + line("comparison") + line("archive-summary") + line("external"), "", "an unreadable status must retire school evidence");
+    assertProjectionStatus("");
+    assert.equal(line("comparison") + line("archive-summary") + line("external"), "", "an unreadable status must retire school evidence");
     assert.equal(get("course-activities").disabled, true);
     assert.equal(get("course-changes").disabled, true);
     get("course-materials").click();
@@ -271,11 +319,13 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     get("canvas-load").click(); await tick();
     assert.match(get("canvas-course-list-state").textContent, /만료·취소/);
     // A local recovery click must not re-read the old profile during a credential change.
-    await readSchool(snapshot);
+    await readSchool(warningSnapshot);
+    assertProjectionStatus(warningText);
     assert.match(line("archive-summary"), /PDF 1건/);
     let releaseDisconnect;
     disconnect = () => new Promise(resolve => { releaseDisconnect = resolve; });
     get("canvas-forget").click();
+    assertProjectionStatus("");
     assert.equal(line("comparison") + line("archive-summary") + line("external"), "", "retire old school receipts before the credential change finishes");
     assert.match(line("materials"), /자료 기록 1건/);
     const settingsGets = () => calls.filter(([u,m]) => u === "/api/settings/canvas" && m === "GET").length;
@@ -348,6 +398,7 @@ const choose = n => { get("course-choice").selectedIndex = n; get("course-choice
     assert.equal(names(), "같은 이름 · A<>");
     assert.match(visible("activity-list")[0], /A<> 과제/);
     assert.match(visible("library-list")[0], /A<> 자료/);
+    observer.disconnect();
     console.log("Course workspace: exact-key records, offline/auth/unknown, local recovery and explicit onboarding passed");
   } finally { w.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
