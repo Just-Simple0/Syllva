@@ -146,6 +146,23 @@ li > button, li > select { margin: .12rem .22rem .12rem 0; }
 #audio-preview { max-block-size: min(45vh, 24rem); overflow: auto; }
 #audio-run, #audio-import { color: var(--paper); background: var(--accent); border-color: var(--accent); }
 #audio-discard { margin-block-start: .5rem; }
+/* Submitted answers remain readable independently of current-scope explanations. */
+.practice-history-sheet, .practice-result-sheet {
+  margin-block-start: 1rem; padding: clamp(.8rem, 2vw, 1.25rem);
+  border: 1px solid var(--rule); border-radius: .65rem; background: var(--paper);
+}
+.practice-history-sheet h3, .practice-result-sheet h3 { margin-block-start: 0; }
+#practice-history li { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .65rem; }
+.practice-history-label { flex: 1 1 16rem; min-width: 0; }
+.practice-history-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
+.practice-score { color: var(--accent); font-size: 1.25rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.practice-question { border-block-start: 1px solid var(--rule); margin-block-start: .75rem; padding-block-start: .75rem; }
+.practice-question h4 { margin-block-end: .25rem; }
+.practice-detail { border-inline-start: .2rem solid var(--rule); padding-inline-start: .65rem; }
+.practice-detail pre { margin-block: .4rem; }
+.practice-filter { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+.practice-filter button[aria-pressed=true] { border-color: var(--accent); background: var(--tint); color: var(--accent); }
+#practice-back { margin-block-start: .8rem; }
 @media (max-width: 44rem) {
   :root { --nav-offset: .875rem; }
   body { display: block; }

@@ -18,20 +18,46 @@ const locators = [loc, { ...loc, start: 2, end: 2 }, { ...loc, start: 3, end: 3 
 const reviewed = process.argv[3] === "reviewed" ? [1, 2] : process.argv[3] === "mixed" ? [1] : [];
 const seals = [], drafts = [];
 const hostile = "<img src=x onerror=alert(1)>";
-let authored, pending, submitted, stale = false;
+let authored, pending, submitted, scope = "current", failAttempt = false, scopeReads = 0, requests = 0;
+
+// Pause the exact leg under test; Core responses deliberately retain the pre-change payload.
+let holdLeg = null, releaseLeg = null, finishReplacement = null;
+async function pause(leg) {
+  if (holdLeg === leg) await new Promise((resolve) => { releaseLeg = resolve; });
+}
+const replaceSource = () => doc.querySelector("#review-list button").click();
 
 w.fetch = async (url, init) => {
+  requests++;
   if (url === "/api/session") return response({ csrf: "synthetic", window_label: "main" });
+  if (url === "/api/intake/candidates") return response({ candidates: [
+    { name: "Synthetic", state: "NEEDS_REVIEW", replaces_material_id: loc.material_id, candidate_id: "replacement" },
+  ] });
+  if (url === "/api/library/items") return response({ items: [], courses: [] });
+  if (url === "/api/library/replacement/canvas-replacement" && init.method === "POST") {
+    const status = await new Promise((resolve) => { finishReplacement = resolve; });
+    return response({}, status);
+  }
   if (url === "/api/study/exams") return response({ exams: [
     { exam_id: "N-E01", title: "Mock", state: "CONFIRMED" },
   ] });
-  if (init.method === "GET" && url === route) return response({
-    current: !stale, revision: stale ? null : 1, authored: !!authored, pending: pending || null,
-    locators, attempts: submitted ? [{
-      attempt_id: "run", revision: 1, outcome: "WRONG", score: submitted.score,
-    }] : [],
-  });
-  if (init.method === "GET" && url === route + "/attempts/run") return response(submitted);
+  if (init.method === "GET" && url === route) {
+    scopeReads++;
+    await pause("scope");
+    if (scope === "unavailable") return response({}, 503);
+    return response({
+      current: scope !== "unconfirmed", revision: scope === "unconfirmed" ? null : scope === "changed" ? 2 : 1,
+      authored: !!authored, pending: pending || null,
+      locators, attempts: submitted ? [{
+        attempt_id: "run", revision: 1, outcome: "WRONG", score: submitted.score,
+      }] : [],
+    });
+  }
+  // Return the old payload even after a scope change: the view must independently fail closed.
+  if (init.method === "GET" && url === route + "/attempts/run") {
+    await pause("result");
+    return failAttempt ? response({}, 503) : response(submitted);
+  }
   if (init.method !== "POST") return response({}, 404);
   assert.equal(init.headers["X-Syllva-CSRF"], "synthetic");
   const body = JSON.parse(init.body);
@@ -67,12 +93,13 @@ w.fetch = async (url, init) => {
         correct_choice: 1, explanation: q.explanation, locator: loc, evidence: i === 1 ? "Exact excerpt" : null })),
     };
     pending = null;
+    await pause("submit");
     return response(submitted);
   }
   return response({}, 404);
 };
 const submit = (name) => get(name).dispatchEvent(new w.Event("submit", { cancelable: true }));
-w.eval(fs.readFileSync(path.join(folder, "app.js"), "utf8"));
+const mutations = w.eval(fs.readFileSync(path.join(folder, "app.js"), "utf8") + "\n;practiceScopeMutations");
 
 (async () => {
   await tick();
@@ -82,6 +109,7 @@ w.eval(fs.readFileSync(path.join(folder, "app.js"), "utf8"));
   get("exam").dispatchEvent(new w.Event("change"));
   await tick();
   assert.equal(get("author").hidden, false);
+  assert.match(get("history-state").textContent, /아직 제출한 기록이 없습니다/);
   function fill(text) {
     get("question").value = text;
     get("options").value = "A\nB";
@@ -164,16 +192,117 @@ w.eval(fs.readFileSync(path.join(folder, "app.js"), "utf8"));
   assert.ok(!get("attempt").textContent.includes(hostile));
   get("choices").querySelector('[name=practice-answer-Q1][value="1"]').click();
   get("choices").querySelector('[name=practice-answer-Q2][value="0"]').click();
+  holdLeg = "submit";
+  get("submit").focus();
   submit("attempt");
+  await tick();
+  assert.equal(typeof releaseLeg, "function");
+  replaceSource();
+  finishReplacement(200);
+  await tick();
+  holdLeg = null;
+  releaseLeg();
+  await tick();
+  assert.equal(doc.activeElement, get("result-heading"));
+  assert.match(get("feedback").textContent, /1 \/ 3/);
+  assert.equal(get("feedback").querySelector(".practice-detail"), null, "old submit ACK cannot authorize current details");
+  assert.match(get("result-state").textContent, /근거 자료를 다시 확인/);
+  get("history").querySelector("button").click();
   await tick();
   assert.match(get("feedback").textContent, /1 \/ 3/);
   for (const word of ["정답", "오답", "미응답", "Exact excerpt"]) assert.ok(get("feedback").textContent.includes(word));
   assert.equal(get("feedback").querySelector("img"), null, "review renders untrusted explanation as text");
-  stale = true;
-  get("history").querySelector("button").click();
+  const cards = () => Array.from(get("feedback").querySelectorAll(".practice-question"));
+  const checkRecord = () => {
+    assert.equal(get("feedback").hidden, false);
+    assert.match(get("feedback").querySelector(".practice-score").textContent, /1 \/ 3/);
+    assert.deepEqual(cards().map((row) => row.querySelector("h4").textContent),
+      ["1번 · 정답", "2번 · 오답", "3번 · 미응답"]);
+    assert.deepEqual(cards().map((row) => row.querySelector("p").textContent),
+      ["당시 선택: 2번", "당시 선택: 1번", "당시 선택: 선택하지 않음"]);
+  };
+  checkRecord();
+  const toggle = get("feedback").querySelector("button"), beforeFilter = requests;
+  toggle.focus();
+  toggle.click();
+  assert.equal(doc.activeElement, toggle);
+  assert.equal(toggle.getAttribute("aria-pressed"), "true");
+  assert.deepEqual(cards().map((row) => row.hidden), [true, false, true]);
+  assert.equal(get("feedback").querySelector("pre").textContent, "Exact excerpt");
+  toggle.click();
+  assert.ok(cards().every((row) => !row.hidden));
+  get("back").click();
+  assert.equal(doc.activeElement, get("history-heading"));
+  assert.equal(requests, beforeFilter, "filtering and focus navigation are projections only");
+
+  const stateNode = get("result-state");
+  async function open(mode, moveAway = false) {
+    scope = mode;
+    const button = get("history").querySelector("button");
+    button.focus();
+    button.click();
+    assert.match(stateNode.textContent, /불러오는 중/);
+    assert.equal(doc.activeElement, get("result-heading"));
+    if (moveAway) get("load").focus();
+    await tick();
+    assert.equal(doc.activeElement, moveAway ? get("load") : get("result-heading"));
+    assert.equal(get("result-state"), stateNode);
+  }
+  const checkMasked = () => {
+    checkRecord();
+    assert.equal(get("feedback").querySelector(".practice-detail"), null);
+    for (const text of [...texts, hostile, "Exact excerpt"]) assert.ok(!get("feedback").textContent.includes(text));
+  };
+  await open("current", true);
+  assert.equal(get("feedback").querySelectorAll("pre").length, 1);
+  replaceSource();
+  checkMasked(); // remove question, correct choice, explanation and excerpt from an already mounted result
+  assert.match(stateNode.textContent, /근거 자료를 다시 확인/);
+  await open("current"); // both reads see a mutation in progress
+  checkMasked();
+  finishReplacement(503); // unknown outcome must not restore the retained details
   await tick();
-  assert.match(get("feedback").textContent, /1 \/ 3/);
-  assert.ok(!get("feedback").textContent.includes("Exact excerpt"));
-  assert.ok(!get("feedback").textContent.includes(hostile));
+  checkMasked();
+  await open("current"); // fresh result and summary after the unknown mutation settle
+  assert.equal(get("feedback").querySelectorAll("pre").length, 1);
+  for (const leg of ["result", "scope"]) {
+    holdLeg = leg;
+    releaseLeg = null;
+    await open("current");
+    assert.equal(typeof releaseLeg, "function");
+    replaceSource();
+    finishReplacement(200);
+    await tick();
+    holdLeg = null;
+    releaseLeg();
+    await tick();
+    checkMasked();
+    assert.match(stateNode.textContent, /근거 자료를 다시 확인/);
+    await open("current");
+    assert.equal(get("feedback").querySelectorAll("pre").length, 1);
+  }
+  await open("changed");
+  checkMasked();
+  assert.match(stateNode.textContent, /제출 당시.*1차.*현재 확정 범위.*2차.*달라/);
+  // A failed or skipped fresh read is not a second observation of the previously verified mismatch.
+  await open("unavailable");
+  checkMasked();
+  assert.match(stateNode.textContent, /현재 시험 범위를 확인하지 못/);
+  assert.doesNotMatch(stateNode.textContent, /달라|변경|확정된 시험 범위가 없어/);
+  const previousReads = scopeReads;
+  mutations.add("N-E01");
+  await open("current");
+  mutations.delete("N-E01");
+  assert.equal(scopeReads, previousReads);
+  checkMasked();
+  assert.match(stateNode.textContent, /현재 시험 범위를 확인하지 못/);
+  await open("unconfirmed");
+  checkMasked();
+  assert.match(stateNode.textContent, /현재 확정된 시험 범위가 없어/);
+  failAttempt = true;
+  await open("current");
+  assert.equal(get("feedback").hidden, true);
+  assert.match(stateNode.textContent, /이 제출 결과를 불러오지 못/);
+  assert.equal(get("feedback").textContent, "");
   dom.window.close();
 })().catch((error) => { console.error(error); dom.window.close(); process.exitCode = 1; });
