@@ -102,10 +102,18 @@ li > button, li > select { margin: .12rem .22rem .12rem 0; }
 }
 /* Course overview stays useful without opening Canvas management. */
 .workspace > .course-sheet {
-  border: 1px solid var(--rule); background: var(--paper);
+  border: 1px solid var(--rule); background: var(--paper); border-radius: .65rem;
   padding-block: 1rem; padding-inline: clamp(.85rem, 2.5vw, 1.5rem); margin-block: .4rem 1.4rem;
 }
 #course-choice { display: block; inline-size: min(100%, 32rem); margin-block: .25rem .75rem; }
+.course-evidence { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: .7rem; margin-block: .8rem; }
+.course-evidence > section { min-width: 0; padding: .8rem 1rem; background: var(--page); border: 1px solid var(--rule); border-radius: .55rem; }
+.course-evidence h3 { margin: 0 0 .5rem; }
+.course-evidence p { margin: .35rem 0 0; }
+/* Keep the status exposed before text arrives, without an empty callout. */
+.course-notice { margin: 0; }
+.course-notice:not(:empty) { margin-block: .65rem; border-inline-start: 3px solid var(--accent); padding-inline-start: .5rem; font-weight: 600; }
+.course-evidence .section-note:empty { display: none; }
 .course-state { color: var(--accent); font-weight: 650; margin-block-end: .15rem; }
 .course-actions, .course-tools { display: flex; flex-wrap: wrap; gap: .45rem; margin-block-start: .7rem; }
 .course-tools { border-block-start: 1px solid var(--rule); padding-block-start: .7rem; }
