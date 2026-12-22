@@ -72,7 +72,7 @@
         </div>
         <!-- Keep this status mounted and exposed even before the course catalog is ready. -->
         <p id="course-projection" class="course-notice" role="status" aria-atomic="true"></p>
-        <div class="course-tools"><button type="button" id="course-reload">로컬 기록 새로고침</button><button type="button" data-jump="canvas-heading">Canvas 연결·관리</button></div>
+        <div class="course-tools"><button type="button" data-jump="audio-heading">녹음 파일 전사</button><button type="button" id="course-reload">로컬 기록 새로고침</button><button type="button" data-jump="canvas-heading">Canvas 연결·관리</button></div>
         <p id="course-network-state" class="section-note" role="status"></p>
       </section>
       <section id="activities-section"><h2 id="activities-heading" tabindex="-1">과제</h2>
@@ -108,40 +108,52 @@
     <section id="upload-section"><h2 id="upload-heading" tabindex="-1">자료 추가</h2>
       <form id="upload-form"><label>파일 <input id="upload-file" type="file"></label><label>과목 키(선택) <input id="upload-course" type="text" placeholder="예: MATH"></label>
         <button type="submit">추가</button></form></section>
-    <section id="audio-section"><h2 id="audio-heading" tabindex="-1">녹음 파일 전사</h2>
-      <p>기존 MP3, AAC M4A 또는 WAV(16 kHz, 16비트, 모노 PCM)를 전사합니다. 새로 녹음하지 않습니다.</p>
-      <p>파일 크기 200 MiB 이하, 재생 시간 120분 이하를 모두 충족해야 합니다. WAV는 약 109분이면 크기 한도에 도달합니다.</p>
-      <p id="audio-model-status" role="status" tabindex="-1"></p>
-      <button type="button" id="audio-model-retry" hidden>음성 모델 상태 다시 확인</button>
-      <div id="audio-setup" role="group" aria-label="한국어 음성 모델 설정" hidden>
-        <h3 id="audio-setup-heading" tabindex="-1">한국어 음성 모델 관리</h3>
-        <p id="audio-setup-info">전사를 쓰려면 Hugging Face에서 BuzzASR 한국어 음성 모델(1.65 GB)을 한 번 다운로드하세요. 녹음 파일과 학습 자료는 전송하지 않습니다. 받지 않아도 다른 기능을 사용할 수 있습니다.</p>
-        <p id="audio-setup-status" role="status" tabindex="-1"></p>
-        <p id="audio-setup-feedback" role="status"></p>
-        <span id="audio-setup-progress" role="progressbar" aria-label="음성 모델 다운로드 진행률" aria-live="off" aria-valuemin="0" aria-valuemax="100" hidden></span>
-        <button type="button" id="audio-setup-install" hidden>음성 모델 다운로드</button>
-        <button type="button" id="audio-setup-skip" hidden>나중에 받기</button>
-        <button type="button" id="audio-setup-cancel" hidden>다운로드 취소</button>
-        <button type="button" id="audio-setup-remove" aria-expanded="false" aria-controls="audio-setup-confirmation" hidden>모델 삭제…</button>
-        <div id="audio-setup-confirmation" hidden>
-          <p id="audio-setup-warning">Syllva가 설치한 한국어 음성 모델(1.65 GB)만 삭제합니다. 전사하려면 모델을 다시 받아야 합니다. 녹음·전사문·학습 자료와 외부 모델 파일은 그대로 유지됩니다.</p>
-          <button type="button" id="audio-setup-keep">모델 유지</button>
-          <button type="button" id="audio-setup-confirm" aria-describedby="audio-setup-warning">이 기기의 모델 삭제</button>
+    <section id="audio-section" class="audio-sheet" aria-labelledby="audio-heading">
+      <h2 id="audio-heading" tabindex="-1">녹음 파일 전사</h2>
+      <p class="section-note">이미 녹음한 강의 파일을 이 기기에서 전사합니다. 새로 녹음하거나 외부로 보내지 않습니다.</p>
+      <div class="audio-step">
+        <h3><span class="audio-step-number" aria-hidden="true">01</span> 모델 준비</h3>
+        <p id="audio-model-status" role="status" tabindex="-1"></p>
+        <button type="button" id="audio-model-retry" hidden>음성 모델 상태 다시 확인</button>
+        <div id="audio-setup" role="group" aria-label="한국어 음성 모델 설정" hidden>
+          <p id="audio-setup-heading" class="audio-subtitle" role="heading" aria-level="4" tabindex="-1">한국어 음성 모델 관리</p>
+          <p id="audio-setup-info">전사를 쓰려면 Hugging Face에서 BuzzASR 한국어 음성 모델(1.65 GB)을 한 번 다운로드하세요. 녹음 파일과 학습 자료는 전송하지 않습니다. 받지 않아도 다른 기능을 사용할 수 있습니다.</p>
+          <p id="audio-setup-status" role="status" tabindex="-1"></p>
+          <p id="audio-setup-feedback" role="status"></p>
+          <span id="audio-setup-progress" role="progressbar" aria-label="음성 모델 다운로드 진행률" aria-live="off" aria-valuemin="0" aria-valuemax="100" hidden></span>
+          <button type="button" id="audio-setup-install" hidden>음성 모델 다운로드</button>
+          <button type="button" id="audio-setup-skip" hidden>나중에 받기</button>
+          <button type="button" id="audio-setup-cancel" hidden>다운로드 취소</button>
+          <button type="button" id="audio-setup-remove" aria-expanded="false" aria-controls="audio-setup-confirmation" hidden>모델 삭제…</button>
+          <div id="audio-setup-confirmation" hidden>
+            <p id="audio-setup-warning">Syllva가 설치한 한국어 음성 모델(1.65 GB)만 삭제합니다. 전사하려면 모델을 다시 받아야 합니다. 녹음·전사문·학습 자료와 외부 모델 파일은 그대로 유지됩니다.</p>
+            <button type="button" id="audio-setup-keep">모델 유지</button>
+            <button type="button" id="audio-setup-confirm" aria-describedby="audio-setup-warning">이 기기의 모델 삭제</button>
+          </div>
         </div>
       </div>
-      <p id="audio-status" role="status">전사 설정을 확인하는 중…</p>
-      <form id="audio-form" hidden>
-        <label>녹음 파일 <input id="audio-file" type="file" accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4" required></label>
-        <label>언어 <select id="audio-language"><option value="ko">한국어</option><option value="auto">자동 감지</option><option value="en">영어</option></select></label>
-        <button id="audio-run" type="submit">로컬 전사</button>
-      </form>
-      <div id="audio-preview-panel" hidden>
-        <h3>전사 초안 미리보기</h3>
-        <p id="audio-preview-note"></p>
-        <pre id="audio-preview"></pre>
-        <button id="audio-import" type="button">전사문 가져오기</button>
+      <div class="audio-step">
+        <h3><span class="audio-step-number" aria-hidden="true">02</span> 녹음 파일 선택</h3>
+        <p class="section-note" id="audio-file-hint">MP3, AAC M4A 또는 WAV · 파일당 200 MiB 이하, 120분 이하</p>
+        <details class="audio-format"><summary>WAV 파일 조건</summary><p>16 kHz, 16비트, 모노 PCM WAV를 사용하세요. 약 109분이면 크기 한도에 도달합니다.</p></details>
+        <form id="audio-form" hidden>
+          <label>녹음 파일 <input id="audio-file" type="file" accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4" aria-describedby="audio-file-hint" required></label>
+          <label>언어 <select id="audio-language"><option value="ko">한국어</option><option value="auto">자동 감지</option><option value="en">영어</option></select></label>
+          <button id="audio-run" type="submit">이 기기에서 전사 시작</button>
+        </form>
       </div>
-      <button id="audio-discard" type="button" hidden>초안 버리기</button>
+      <div class="audio-step audio-result">
+        <h3><span class="audio-step-number" aria-hidden="true">03</span> 작업 상태와 결과</h3>
+        <p id="audio-status" role="status" aria-atomic="true" tabindex="-1">전사 작업을 확인하는 중입니다.</p>
+        <div id="audio-next-action"></div>
+        <div id="audio-preview-panel" hidden>
+          <p id="audio-preview-heading" class="audio-subtitle" role="heading" aria-level="4">전사 초안 미리보기</p>
+          <p id="audio-preview-note" class="section-note"></p>
+          <pre id="audio-preview" role="region" aria-labelledby="audio-preview-heading" tabindex="0"></pre>
+          <button id="audio-import" type="button">전사문 가져오기</button>
+        </div>
+        <button id="audio-discard" type="button" hidden>초안 버리기</button>
+      </div>
     </section>
     <section id="review-section"><h2>확인 필요</h2><ul id="review-list"></ul></section>
     <section id="library-section"><h2 id="library-items-heading" tabindex="-1">라이브러리</h2>
