@@ -2438,6 +2438,8 @@ function bindPractice() {
   const exam = get("exam"), status = get("status"), author = get("author"), locator = get("locator");
   const startButton = get("start"), attemptForm = get("attempt"), choices = get("choices");
   const feedback = get("feedback"), history = get("history");
+  const historyActions = new WeakMap();
+  const sourceRecheck = "근거 자료를 다시 확인해야 해 저장된 채점과 선택만 표시합니다. 제출 기록에서 결과 보기를 다시 선택하세요.";
   let turn = 0, examListTurn = 0, activeExam = "", snapshot = null, attemptId = null, busy = false;
   let submissionUnknown = false, retainedInput = null, stagedQuestions = [], activePrompts = [];
   const authorFields = ["question", "options", "correct", "explanation"];
@@ -2453,15 +2455,32 @@ function bindPractice() {
     return node;
   }
 
-  function clearFeedback() {
+  function setText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  function clearFeedback(message = "문제를 제출하거나 위 기록에서 결과 보기를 선택하세요.") {
+    // Keep the heading and live status mounted; never announce a whole excerpt.
+    if (feedback.contains(document.activeElement) || document.activeElement === get("back")) {
+      get("result-heading").focus({ preventScroll: true });
+    }
     clear(feedback);
     feedback.hidden = true;
+    get("back").hidden = true;
+    setText(get("result-state"), message);
+  }
+
+  function updateHistoryActions() {
+    startButton.disabled = !!attemptId;
+    for (const button of history.querySelectorAll("button")) button.disabled = !!attemptId;
+    get("history-pending").hidden = !attemptId || !history.querySelector("button");
   }
 
   function clearAttempt() {
     attemptId = null;
     activePrompts = [];
     submissionUnknown = false;
+    updateHistoryActions();
     attemptForm.hidden = true;
     get("prompt").textContent = "";
     clear(choices);
@@ -2476,37 +2495,91 @@ function bindPractice() {
     return { CORRECT: "정답", WRONG: "오답", UNANSWERED: "미응답", PENDING: "제출 전" }[outcome] || "제출 전";
   }
 
-  function appendReview(parent, outcome, details) {
-    if (!details) return;
-    parent.appendChild(el("p", "정답: " + (details.correct_choice + 1) + "번"));
-    parent.appendChild(el("p", details.explanation));
-    if (outcome === "WRONG" && typeof details.evidence === "string" && details.evidence) {
-      if (details.locator) parent.appendChild(el("p", "근거: " + locatorLabel(details.locator)));
-      parent.appendChild(el("pre", details.evidence));
-    }
+  function withholdDetails(message) {
+    // The original grade, selections, filter and keyboard position belong to the saved attempt.
+    // The question text, correct choice, explanation and excerpt belong to the current proof.
+    for (const detail of feedback.querySelectorAll(".practice-detail")) detail.remove();
+    setText(get("result-state"), message);
   }
 
-  function renderFeedback(result) {
-    clearFeedback();
-    if (result.score && Array.isArray(result.results)) {
-      feedback.appendChild(el("p", "점수: " + result.score.correct + " / " + result.score.total));
-      for (const [index, answer] of result.results.entries()) {
-        const section = el("section");
-        const details = Array.isArray(result.feedback) ? result.feedback[index] : null;
-        section.appendChild(el("h4", (index + 1) + "번 · " + outcomeLabel(answer.outcome)));
-        if (Number.isInteger(answer.selected_choice))
-          section.appendChild(el("p", "선택: " + (answer.selected_choice + 1) + "번"));
-        if (details?.question_id === answer.question_id) {
-          section.appendChild(el("p", details.question));
-          appendReview(section, answer.outcome, details);
-        }
-        feedback.appendChild(section);
+  function appendReview(parent, outcome, details, mock) {
+    const review = el("div");
+    review.className = "practice-detail";
+    if (mock && typeof details.question === "string") review.appendChild(el("p", details.question));
+    review.append(el("p", "정답: " + (details.correct_choice + 1) + "번"), el("p", "해설: " + details.explanation));
+    if (outcome === "WRONG") {
+      if (typeof details.evidence === "string" && details.evidence) {
+        if (details.locator) review.appendChild(el("p", "근거: " + locatorLabel(details.locator)));
+        review.appendChild(el("pre", details.evidence));
+      } else {
+        review.appendChild(el("p", "이 오답에 표시할 근거 원문이 없습니다."));
       }
-    } else {
-      feedback.appendChild(el("p", outcomeLabel(result.outcome)));
-      appendReview(feedback, result.outcome, result.feedback);
     }
+    parent.appendChild(review);
+  }
+
+  function resultEpoch() { return noteSourceMutations ? null : sourceEpoch; }
+
+  function renderVerifiedResult(result, checked, atRead) {
+    // Only the scope returned by this read may unlock the already-projected feedback.
+    // A missing read, including a suspended one, is not proof of a changed revision.
+    const validRevision = (value) => Number.isSafeInteger(value) && value > 0;
+    const stable = atRead !== null && atRead === sourceEpoch && !noteSourceMutations && !sourceUncertain;
+    const known = stable && checked?.current === true && validRevision(checked.revision) && validRevision(result.revision);
+    const same = known && checked.revision === result.revision;
+    const mock = result.score && Array.isArray(result.results);
+    const answers = mock ? result.results : [result];
+    const rows = [];
+    let hasDetails = false;
+    for (const [index, answer] of answers.entries()) {
+      const section = el("section");
+      section.className = "practice-question";
+      section.appendChild(el("h4", (index + 1) + "번 · " + outcomeLabel(answer.outcome)));
+      const choice = Number.isInteger(answer.selected_choice) ? (answer.selected_choice + 1) + "번"
+        : answer.selected_choice === null ? "선택하지 않음" : "확인할 수 없음";
+      section.appendChild(el("p", "당시 선택: " + choice));
+      const details = same && (mock ? result.feedback?.[index] : result.feedback);
+      if (details && (!mock || (Array.isArray(result.feedback) && details.question_id === answer.question_id))
+        && Number.isInteger(details.correct_choice) && typeof details.explanation === "string") {
+        appendReview(section, answer.outcome, details, mock);
+        hasDetails = true;
+      }
+      rows.push(section);
+    }
+    let message;
+    if (!stable) message = sourceRecheck;
+    else if (known && !same) message = "제출 당시 시험 범위(" + result.revision + "차)와 현재 확정 범위("
+      + checked.revision + "차)가 달라 정답 번호·해설·근거는 표시하지 않습니다.";
+    else if (checked?.current === false) message = "현재 확정된 시험 범위가 없어 정답 번호·해설·근거는 표시하지 않습니다.";
+    else if (!same) message = "현재 시험 범위를 확인하지 못했습니다. 저장된 채점과 선택만 표시합니다.";
+    else message = hasDetails ? "당시 선택과 채점을 먼저 보고, 현재 확정 범위에서 확인된 해설을 읽으세요."
+      : "이 기록의 해설을 확인할 수 없어 저장된 채점과 선택만 표시합니다.";
+    clearFeedback(message);
+    if (mock) {
+      const score = el("p", "점수: " + result.score.correct + " / " + result.score.total);
+      score.className = "practice-score";
+      feedback.appendChild(score);
+    }
+    const wrong = answers.filter((answer) => answer.outcome === "WRONG").length;
+    if (wrong > 0 && wrong < answers.length) {
+      const filter = el("div"), toggle = el("button", "오답만 보기", { type: "button" });
+      const count = el("span", "전체 " + answers.length + "문항");
+      filter.className = "practice-filter";
+      count.className = "section-note";
+      count.setAttribute("role", "status");
+      toggle.setAttribute("aria-pressed", "false");
+      toggle.addEventListener("click", () => {
+        const onlyWrong = toggle.getAttribute("aria-pressed") === "false";
+        toggle.setAttribute("aria-pressed", String(onlyWrong));
+        rows.forEach((row, i) => { row.hidden = onlyWrong && answers[i].outcome !== "WRONG"; });
+        count.textContent = onlyWrong ? "오답 " + wrong + "문항 · 점수는 전체 기준" : "전체 " + rows.length + "문항";
+      });
+      filter.append(toggle, count);
+      feedback.appendChild(filter);
+    }
+    feedback.append(...rows);
     feedback.hidden = false;
+    get("back").hidden = false;
   }
 
   function sameLocator(left, right) {
@@ -2591,6 +2664,7 @@ function bindPractice() {
   notifyPracticeSource = (known = true) => {
     ++sourceEpoch;
     if (!known) sourceUncertain = true;
+    if (!feedback.hidden) withholdDetails(sourceRecheck);
     clearDraftContext();
     updateDraftAvailability();
   };
@@ -2600,7 +2674,6 @@ function bindPractice() {
     updateDraftAvailability();
     author.hidden = !snapshot?.current || snapshot.authored || !snapshot.locators.length;
     startButton.hidden = !snapshot?.current || !snapshot.authored;
-    get("history-heading").hidden = !snapshot?.attempts.length;
     get("locator-limit").hidden = author.hidden || !snapshot.locators_truncated;
     clear(locator);
     locator.appendChild(option("근거 구간 선택", ""));
@@ -2614,23 +2687,43 @@ function bindPractice() {
       appliedDraft = null;
     }
     renderStagedQuestions();
+    const previous = historyActions.get(document.activeElement);
+    let replacement;
     clear(history);
-    if (snapshot?.attempts_truncated) history.appendChild(el("li", "최근 제출한 결과 50건만 표시합니다."));
+    if (snapshot) {
+      const n = snapshot.attempts.length;
+      const state = snapshot.attempts_truncated ? "최근 제출한 결과 50건만 표시합니다."
+        : n ? "최근 제출한 순서로 " + n + "건을 표시합니다." : "이 시험에는 아직 제출한 기록이 없습니다.";
+      setText(get("history-state"), state);
+    }
     for (const [index, row] of (snapshot?.attempts || []).entries()) {
-      const item = el("li", (index + 1) + ". " + (row.score ? row.score.correct + " / " + row.score.total : outcomeLabel(row.outcome))
-        + (row.retry_of ? " · 재시도" : "") + " · 범위 " + row.revision + "차");
+      const item = el("li"), actions = el("span");
+      const label = el("span", (index + 1) + ". " + (row.score ? row.score.correct + " / " + row.score.total : outcomeLabel(row.outcome))
+        + (row.retry_of ? " · 재시도" : "") + " · 제출 당시 범위 " + row.revision + "차");
+      label.className = "practice-history-label";
+      actions.className = "practice-history-actions";
+      item.append(label, actions);
+      const addAction = (button, kind) => {
+        historyActions.set(button, { id: row.attempt_id, kind });
+        if (previous?.id === row.attempt_id && previous.kind === kind) replacement = button;
+        actions.appendChild(button);
+      };
       if (["WRONG", "CORRECT", "UNANSWERED"].includes(row.outcome)) {
-        const review = el("button", " 결과 보기", { type: "button" });
-        review.addEventListener("click", () => reviewAttempt(row.attempt_id));
-        item.appendChild(review);
+        const review = el("button", "결과 보기", { type: "button" });
+        review.setAttribute("aria-label", "최근 " + (index + 1) + "번째 제출 결과 보기");
+        review.addEventListener("click", () => reviewAttempt(row.attempt_id, review));
+        addAction(review, "review");
         if (snapshot.current && snapshot.authored && row.revision === snapshot.revision) {
-          const retry = el("button", " 재시도", { type: "button" });
-          retry.addEventListener("click", () => startAttempt(row.attempt_id));
-          item.appendChild(retry);
+          const retry = el("button", "재시도", { type: "button" });
+          retry.setAttribute("aria-label", "최근 " + (index + 1) + "번째 제출 재시도");
+          retry.addEventListener("click", () => startAttempt(row.attempt_id, retry));
+          addAction(retry, "retry");
         }
       }
       history.appendChild(item);
     }
+    updateHistoryActions();
+    if (previous) (replacement && !replacement.disabled ? replacement : get("history-heading")).focus({ preventScroll: true });
   }
 
   function answerGroup(prompt, container, name) {
@@ -2650,7 +2743,7 @@ function bindPractice() {
     container.appendChild(skip);
   }
 
-  function showAttempt(attempt) {
+  function showAttempt(attempt, trigger) {
     if (!attempt || typeof attempt.attempt_id !== "string") return;
     const prompts = Array.isArray(attempt.prompts) ? attempt.prompts : [attempt.prompt];
     if (!prompts.length || prompts.length > 10 || prompts.some((item, index) =>
@@ -2676,6 +2769,8 @@ function bindPractice() {
       }
     }
     attemptForm.hidden = false;
+    if (trigger && document.activeElement === trigger) get("prompt").focus();
+    updateHistoryActions();
   }
 
   function retainPracticeInput() {
@@ -2715,15 +2810,25 @@ function bindPractice() {
     }
   }
 
-  async function readSnapshot(expected, keepMissingPending = false) {
+  async function readSnapshot(expected, keepMissingPending = false, trigger = null) {
     if (practiceScopeMutations.has(activeExam)) {
+      setText(get("history-state"), "시험 범위를 저장한 뒤 제출 기록을 다시 확인하세요.");
       show("시험 범위를 저장하는 중입니다. 끝난 뒤 다시 확인하세요.");
       return;
     }
     const previousSourceEpoch = sourceEpoch;
-    const result = await api("GET", base());
-    if (!isCurrent(expected)) return;
-    if (!result.ok) throw new Error("practice unavailable");
+    let result;
+    try {
+      result = await api("GET", base());
+      if (!isCurrent(expected)) return;
+      if (!result.ok) throw new Error("practice unavailable");
+    } catch (error) {
+      if (isCurrent(expected)) {
+        setText(get("history-state"), "제출 기록을 새로 확인하지 못했습니다. 시험 목록을 다시 불러오세요.");
+        if (!feedback.hidden) withholdDetails("현재 시험 범위를 확인하지 못했습니다. 저장된 채점과 선택만 표시합니다.");
+      }
+      throw error;
+    }
     if (!noteSourceMutations && previousSourceEpoch === sourceEpoch) sourceUncertain = false;
     const next = result.data;
     if (!next.current || snapshot?.revision !== next.revision) {
@@ -2731,31 +2836,28 @@ function bindPractice() {
       appliedDraft = null;
       stagedQuestions = [];
       clearAttempt();
-      clearFeedback();
+      if (!feedback.hidden) clearFeedback();
     }
     snapshot = next;
-    if (snapshot.current && snapshot.pending) showAttempt(snapshot.pending);
+    if (snapshot.current && snapshot.pending) showAttempt(snapshot.pending, trigger);
     else if (!keepMissingPending) clearAttempt();
     renderSnapshot();
     restorePracticeInput();
     if (!snapshot.current) show("현재 확정된 범위가 없습니다. 이전 시도 기록은 볼 수 있습니다.");
     else if (!snapshot.authored && !snapshot.locators.length) show("선택할 수 있는 근거 구간이 없습니다.");
+    return next;
   }
 
-  function renderVerifiedResult(result) {
-    renderFeedback(snapshot?.current && snapshot.revision === result.revision
-      ? result : { ...result, feedback: null });
-  }
-
-  async function refreshAfterWrite(expected, saved, result = null) {
+  async function refreshAfterWrite(expected, saved, result = null, atRead = null) {
+    if (result) clearFeedback("저장된 결과의 시험 범위를 확인하는 중입니다.");
     try {
-      await readSnapshot(expected);
+      const checked = await readSnapshot(expected);
       if (!isCurrent(expected)) return;
-      if (result) renderVerifiedResult(result);
+      if (result && !attemptId) renderVerifiedResult(result, checked, atRead);
       show(saved);
     } catch {
       if (!isCurrent(expected)) return;
-      if (result) renderFeedback({ ...result, feedback: null });
+      if (result && !attemptId) renderVerifiedResult(result, null, atRead);
       show(saved + " 화면을 새로 고치지 못했습니다. 시험 목록을 다시 불러오세요.");
     }
   }
@@ -2767,6 +2869,8 @@ function bindPractice() {
     }
     appliedDraft = null;
     activeExam = exam.value;
+    setText(get("history-state"), activeExam ? "이 시험의 제출 기록을 불러오는 중입니다."
+      : "시험을 선택하면 이 기기에 저장한 제출 기록을 볼 수 있습니다.");
     busy = false;
     snapshot = null;
     author.reset();
@@ -2796,6 +2900,7 @@ function bindPractice() {
     clearAttempt();
     clearFeedback();
     renderSnapshot();
+    setText(get("history-state"), "시험 범위를 다시 확인한 뒤 제출 기록을 표시합니다.");
     show("시험 범위가 바뀌었을 수 있습니다. 시험 목록에서 확인하세요.");
   };
 
@@ -2817,6 +2922,7 @@ function bindPractice() {
     if (busy) return;
     const expectedList = ++examListTurn;
     const expectedSelection = turn;
+    show("시험 목록을 불러오는 중입니다.");
     try {
       const result = await api("GET", "/api/study/exams");
       if (expectedList !== examListTurn || expectedSelection !== turn || busy) return;
@@ -2838,6 +2944,7 @@ function bindPractice() {
         await selectExam();
       }
       if (!rows.length) show("등록한 시험이 없습니다.");
+      else if (!activeExam) show("복습할 시험을 선택하세요.");
     } catch {
       if (expectedList === examListTurn && expectedSelection === turn) show("시험 목록을 불러올 수 없습니다.");
     }
@@ -3006,7 +3113,7 @@ function bindPractice() {
     });
   });
 
-  function startAttempt(retryOf) {
+  function startAttempt(retryOf, trigger) {
     if (!snapshot?.current || !snapshot.authored || attemptId) return;
     void run(async (expected) => {
       clearFeedback();
@@ -3016,7 +3123,7 @@ function bindPractice() {
       } catch {
         if (!isCurrent(expected)) return;
         try {
-          await readSnapshot(expected);
+          await readSnapshot(expected, false, trigger);
         } catch {
           // The start may have committed. Only a later safe read can recover it.
         }
@@ -3026,16 +3133,17 @@ function bindPractice() {
       if (!isCurrent(expected)) return;
       if (!result.ok) throw new Error("start refused");
       author.reset();
-      showAttempt(result.data);
+      showAttempt(result.data, trigger);
     });
   }
-  startButton.addEventListener("click", () => startAttempt(null));
+  startButton.addEventListener("click", () => startAttempt(null, startButton));
 
   function wasGraded(data, id) {
     return data?.attempt_id === id && ["WRONG", "CORRECT", "UNANSWERED"].includes(data.outcome);
   }
 
   async function reconcileSubmit(expected, id) {
+    const atRead = resultEpoch();
     let found;
     try {
       found = await api("GET", attemptPath(id));
@@ -3044,8 +3152,9 @@ function bindPractice() {
     }
     if (!isCurrent(expected)) return;
     if (found?.ok && wasGraded(found.data, id)) {
+      if (attemptForm.contains(document.activeElement)) get("result-heading").focus();
       clearAttempt();
-      await refreshAfterWrite(expected, "채점 결과를 저장했습니다.", found.data);
+      await refreshAfterWrite(expected, "채점 결과를 저장했습니다.", found.data, atRead);
       return;
     }
     try {
@@ -3072,6 +3181,7 @@ function bindPractice() {
         [input.name.slice("practice-answer-".length), input.value ? Number(input.value) : null])) }
       : { selected_choice: pick ? Number(pick) : null };
     void run(async (expected) => {
+      const atRead = resultEpoch();
       let result;
       try {
         result = await api("POST", attemptPath(id) + "/submit", submitted);
@@ -3084,26 +3194,32 @@ function bindPractice() {
         await reconcileSubmit(expected, id);
         return;
       }
+      if (attemptForm.contains(document.activeElement)) get("result-heading").focus();
       clearAttempt();
-      await refreshAfterWrite(expected, "채점 결과를 저장했습니다.", result.data);
+      await refreshAfterWrite(expected, "채점 결과를 저장했습니다.", result.data, atRead);
     });
   });
 
-  function reviewAttempt(id) {
+  function reviewAttempt(id, trigger) {
     if (attemptId) return;
     void run(async (expected) => {
-      clearFeedback();
-      const result = await api("GET", attemptPath(id));
-      if (!isCurrent(expected)) return;
-      if (!result.ok || !wasGraded(result.data, id)) throw new Error("attempt unavailable");
+      const atRead = resultEpoch();
+      clearFeedback("저장된 제출 결과를 불러오는 중입니다.");
+      if (document.activeElement === trigger) get("result-heading").focus();
+      let result;
       try {
-        await readSnapshot(expected);
-        if (isCurrent(expected) && !attemptId) renderVerifiedResult(result.data);
+        result = await api("GET", attemptPath(id));
+        if (!isCurrent(expected)) return;
+        if (!result.ok || !wasGraded(result.data, id)) throw new Error("attempt unavailable");
       } catch {
-        if (isCurrent(expected)) {
-          renderFeedback({ ...result.data, feedback: null });
-          show("결과는 확인했지만 현재 시험 범위를 확인할 수 없습니다.");
-        }
+        if (isCurrent(expected)) clearFeedback("이 제출 결과를 불러오지 못했습니다. 기록에서 결과 보기를 다시 선택하세요.");
+        return;
+      }
+      try {
+        const checked = await readSnapshot(expected);
+        if (isCurrent(expected) && !attemptId) renderVerifiedResult(result.data, checked, atRead);
+      } catch {
+        if (isCurrent(expected) && !attemptId) renderVerifiedResult(result.data, null, atRead);
       }
     });
   }

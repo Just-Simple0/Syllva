@@ -360,7 +360,7 @@ def test_mock_seal_checks_each_reviewed_basis_before_writing(confirmed_mock, v2_
 
 
 def test_mock_exam_grades_three_questions_and_fences_stale_feedback(confirmed_mock, v2_db, monkeypatch):
-    exam, revision, drafts, draft, _, fresh, other = confirmed_mock
+    exam, revision, drafts, draft, confirm, fresh, other = confirmed_mock
     main = fresh()
     path = "/api/study/practice/" + exam
     locators = sorted(main.get(path).json()["locators"], key=lambda loc: loc["start"])
@@ -423,3 +423,7 @@ def test_mock_exam_grades_three_questions_and_fences_stale_feedback(confirmed_mo
     assert reread.post(path + "/attempts/" + retry["attempt_id"] + "/submit", json={"choices": choices}).status_code == 409
     stale = reread.get(row).json()
     assert stale["feedback"] is None and stale["results"] == result["results"] and stale["score"] == result["score"]
+    confirm()  # The new, synthetically confirmed scope must not promote an old result's explanations.
+    changed = reread.get(path).json()
+    assert changed["current"] and changed["revision"] == revision + 1
+    assert reread.get(row).json() == stale
