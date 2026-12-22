@@ -130,6 +130,50 @@ async function rejectedWrite(action, code) {
     assert.equal(calls.length, 1);
   } finally { page.window.close(); }
 }
+// Chromium drops focus to the document when a focused button is disabled.
+// jsdom may retain it, so model the same fallback while the write is pending.
+async function retryableFinish(action, navigation) {
+  const page = new JSDOM(html, { url: "http://syllva.localhost/#synthetic", runScripts: "outside-only" });
+  const win = page.window, doc = win.document, get = id => doc.getElementById("audio-" + id);
+  let resolveWrite, writes = 0, reads = 0;
+  try {
+    win.fetch = async (url, init) => {
+      if (url === "/api/session") return route({ window_label: "main", csrf: "synthetic" });
+      if (url === "/api/transcription" && init.method === "GET") return route({
+        enabled: true, model_state: "FIXED_MODEL_READY", max_bytes: 200 * 1048576,
+        max_seconds: 7200, job_id: "existing"
+      });
+      if (url === "/api/transcription/existing" && init.method === "GET") {
+        reads++;
+        return route({ state: "READY", preview, truncated: false });
+      }
+      if (init.method === (action === "import" ? "POST" : "DELETE") &&
+          url === "/api/transcription/existing" + (action === "import" ? "/import" : "")) {
+        writes++;
+        return new Promise(resolve => { resolveWrite = resolve; });
+      }
+      return route({ error: "NOT_FOUND" }, 404);
+    };
+    win.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
+    await tick();
+    const button = get(action);
+    button.focus(); button.click();
+    assert.ok(button.disabled);
+    button.blur();
+    if (navigation) {
+      doc.querySelector('#workspace-nav [data-jump="study-heading"]').click();
+      if (navigation === "then-blur") doc.activeElement.blur();
+    }
+    const elsewhere = doc.activeElement;
+    resolveWrite(route({ error: "BUSY" }, 409));
+    await tick();
+    assert.equal(writes, 1);
+    assert.equal(reads, 2); // initial preview + read-only reconciliation
+    assert.equal(button.disabled, false);
+    assert.equal(get("preview-panel").hidden, false);
+    assert.equal(doc.activeElement, navigation ? elsewhere : button);
+  } finally { page.window.close(); }
+}
 const fixedReply = (model_state) => route({ model_state, enabled: model_state === "FIXED_MODEL_READY",
   job_id: null, max_bytes: 200 * 1048576, max_seconds: 7200 });
 modelReplies.push(fixedReply("FIXED_MODEL_CHECKING"));
@@ -417,6 +461,9 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     studyJump.click();
     confirmRow(sameNames); await tick();
     assert.equal(doc.activeElement, elsewhere);
+    assert.equal(node("review"), follow);
+    assert.match(live.textContent, /가져왔습니다.*직접 확인/);
+    assert.doesNotMatch(live.textContent, /다시 눌러/);
     reviewReply = sameNames; follow.click(); await tick();
     assert.ok(doc.activeElement.closest("#review-list"));
     assert.equal(imports, beforeImport + 1);
@@ -463,6 +510,9 @@ w.eval(fs.readFileSync(path.join(staticDir, "app.js"), "utf8"));
     assert.equal(imports, beforeImport + 1);
     observer.disconnect();
     if (!native && suffix === "wav") {
+      for (const action of ["import", "discard"]) {
+        for (const navigation of [false, true, "then-blur"]) await retryableFinish(action, navigation);
+      }
       for (const action of ["start", "import", "discard"]) {
         for (const code of [401, 403]) await rejectedWrite(action, code);
       }

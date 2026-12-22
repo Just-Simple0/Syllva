@@ -1276,6 +1276,8 @@ function bindAudio() {
         if (focusedHere) status.focus();
         return;
       }
+      // Replace any earlier retry instruction without removing the action.
+      setStatus(message, true);
       // Do not pull focus back if the student navigated away during the read.
       if (document.activeElement === origin) course.focus();
     });
@@ -1284,10 +1286,14 @@ function bindAudio() {
   async function finish(commit) {
     if (!job || busy || writesBlocked) return;
     const action = commit ? keep : discard;
-    const restoreFocus = document.activeElement === action;
+    let restoreFocus = document.activeElement === action;
+    const focusMoved = () => { restoreFocus = false; };
     busy = true;
     keep.disabled = true;
     discard.disabled = true;
+    // Disabling a focused button may drop focus to the document. A later
+    // deliberate focus move takes precedence even if its target disappears.
+    if (restoreFocus) document.addEventListener("focusin", focusMoved, { once: true });
     setStatus(commit ? "전사문을 가져오는 중입니다." : "초안을 버리는 중입니다.");
     try {
       const result = await api(commit ? "POST" : "DELETE", path + "/" + encodeURIComponent(job) + (commit ? "/import" : ""));
@@ -1313,12 +1319,13 @@ function bindAudio() {
       await reconcile(commit ? "가져오기 응답을 받지 못했습니다. 확인 목록을 먼저 확인하세요."
         : absentAfterDiscard);
     } finally {
+      document.removeEventListener("focusin", focusMoved);
       keep.disabled = discard.disabled = writesBlocked;
       busy = false;
-      // Follow an explicit action if its control disappeared. Polling never
-      // moves focus and we do not pull it back from another workspace.
-      if (restoreFocus && (action.disabled || action.closest("[hidden]")) &&
-          [action, document.body, document.documentElement].includes(document.activeElement)) status.focus();
+      if (restoreFocus && [action, document.body, document.documentElement].includes(document.activeElement)) {
+        // Retry where the student was; report the result if that button is gone.
+        (action.disabled || action.closest("[hidden]") ? status : action).focus();
+      }
     }
   }
   keep.addEventListener("click", () => finish(true));

@@ -138,7 +138,7 @@ li > button, li > select { margin: .12rem .22rem .12rem 0; }
 .audio-subtitle { font-weight: 650; margin-block: .7rem .4rem; scroll-margin-block-start: var(--nav-offset); }
 .audio-step-number { color: var(--accent); font-size: .82rem; font-variant-numeric: tabular-nums; margin-inline-end: .35rem; }
 .audio-format { font-size: .9rem; color: var(--muted); }
-.audio-format summary { cursor: pointer; width: fit-content; }
+.audio-format summary { cursor: pointer; width: fit-content; padding-block: .35rem; }
 .audio-format p { margin: .3rem 0; }
 #audio-form label { min-width: 0; }
 #audio-setup-progress:not([hidden]) { display: block; margin-block: .35rem; font-variant-numeric: tabular-nums; }
