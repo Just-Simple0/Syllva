@@ -17,7 +17,10 @@ const saved = [{ section: 1, revision: 1, title: "Original", body: "Initial",
   body: "Unaffected", change_reason: "Initial", citation: null }];
 let lastPreview, lastSave, scopeCurrent = true, deferPreview = null, deferSnapshot = null, deferSave = null;
 let deferLibrary = null, deferIndex = null;
-const extraLoc = { ...loc, start: 121, end: 121 };
+const extraLoc = { ...loc, start: 121, end: 123 };
+const timeLoc = { ...loc, unit: "SECOND", start: 3599, end: 3601, part: 2 };
+const zeroLoc = { ...timeLoc, start: 0, end: 0 };
+const unknownLoc = { ...loc, unit: "UNKNOWN" };
 w.fetch = async (url, init) => {
   if (url === "/api/session") return api({ window_label: "main" });
   if (url === "/api/library/items") {
@@ -32,7 +35,7 @@ w.fetch = async (url, init) => {
   }
   if (url === "/api/study/notes-index?before=8") return api({ exams: [{ exam_id: "E2", course_key: "NET", title: "Older" }] });
   if (url === "/api/study/notes/E1?offset=120") {
-    return api({ scope_revision: 1, sections: saved.map((entry) => ({ ...entry })), locators: [extraLoc], locator_offset: 120, locators_truncated: false });
+    return api({ scope_revision: 1, sections: saved.map((entry) => ({ ...entry })), locators: [extraLoc, timeLoc, zeroLoc, unknownLoc], locator_offset: 120, locators_truncated: false });
   }
   if (url === "/api/study/notes/E1" || url === "/api/study/notes/E2" || url === "/api/study/notes/E1?offset=0") {
     const data = scopeCurrent ? { scope_revision: 1, sections: saved.map((entry) => ({ ...entry })), locators: [loc], locator_offset: 0, locators_truncated: true } :
@@ -72,6 +75,8 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
     await tick();
     assert.equal(get("edit").hidden, false);
     assert.equal(get("body").value, "Initial");
+    assert.equal(get("citation").selectedOptions[0].textContent, "NET-M01 · 2페이지 · 구간 1");
+    assert.match(get("document").textContent, /근거: NET-M01 · 2페이지 · 구간 1/);
     assert.match(get("document").textContent, /근거 재확인 필요/);
     const text = "<img src=x onerror=alert(1)> 2 × 3";
     get("body").value = text;
@@ -79,6 +84,7 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
     submit();
     await tick();
     assert.equal(lastPreview.expected_revision, 1);
+    assert.deepEqual(lastPreview.citation, loc);
     assert.equal(get("review").hidden, false);
     assert.equal(get("diff").querySelector("img"), null);
     assert.match(get("diff").textContent, /<img src=x/);
@@ -96,7 +102,10 @@ w.eval(fs.readFileSync(path.join(root, "app.js"), "utf8") +
     assert.equal(get("document").querySelector("img"), null);
     get("next-source").click();
     await tick();
-    assert.match(get("citation").textContent, /121페이지/);
+    assert.deepEqual([...get("citation").options].slice(1).map(o => o.textContent), [
+      "NET-M01 · 121–123페이지 · 구간 1", "NET-M01 · 전사 00:59:59–01:00:01 (시:분:초) · 구간 2",
+      "NET-M01 · 전사 00:00:00 (시:분:초) · 구간 2", "위치 미확인",
+    ]);
     get("prev-source").click();
     await tick();
     get("citation").value = "0";
