@@ -128,6 +128,35 @@ li > button, li > select { margin: .12rem .22rem .12rem 0; }
   position: absolute; inline-size: 1px; block-size: 1px; clip-path: inset(50%); overflow: hidden;
   white-space: nowrap;
 }
+/* Backup is a Mac menu workflow; this compact disclosure only explains it. */
+.library-backup-guide {
+  margin-block: 0 1.25rem; padding: 0 clamp(.8rem, 2vw, 1.2rem); word-break: keep-all;
+  border: 1px solid var(--rule); border-radius: .65rem; background: var(--paper);
+}
+.library-backup-guide > summary {
+  padding-block: .75rem; cursor: pointer; color: var(--accent); scroll-margin-block-start: var(--nav-offset);
+}
+.library-backup-guide[open] > summary { margin-block-end: .45rem; }
+.library-backup-guide > summary:focus-visible { outline-offset: 0; border-radius: .25rem; }
+.library-backup-guide .backup-key { font-weight: 650; }
+.backup-platform {
+  display: inline-block; margin-inline-start: .25rem; padding: .05rem .4rem; border-radius: .3rem;
+  background: var(--rail); color: var(--muted); font-size: .82rem;
+}
+.library-backup-guide > p { color: var(--muted); }
+.backup-steps {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: .65rem; list-style: none; margin: .85rem 0; padding: 0;
+}
+.backup-steps > li {
+  min-width: 0; padding: .8rem; border: 1px solid var(--rule); border-radius: .45rem; background: var(--page);
+}
+.backup-steps h3, .backup-result-help h3 { margin: 0 0 .35rem; font-size: 1rem; }
+.backup-steps h3 span { color: var(--accent); font-variant-numeric: tabular-nums; font-size: .82rem; }
+.backup-menu-path { color: var(--accent); font-weight: 600; }
+.backup-steps p, .backup-result-help p { font-size: .92rem; }
+.backup-steps li > :last-child, .backup-result-help p { margin-block-end: 0; }
+.backup-result-help { margin-block: .85rem 1rem; padding-inline-start: .75rem; border-inline-start: 3px solid var(--rule); }
 /* Local transcription: preparation, file input and the unsaved result stay in reading order. */
 .workspace > .audio-sheet {
   margin-block: .6rem 1.4rem; padding: clamp(.85rem, 2.5vw, 1.5rem);

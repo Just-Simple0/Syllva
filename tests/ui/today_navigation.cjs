@@ -95,6 +95,41 @@ const actions = w.eval(fs.readFileSync(path.join(dir, "app.js"), "utf8") + "\n;(
     assert.equal(text.value, "작성 중인 단권화");
     assert.equal(calls.length,before);
     assert.equal(w.location.hash,"");
+    // Opening the Library's instructions should never launch a native operation or alter a draft.
+    tabs.find(tab => tab.dataset.jump === "library-heading").click();
+    const guide = get("library-heading").parentElement.querySelector("details.library-backup-guide");
+    const summary = guide.querySelector("summary");
+    assert.match(summary.textContent, /백업·복원 안내.*macOS/);
+    assert.equal(guide.open, false);
+    const transitions = [];
+    guide.addEventListener("toggle", () => transitions.push(guide.open));
+    summary.focus();
+    summary.click();
+    await tick(); // Do not let an immediate close coalesce away the opening event.
+    assert.equal(guide.open, true);
+    const steps = [...guide.querySelectorAll(".backup-steps > li")];
+    assert.deepEqual(steps.map(s => s.querySelector("h3").textContent), [
+      "1단계 백업 파일 만들기", "2단계 새 폴더에 복원하기", "3단계 읽기 전용으로 열기",
+    ]);
+    assert.deepEqual(steps.map(s => s.querySelector(".backup-menu-path").textContent), [
+      "자료 → 학습 라이브러리 백업…", "자료 → 새 폴더로 학습 라이브러리 복원…", "복원본 → 복원본 읽기 전용으로 열기…",
+    ]);
+    assert.ok(steps[0].textContent.includes("새 .syllvabackup 파일"));
+    assert.match(steps[1].textContent, /기존 상위 폴더/);
+    assert.match(steps[2].textContent, /백업 파일이 아닌 복원으로 만든 폴더/);
+    const pdfLimit = steps[2].querySelector(".section-note").textContent;
+    assert.match(pdfLimit, /64 MiB를 넘는 PDF는 읽기 전용 창에서 미리 볼 수 없/);
+    assert.match(pdfLimit, /열람 한도만으로는 백업 누락이나 복원 실패를 판단할 수 없/);
+    assert.deepEqual([...guide.querySelectorAll(".backup-result-help .backup-key")].map(node => node.textContent),
+      ["마지막 백업 결과 확인…", "마지막 복원 결과 확인…"]);
+    assert.equal(guide.querySelector("a, button, input, form, select, textarea"), null);
+    summary.click();
+    await tick();
+    assert.deepEqual(transitions, [true, false]);
+    assert.equal(guide.open, false);
+    assert.equal(doc.activeElement, summary);
+    assert.equal(calls.length, before);
+    assert.equal(text.value, "작성 중인 단권화");
     // A retained comparison, this attempt, and the account-wide Inbox are independent evidence.
     {
       const since = "2026-12-01T02:00:00+09:00", through = "2026-12-02T03:15:00+09:00";
