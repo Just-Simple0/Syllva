@@ -55,6 +55,9 @@ p { max-width: 72ch; }
 h1, h2, h3, input, button, select, textarea { scroll-margin-block-start: var(--nav-offset); }
 .intro { margin: .7rem 0 1.65rem; color: var(--muted); }
 .workspace > section, #material-section { border-block-start: 1px solid var(--rule); padding: 1.3rem 0 .65rem; }
+/* The last panel needs enough room to bring its heading and first excerpt into view,
+   including when a short result has not arrived yet. */
+#material-section { min-block-size: calc(100vh - var(--sticky-sidebar-block-size, 0px) - 2rem); }
 .workspace > .deadline-sheet { background: var(--paper); border: 1px solid var(--rule); border-inline-start: 4px solid var(--accent); margin: .5rem 0 1.6rem; padding: 1rem 1.1rem; }
 .section-head, .jump-row { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: .55rem; }
 .section-head h2 { margin-bottom: .4rem; }

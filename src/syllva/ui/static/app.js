@@ -71,6 +71,17 @@ function bindWorkspaceNavigation() {
     heading.focus({ preventScroll: true });
     heading.scrollIntoView?.({ block: "start" });
   };
+  const detail = document.getElementById("material-section");
+  document.addEventListener("focusin", (event) => {
+    if (detailOrigin && !detail.contains(event.target)) detailOrigin.away++;
+  });
+  document.getElementById("material-back").addEventListener("click", () => {
+    if (!detailOrigin || detail.hidden) return;
+    const { opener, fallback } = detailOrigin;
+    const target = opener?.isConnected && !opener.disabled && !opener.closest("[hidden]")
+      ? opener : document.getElementById(fallback);
+    focusWorkspaceTarget(target);
+  });
   for (const button of document.querySelectorAll("[data-jump]")) {
     button.addEventListener("click", () => {
       const heading = document.getElementById(button.dataset.jump);
@@ -91,10 +102,20 @@ function bindWorkspaceNavigation() {
       scheduled = false;
       // Match the destination's scroll margin, including the compact header.
       const edge = stickyBlockSize + (parseFloat(getComputedStyle(spaces[0]).scrollMarginBlockStart) || 0) + 2;
+      // This shared panel follows all four workspaces. While reading it, keep the
+      // originating workspace selected, not the last workspace above it.
+      if (!detail.hidden && detailOrigin && detail.contains(document.activeElement)) {
+        const box = detail.getBoundingClientRect();
+        if (box.top < window.innerHeight && box.bottom > stickyBlockSize) {
+          setCurrent(document.getElementById(detailOrigin.fallback).closest(".workspace").getAttribute("aria-labelledby"));
+          return;
+        }
+      }
       const current = spaces.filter(heading => heading.getBoundingClientRect().top <= edge).pop();
       setCurrent((current || spaces[0]).id);
     });
   };
+  detail.addEventListener("focusin", syncLocation);
   const layoutChanged = () => {
     measureHeader();
     revealCoveredFocus();
@@ -234,7 +255,7 @@ function renderLibrary(items) {
     const item = el("li");
     courseRowKeys.set(item, m.course_key);
     const open = el("button", m.title, { type: "button", "data-material": m.material_id });
-    open.addEventListener("click", () => openMaterial(m));
+    open.addEventListener("click", () => openMaterial(m, open));
     item.appendChild(open);
     item.appendChild(el("small", " " + m.material_id + " · " + m.course_name + " · " + m.kind + " · " + m.processing_status +
       (m.verified ? " · 검증됨" : "")));
@@ -242,7 +263,24 @@ function renderLibrary(items) {
   }
 }
 
-async function verify(material) {
+// A successful receipt retires this one UI action, even if its catalog row has
+// not refreshed yet. This does not mark a catalog row verified.
+const materialReceipts = new Map();
+function retireCompletedCheck(id) {
+  const receipt = {};
+  materialReceipts.set(id, receipt);
+  const control = detailOrigin?.verifyControl;
+  if (control?.id === id && control.button.isConnected) {
+    const button = control.button;
+    if (document.activeElement === button) document.getElementById("material-title").focus({ preventScroll: true });
+    button.disabled = true;
+    button.remove();
+  }
+  return receipt;
+}
+
+async function verify(material, sequence) {
+  const origin = detailOrigin, away = origin?.away;
   const begun = await api("POST", "/api/gate/begin",
     { action: "VERIFY_MATERIAL", target_id: material.material_id, params: { material_id: material.material_id } });
   if (!begun.ok) {
@@ -257,10 +295,13 @@ async function verify(material) {
   // The shell shows the Core-made summary in a native dialog; the webview passes only the nonce.
   const result = await tauri.core.invoke("confirm_gate", { nonceId: begun.data.nonce_id });
   const committed = Boolean(result && result.status === "COMMITTED");
+  const receipt = committed ? retireCompletedCheck(material.material_id) : null;
   show(committed ? "검증됨으로 표시했습니다." : "표시하지 않았습니다.");
   await refresh();
-  if (committed) {
-    await openMaterial(Object.assign({}, material, { verified: true }));
+  // The receipt and catalog refresh still stand if the student has since left,
+  // but their newer view must not be replaced by this earlier material.
+  if (receipt?.row?.verified === true && origin && origin === detailOrigin && origin.away === away && sequence === evidenceReadSequence) {
+    await openMaterial(receipt.row);
   }
 }
 
@@ -287,19 +328,39 @@ async function showArchivedPdf(material, sequence, actions) {
 }
 
 let evidenceReadSequence = 0;
+let detailOrigin = null;
 
-async function openMaterial(material) {
+function presentEvidence(title, context, backLabel, fallback, opener) {
+  const heading = document.getElementById("material-title");
+  detailOrigin = { fallback, opener, away: 0 };
+  document.getElementById("material-origin").textContent = context;
+  document.getElementById("material-back").textContent = backLabel;
+  heading.textContent = title;
+  document.getElementById("material-section").hidden = false;
+  // Move once on the student's action, never when a read or a refresh finishes.
+  if (opener) {
+    heading.focus({ preventScroll: true });
+    heading.scrollIntoView?.({ block: "start" });
+  }
+}
+
+async function openMaterial(material, opener = null) {
   const sequence = ++evidenceReadSequence;
-  const section = document.getElementById("material-section");
-  section.hidden = false;
-  document.getElementById("material-title").textContent = material.title;
+  if (opener) presentEvidence(material.title, "보관함 · 자료 원문", "자료 목록으로 돌아가기", "library-items-heading", opener);
   document.getElementById("material-meta").textContent =
     material.material_id + " · " + material.course_name + " · " + material.processing_status;
   const actions = document.getElementById("material-actions");
+  const lostButton = actions.contains(document.activeElement);
   clear(actions);
-  if (!material.verified) {
+  if (lostButton && (document.activeElement === document.body || document.activeElement === document.documentElement)) {
+    document.getElementById("material-title").focus({ preventScroll: true });
+  }
+  if (!material.verified && !materialReceipts.has(material.material_id)) {
     const button = el("button", "검증됨으로 표시", { type: "button" });
-    button.addEventListener("click", () => verify(material));
+    detailOrigin.verifyControl = { id: material.material_id, button };
+    button.addEventListener("click", () => {
+      if (button.isConnected && !materialReceipts.has(material.material_id)) void verify(material, sequence);
+    });
     actions.appendChild(button);
   }
   void showArchivedPdf(material, sequence, actions);
@@ -332,7 +393,7 @@ function bindStudy() {
   const last = document.getElementById("study-last");
   let options = [];
   let scope = 0;
-  let shownEvidence = -1;
+  let shownEvidence = null, sessionListTurn = 0;
   const pick = document.getElementById("study-pick"), picks = document.getElementById("study-pick-list");
   const preview = document.getElementById("study-preview"), previews = document.getElementById("study-preview-list");
   const previewStatus = document.getElementById("study-preview-status");
@@ -408,12 +469,16 @@ function bindStudy() {
   });
 
 
-  function clearStudyEvidence() {
+  function clearStudyEvidence(fallback = sessions.value ? "study-evidence-open" : "study-load") {
     clearStudyPreview();
-    if (shownEvidence !== evidenceReadSequence) return;
+    if (shownEvidence?.turn !== evidenceReadSequence) return;
+    shownEvidence = null;
     evidenceReadSequence++;
-    document.getElementById("material-section").hidden = true;
+    const panel = document.getElementById("material-section"), lostFocus = panel.contains(document.activeElement);
+    detailOrigin = null;
+    panel.hidden = true;
     clear(document.getElementById("evidence-list"));
+    if (lostFocus) document.getElementById(fallback).focus();
   }
 
   function unit() {
@@ -468,20 +533,27 @@ function bindStudy() {
   }
 
   document.getElementById("study-load").addEventListener("click", async () => {
+    const listTurn = ++sessionListTurn, readerBefore = evidenceReadSequence;
     const result = await api("GET", "/api/study/sessions");
+    if (listTurn !== sessionListTurn) return;
     if (!result.ok) {
       show("차시를 불러오지 못했습니다.");
       return;
     }
     const earlier = sessions.value;
-    clearStudyEvidence();
     clear(sessions);
     for (const session of result.data.sessions) {
       const option = el("option", session.course_name + " · " + session.held_on + " · " + session.session_id);
       option.value = session.session_id;
       sessions.appendChild(option);
     }
-    if (result.data.sessions.some((session) => session.session_id === earlier)) sessions.value = earlier;
+    const retained = !!earlier && result.data.sessions.some((session) => session.session_id === earlier);
+    if (retained) sessions.value = earlier;
+    // A list request cannot dismiss a more recent explicit read of the same
+    // still-selected session. Loss of that session must invalidate its reader.
+    const newerReader = retained && shownEvidence?.key === earlier &&
+      shownEvidence.turn === evidenceReadSequence && shownEvidence.turn > readerBefore;
+    if (!newerReader) clearStudyEvidence(retained ? "study-evidence-open" : sessions.value ? "study-session" : "study-load");
     show(!result.data.sessions.length ? "아직 등록된 차시가 없습니다."
       : result.data.truncated ? "최근 차시 250건만 표시합니다." : "차시를 불러왔습니다.");
     await loadCoverage();
@@ -499,14 +571,14 @@ function bindStudy() {
     if (result.ok) clearStudyEvidence();
     await loadCoverage();
   });
-  document.getElementById("study-evidence-open").addEventListener("click", async () => {
+  const openStudyEvidence = document.getElementById("study-evidence-open");
+  openStudyEvidence.addEventListener("click", async () => {
     const selected = sessions.value;
     if (!selected) return;
     clearStudyPreview();
     const turn = ++evidenceReadSequence;
-    shownEvidence = turn;
-    document.getElementById("material-section").hidden = false;
-    document.getElementById("material-title").textContent = selected + " · 확정한 진도 근거";
+    shownEvidence = { turn, key: selected };
+    presentEvidence(selected + " · 확정한 진도 근거", "복습 · 차시 원문", "차시로 돌아가기", "study-evidence-open", openStudyEvidence);
     document.getElementById("material-meta").textContent = "선택한 범위 안에서 완전히 확인된 원문만 표시합니다.";
     clear(document.getElementById("material-actions"));
     const evidence = document.getElementById("evidence-list");
@@ -744,7 +816,7 @@ function bindExamDrafts() {
 
 let libraryReadSequence = 0, renderedMaterials = null;
 async function loadLocalCatalog() {
-  const turn = ++libraryReadSequence;
+  const turn = ++libraryReadSequence, beforeRead = [...materialReceipts];
   const result = await api("GET", "/api/library/items").catch(() => null);
   if (turn !== libraryReadSequence) return;
   const rows = result?.ok ? result.data?.items : null;
@@ -757,6 +829,15 @@ async function loadLocalCatalog() {
   if (readable && signature !== renderedMaterials) {
     renderLibrary(rows);
     renderedMaterials = signature;
+  }
+  // Only a new, winning catalog read can replace a completed action's temporary
+  // suppression. Missing/ambiguous metadata never supplies positive verification.
+  if (readable) for (const [id, receipt] of beforeRead) {
+    if (materialReceipts.get(id) !== receipt) continue;
+    const matches = rows.filter(row => row.material_id === id);
+    if (matches.length === 1 && typeof matches[0].verified === "boolean") receipt.row = matches[0];
+    else if (matches.length) continue;
+    materialReceipts.delete(id);
   }
   renderCourseChoices(result?.ok ? result.data?.courses : null);
   applyCourseFilter("activity");
@@ -1827,11 +1908,9 @@ function renderUpcoming() {
   }
 }
 
-async function openActivity(activity) {
+async function openActivity(activity, opener) {
   const sequence = ++evidenceReadSequence;
-  const section = document.getElementById("material-section");
-  section.hidden = false;
-  document.getElementById("material-title").textContent = activity.title;
+  presentEvidence(activity.title, "과목 · 과제의 학습 근거", "과제 목록으로 돌아가기", "activities-heading", opener);
   document.getElementById("material-meta").textContent = activity.course_name + " · " + dueLabel(activity.due_at);
   clear(document.getElementById("material-actions"));
   const list = document.getElementById("evidence-list");
@@ -1914,7 +1993,7 @@ function renderActivities(activities) {
     entry.appendChild(button);
     const context = el("button", "학습 근거", { type: "button" });
     context.addEventListener("click", () => {
-      if (current()) void openActivity(a);
+      if (current()) void openActivity(a, context);
     });
     entry.appendChild(context);
     list.appendChild(entry);

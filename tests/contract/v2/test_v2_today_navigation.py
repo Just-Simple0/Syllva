@@ -11,7 +11,7 @@ import pytest
 
 
 @pytest.mark.contract
-@pytest.mark.parametrize("scenario", ["today_navigation", "course_workspace"])
+@pytest.mark.parametrize("scenario", ["today_navigation", "course_workspace", "evidence_navigation", "evidence_reader_order"])
 def test_workspace_navigation_and_local_records(scenario: str) -> None:
     root = Path(__file__).resolve().parents[3]
     harness = root / "tests/ui" / (scenario + ".cjs")
